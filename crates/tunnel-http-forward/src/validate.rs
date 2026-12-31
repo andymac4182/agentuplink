@@ -33,16 +33,43 @@ pub const FORBIDDEN_HEADERS: &[&str] = &[
     "proxy-authenticate",
     "cookie",
     "set-cookie",
+    "client-cert",
+    "client-cert-chain",
+    "user-context",
+    "x-agent-uplink-gateway-credential",
+    "x-agent-uplink-gateway-credential-denial",
     "forwarded",
     "via",
     "x-real-ip",
     "x-client-ip",
     "true-client-ip",
     "cf-connecting-ip",
+    "cf-connecting-ipv6",
+    "x-remote-user",
+    "remote-user",
+    "remote-groups",
+    "x-auth-user",
+    "x-user",
+    "x-groups",
+    "x-roles",
+    "x-proxy-user",
+    "x-proxy-groups",
+    "x-ms-client-principal",
 ];
 
 /// Forbidden name prefixes.
-pub const FORBIDDEN_HEADER_PREFIXES: &[&str] = &["x-forwarded-", "x-agent-tunnel-"];
+pub const FORBIDDEN_HEADER_PREFIXES: &[&str] = &[
+    "x-forwarded-",
+    "x-agent-tunnel-",
+    "agent-uplink-",
+    "x-auth-request-",
+    "x-authenticated-",
+    "x-identity-",
+    "x-amzn-oidc-",
+    "x-goog-authenticated-user-",
+    "x-ms-client-principal-",
+    "x-ms-token-aad-",
+];
 
 /// What never crosses even a service that passes requests through as they
 /// come: the framing of one connection, and the names that the relay and the
@@ -56,7 +83,23 @@ const FRAMING_HEADERS: &[&str] = &[
     "proxy-authorization",
     "proxy-authenticate",
 ];
-const INTERNAL_HEADER_PREFIXES: &[&str] = &["tunnel-", "x-agent-tunnel-"];
+
+fn is_workload_header(name: &str) -> bool {
+    matches!(name, "authorization" | "cookie" | "set-cookie")
+}
+
+/// Whether a normalized HTTP header carries a proxy or caller assertion.
+/// Use the same reserved names at ingress and at both ends of the tunnel.
+/// Framing and internal tunnel fields are checked separately and may cause
+/// rejection. Workload credentials still require the selected service policy.
+#[must_use]
+pub fn is_forwarded_identity_header(name: &str) -> bool {
+    header_forbidden(name) == Some(HeaderRule::Forbidden)
+        && !is_workload_header(name)
+        && !FRAMING_HEADERS.contains(&name)
+        && !name.starts_with("x-agent-tunnel-")
+}
+
 /// A WebSocket needs [`RequestPolicy::allow_websockets`] in any case.
 const WEBSOCKET_PREFIX: &str = "sec-websocket-";
 
@@ -123,6 +166,12 @@ struct NameRule {
     occurrence: Occurrence,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PassThrough {
+    Request,
+    Response,
+}
+
 /// A direction-specific header allowlist.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct HeaderPolicy {
@@ -134,7 +183,7 @@ pub struct HeaderPolicy {
     /// operator opted in: `cookie` or `set-cookie`.
     cookie: Option<&'static str>,
     /// Everything but [`FRAMING_HEADERS`] and what is like them.
-    all: bool,
+    passthrough: Option<PassThrough>,
 }
 
 impl HeaderPolicy {
@@ -144,7 +193,7 @@ impl HeaderPolicy {
             rules: Vec::new(),
             prefixes: Vec::new(),
             cookie: None,
-            all: false,
+            passthrough: None,
         }
     }
 
@@ -153,14 +202,18 @@ impl HeaderPolicy {
     /// This is reserved for the HTTP proxy profile, and only for a service
     /// whose operator asked for it on both sides.
     pub(crate) fn pass_through(&mut self) {
-        self.all = true;
+        self.passthrough = Some(PassThrough::Request);
+    }
+
+    pub(crate) fn pass_response_through(&mut self) {
+        self.passthrough = Some(PassThrough::Response);
     }
 
     /// Whether headers pass as they were sent, content codings and bytes
     /// outside ASCII included.
     #[must_use]
     pub const fn passes_through(&self) -> bool {
-        self.all
+        self.passthrough.is_some()
     }
 
     /// Let this direction's cookie field through.
@@ -177,18 +230,24 @@ impl HeaderPolicy {
     }
 
     fn forbids(&self, name: &str) -> Option<HeaderRule> {
-        if self.all {
-            return if UNSUPPORTED_HEADERS.contains(&name) {
-                Some(HeaderRule::Unsupported)
-            } else if FRAMING_HEADERS.contains(&name)
-                || INTERNAL_HEADER_PREFIXES
-                    .iter()
-                    .any(|prefix| name.starts_with(prefix))
+        if let Some(direction) = self.passthrough {
+            // Only the public edge synthesizes these three routing fields
+            // after all inbound assertions have been discarded. The exit
+            // uses a reserved response field to report an unreachable origin.
+            if is_workload_header(name)
+                || (direction == PassThrough::Request
+                    && matches!(
+                        name,
+                        "x-forwarded-for" | "x-forwarded-proto" | "x-forwarded-host"
+                    ))
+                || (direction == PassThrough::Response && name == crate::proxy::PASSED_ERROR)
             {
-                Some(HeaderRule::Forbidden)
-            } else {
-                None
-            };
+                return None;
+            }
+            if name.starts_with("tunnel-") {
+                return Some(HeaderRule::Forbidden);
+            }
+            return header_forbidden(name);
         }
         header_forbidden(name).filter(|_| self.cookie != Some(name))
     }
@@ -265,7 +324,7 @@ impl HeaderPolicy {
     }
 
     fn occurrence(&self, name: &str) -> Option<Occurrence> {
-        if self.all && !name.starts_with(WEBSOCKET_PREFIX) {
+        if self.passes_through() && !name.starts_with(WEBSOCKET_PREFIX) {
             return Some(Occurrence::Repeatable);
         }
         self.rules
@@ -1025,7 +1084,7 @@ mod tests {
         HeaderPolicy {
             prefixes: Vec::new(),
             cookie: None,
-            all: false,
+            passthrough: None,
             rules: names
                 .iter()
                 .map(|name| NameRule {
@@ -1097,7 +1156,19 @@ mod tests {
     #[test]
     fn runtime_guard_rejects_forbidden_headers_even_when_allowlisted() {
         let mut names: Vec<&str> = FORBIDDEN_HEADERS.to_vec();
-        names.extend(["x-forwarded-for", "x-agent-tunnel-tenant"]);
+        names.extend([
+            "x-forwarded-for",
+            "x-agent-tunnel-tenant",
+            "x-agent-uplink-gateway-credential",
+            "agent-uplink-caller",
+            "x-auth-request-user",
+            "x-authenticated-groups",
+            "x-identity-subject",
+            "x-amzn-oidc-data",
+            "x-goog-authenticated-user-email",
+            "x-ms-client-principal-id",
+            "x-ms-token-aad-id-token",
+        ]);
         let policy = permissive(&names);
         for name in &names {
             let fields = [HeaderField::new(*name, "x")];
@@ -1120,6 +1191,67 @@ mod tests {
         let policy = permissive(&["accept"]);
         assert_eq!(
             validate_headers(&[HeaderField::new("accept", "x")], &policy),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn only_the_expected_direction_carries_proxy_generated_fields() {
+        let mut request = HeaderPolicy::new();
+        let mut response = HeaderPolicy::new();
+        request.pass_through();
+        response.pass_response_through();
+        for name in ["x-forwarded-for", "x-forwarded-proto", "x-forwarded-host"] {
+            assert!(is_forwarded_identity_header(name));
+            assert!(request.allows(name));
+            assert!(!response.allows(name));
+        }
+        assert!(!request.allows(crate::proxy::PASSED_ERROR));
+        assert!(response.allows(crate::proxy::PASSED_ERROR));
+        for name in [
+            "client-cert",
+            "user-context",
+            "x-agent-uplink-gateway-credential",
+            "agent-uplink-actor",
+        ] {
+            assert!(!request.allows(name));
+            assert!(!response.allows(name));
+        }
+    }
+
+    #[test]
+    fn pass_through_keeps_explicit_workload_authorization_but_blocks_identity_claims() {
+        let mut policy = HeaderPolicy::new();
+        policy.pass_through();
+        for name in [
+            "client-cert",
+            "client-cert-chain",
+            "x-agent-uplink-gateway-credential",
+            "agent-uplink-actor",
+            "user-context",
+            "x-auth-request-user",
+            "x-authenticated-groups",
+            "x-amzn-oidc-data",
+            "x-ms-client-principal",
+            "x-forwarded-user",
+        ] {
+            assert!(is_forwarded_identity_header(name), "{name}");
+            assert_eq!(
+                HeaderPolicy::new().allow(name, Occurrence::Singleton),
+                Err(PolicyError::ForbiddenHeader),
+                "{name}"
+            );
+            assert_eq!(
+                validate_headers(&[HeaderField::new(name, "alice")], &policy),
+                Err(HeaderRule::Forbidden),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            validate_headers(
+                &[HeaderField::new("x-authorization", "Bearer app")],
+                &policy
+            ),
             Ok(())
         );
     }

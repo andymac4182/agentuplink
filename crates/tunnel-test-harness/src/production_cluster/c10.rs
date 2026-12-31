@@ -2,8 +2,8 @@
 //!
 //! The parent module supplies the real three-relay setup, consumer streams,
 //! and process helpers. The owner-token race uses the C27 server barrier so
-//! the old raw bearer is admitted before the complete owner token changes and
-//! the public 101 response is constructed.
+//! the first owner admits the verified caller context before the owner
+//! token changes and the public 101 response is constructed.
 
 use super::{
     ManagedProcess, ProductionCluster, RunningHarness, STARTUP_TIMEOUT, connect_failure_to_harness,
@@ -173,7 +173,7 @@ pub struct C10ActualPathEvidence {
     pub empty_unary_body_dispatch_delta: [u64; 3],
     pub truncated_body_owner_read: bool,
     pub truncated_body_not_dispatched: bool,
-    pub raw_bearer_owner_revalidated: bool,
+    pub owner_admitted_caller_context: bool,
     pub owner_token_changed_before_101: bool,
     pub owner_change_pre_101_rejected: bool,
     pub owner_change_pre_101_not_dispatched: bool,
@@ -197,7 +197,7 @@ pub fn validate_c10_actual_path_evidence(evidence: &C10ActualPathEvidence) -> Re
         || !selected_once(&evidence.empty_unary_body_dispatch_delta)
         || !evidence.truncated_body_owner_read
         || !evidence.truncated_body_not_dispatched
-        || !evidence.raw_bearer_owner_revalidated
+        || !evidence.owner_admitted_caller_context
         || !evidence.owner_token_changed_before_101
         || !evidence.owner_change_pre_101_rejected
         || !evidence.owner_change_pre_101_not_dispatched
@@ -417,6 +417,7 @@ async fn run_actual_path_inner(
                 .config
                 .clone(),
             cancellation: tokio_util::sync::CancellationToken::new(),
+            gateway_credential_provider: None,
         }),
     )
     .await
@@ -678,7 +679,7 @@ async fn run_actual_path_inner(
         empty_unary_body_dispatch_delta: empty_unary_dispatch_delta,
         truncated_body_owner_read: truncated_read,
         truncated_body_not_dispatched,
-        raw_bearer_owner_revalidated: race.raw_bearer_owner_revalidated,
+        owner_admitted_caller_context: race.owner_admitted_caller_context,
         owner_token_changed_before_101: race.owner_token_changed_before_101,
         owner_change_pre_101_rejected: race.owner_change_pre_101_rejected,
         owner_change_pre_101_not_dispatched: race.owner_change_pre_101_not_dispatched,
@@ -689,7 +690,7 @@ async fn run_actual_path_inner(
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct C10OwnerRaceEvidence {
-    raw_bearer_owner_revalidated: bool,
+    owner_admitted_caller_context: bool,
     owner_token_changed_before_101: bool,
     owner_change_pre_101_rejected: bool,
     owner_change_pre_101_not_dispatched: bool,
@@ -697,7 +698,7 @@ struct C10OwnerRaceEvidence {
 }
 
 /// Hold the real remote consumer admission after the owner actor has accepted
-/// the forwarded bearer and before the public 101 response is constructed.
+/// the verified caller context and before the public 101 response is constructed.
 /// Replacing the owner while this barrier is held makes the race causal: a
 /// post-101 close or a timer coincidence cannot satisfy this check.
 #[allow(clippy::too_many_arguments)] // Explicit identities for the owned race fixture.
@@ -853,9 +854,8 @@ async fn run_owner_token_race(
     let before_race = counters(cluster).await?;
 
     // The barrier is released only after the replacement owner is committed.
-    // The request must now be rejected before Axum sends 101; the raw bearer
-    // was already accepted by the old owner, so this is an owner-fence result,
-    // not an authentication or transport probe.
+    // The request must now be rejected before Axum sends 101. The first owner
+    // already admitted the verified caller, isolating the owner fence.
     if !barrier.is_held() {
         return Err(HarnessError::Process(
             "C10 owner-token race barrier released before replacement owner token was committed"
@@ -927,10 +927,10 @@ async fn run_owner_token_race(
 
     Ok(C10OwnerRaceEvidence {
         // Reaching the post-admission barrier on a non-owner ingress proves
-        // that the raw bearer was accepted by the remote owner before the
-        // replacement fence was published.  The special lowercase scheme
-        // exercises the exact bearer normalization/forwarding path.
-        raw_bearer_owner_revalidated: barrier.hit_count() == 1
+        // that the remote owner admitted the verified caller before the
+        // replacement fence was published. Lowercase bearer normalization
+        // happens at ingress. The owner never receives that credential.
+        owner_admitted_caller_context: barrier.hit_count() == 1
             && ingress_node != initial_owner.token.node_id
             && selected_owner.token == initial_owner.token,
         owner_token_changed_before_101,
@@ -1027,7 +1027,7 @@ mod c17_validator_tests {
             empty_unary_body_dispatch_delta: [0, 0, 1],
             truncated_body_owner_read: true,
             truncated_body_not_dispatched: true,
-            raw_bearer_owner_revalidated: true,
+            owner_admitted_caller_context: true,
             owner_token_changed_before_101: true,
             owner_change_pre_101_rejected: true,
             owner_change_pre_101_not_dispatched: true,
@@ -1065,8 +1065,8 @@ mod c17_validator_tests {
             ("truncated_body_not_dispatched", |e| {
                 e.truncated_body_not_dispatched = false
             }),
-            ("raw_bearer_owner_revalidated", |e| {
-                e.raw_bearer_owner_revalidated = false
+            ("owner_admitted_caller_context", |e| {
+                e.owner_admitted_caller_context = false
             }),
             ("owner_token_changed_before_101", |e| {
                 e.owner_token_changed_before_101 = false

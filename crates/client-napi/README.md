@@ -40,6 +40,11 @@ proxies use WebSocket. For a local Cargo build, enable `client-napi/masque`.
 
 ## Device credentials
 
+The Node client reads the device credentials supplied in memory. It rejects
+`[viewer_mtls]` and `gateway_credential_file` during startup and credential
+preflight. For an exit that needs an additional gateway identity, use the
+[Rust host or CLI](https://github.com/andymac4182/agentuplink/blob/main/docs/gateway-credentials.md).
+
 In the trusted utility process, `createDeviceCsr(deviceId)` generates
 an ML-DSA-65 key and returns
 `{ privateKeyPem, csrPem }`. Protect the pending key on the device and

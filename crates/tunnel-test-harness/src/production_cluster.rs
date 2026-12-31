@@ -2971,6 +2971,7 @@ impl ProductionCluster {
             tunnel_exit_node::connect(ConnectOptions {
                 config: profile.config.clone(),
                 cancellation: CancellationToken::new(),
+                gateway_credential_provider: None,
             }),
         )
         .await
@@ -3093,6 +3094,7 @@ impl ProductionCluster {
             tunnel_exit_node::connect(ConnectOptions {
                 config: profile_b.config.clone(),
                 cancellation: CancellationToken::new(),
+                gateway_credential_provider: None,
             }),
         )
         .await
@@ -4234,6 +4236,7 @@ impl ProductionCluster {
             tunnel_exit_node::connect(ConnectOptions {
                 config: profile.config.clone(),
                 cancellation: CancellationToken::new(),
+                gateway_credential_provider: None,
             }),
         )
         .await
@@ -4449,6 +4452,7 @@ impl ProductionCluster {
             tunnel_exit_node::connect(ConnectOptions {
                 config: profile.config.clone(),
                 cancellation: CancellationToken::new(),
+                gateway_credential_provider: None,
             }),
         )
         .await
@@ -5054,6 +5058,7 @@ impl ProductionCluster {
             tunnel_exit_node::connect(ConnectOptions {
                 config: probe.recovery_config.clone(),
                 cancellation: CancellationToken::new(),
+                gateway_credential_provider: None,
             }),
         )
         .await
@@ -6492,12 +6497,15 @@ async fn start_relay(
         device_follow_network: false,
         device_tcp_slow_start: Default::default(),
         cloudfront: None,
+        protected_proxy: None,
         oidc_issuer: harness.oidc.issuer.clone(),
         oidc_audience: vec![harness.oidc.audience.clone()],
         oidc_jwks_path: oidc_jwks_path.into(),
+        caller_verification: None,
         redis_url_path: None,
         redis_url: harness.redis.redis_url().to_owned(),
         redis_namespace: harness.redis.namespace().to_owned(),
+        redis_cluster: None,
         redis_tls_root_ca_path: None,
         redis_tls_client_cert_path: None,
         redis_tls_client_key_path: None,
@@ -6508,6 +6516,7 @@ async fn start_relay(
         consumer_tls_private_key: server_key_path,
         consumer_tls_client_ca: None,
         embedded: None,
+        proxy_terminated: None,
         node_id: node.node_id.clone(),
         boot_id: String::new(),
         deployment_incarnation: fixture.deployment_incarnation.clone(),
@@ -6635,6 +6644,8 @@ async fn start_relay(
                 device_follow_network: config.device_follow_network,
                 device_masque_restart: None,
                 cloudfront: None,
+                protected_proxy: None,
+                consumer_proxy_pins: None,
                 consumer: AcceptedSocketOptions {
                     send_buffer_bytes: consumer_send_buffer_bytes,
                     diagnostics: consumer_socket_diagnostics.clone(),

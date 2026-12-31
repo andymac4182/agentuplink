@@ -15,10 +15,10 @@ use axum::{
     Extension, Json, Router,
     body::to_bytes,
     extract::{
-        Path, Request, State,
+        FromRequestParts, Path, Request, State,
         ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade},
     },
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::{Extensions, HeaderMap, HeaderValue, StatusCode, header, request::Parts},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -30,7 +30,11 @@ use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot},
     time::{timeout, timeout_at},
 };
-use tunnel_catalog::{DeviceListFilter, OidcError, OidcVerifier, SharedCatalog, ValidatedClaims};
+use tunnel_catalog::{
+    CallerAuth, CallerAuthError, CallerCredentials, CallerRequestContext, CallerRoute,
+    CallerVerificationError, DeviceListFilter, OidcVerifier, SharedCatalog, TrustedCallerContext,
+    VerifiedCallerContext as VerifiedCaller,
+};
 use tunnel_protocol::device_proof::{
     CONTROL_KEY_PROOF_SUBPROTOCOL, DATA_KEY_PROOF_SUBPROTOCOL, DeviceProofRole,
 };
@@ -40,7 +44,9 @@ use tunnel_protocol::{
     CONTROL_PROTOCOL_UNSUPPORTED_CLOSE_CODE, CONTROL_PROTOCOL_UNSUPPORTED_CLOSE_REASON,
     DEVICE_CONTROL_IDLE_TIMEOUT, DEVICE_CONTROL_PING_INTERVAL,
 };
-use tunnel_transport::{OnKeyProven, PeerTransportError, TlsIdentity};
+use tunnel_transport::{
+    OnKeyProven, PeerTransportError, TlsIdentity, VerifiedConsumerProxy, VerifiedOrigin,
+};
 
 pub use device_proof::{
     DeviceKeyProofConfig, DeviceKeyProofConfigError, MAX_KEY_PROOF_HOSTNAMES,
@@ -69,6 +75,22 @@ const MAX_CONSUMER_PEER_BODY: usize = tunnel_cluster::peer_frame::MAX_CONSUMER_C
 const STREAM_RECORD_LIMIT: ConsumerRecordLimit = ConsumerRecordLimit::new(MAX_BODY_BYTES);
 // Includes the record prefix and the largest unmasked WebSocket frame header.
 const MAX_ECHO_WRITE_BYTES: usize = MAX_BODY_BYTES + MAX_ECHO_CANARY_BYTES + 4 + 10;
+
+/// Request-local binding between the authenticated final TLS hop and the
+/// viewer certificate whose identity the device route consumes. It is
+/// created only after both certificate checks have succeeded.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct VerifiedViewerBinding {
+    origin_spki_sha256: tunnel_transport::SpkiSha256,
+    viewer_spki_sha256: tunnel_transport::SpkiSha256,
+}
+
+impl VerifiedViewerBinding {
+    pub(super) fn matches(&self, identity: &TlsIdentity, origin: &VerifiedOrigin) -> bool {
+        self.origin_spki_sha256 == origin.peer_spki_sha256()
+            && self.viewer_spki_sha256 == identity.spki_sha256()
+    }
+}
 
 // Idle exits keep a control WebSocket even without HTTP traffic. This
 // sets the read size used while a frame is arriving. The vendored tungstenite
@@ -217,7 +239,8 @@ pub use tunnel_cluster_runtime::barrier::{PeerAdmissionBarrier, PeerAdmissionSco
 
 use tunnel_cluster::{
     envelope::{
-        Destination, InternalRequest, InternalRoute, RequestEnvelope, VerifiedPeerIdentity,
+        Destination, InternalRequest, InternalRoute, RequestEnvelope,
+        VerifiedPeerIdentity,
     },
     peer_frame::{PeerRecord, PeerRecordKind},
 };
@@ -246,7 +269,7 @@ use crate::{
         InboundPeerRequest, OWNER_NOT_READY_RETRY_AFTER_MS, OwnerReadAt, PeerExchangeRecv,
         PeerExchangeSend, PeerIngressHandler, PeerOpenDiagnostic, PeerOpenDiagnosticStage,
         PeerRuntime, PeerRuntimeError, STREAM_LIMIT_RETRY_AFTER_MS, device_authentication_context,
-        forwarded_consumer_bearer,
+        forwarded_caller_context,
     },
     peer_transport_diagnostics::{PeerTransportDiagnosticOutcome, PeerTransportDiagnosticRole},
     round_trip::PingClock,
@@ -889,15 +912,41 @@ impl Drop for ScopedAdmissionPermit {
 }
 
 impl HttpState {
-    /// Checks a call's token and gives it one of the relay's own places, after
-    /// a short wait if the relay is full.
+    /// Checks one provider-neutral caller and gives it one of the relay's own
+    /// places, after a short wait if the relay is full.
     pub(crate) async fn enter(
         &self,
-        oidc: &OidcVerifier,
-        authorization: &str,
+        credentials: CallerCredentials<'_>,
+        context: CallerRequestContext<'_>,
+        trusted_context: Option<&TrustedCallerContext>,
         connection: Option<&tunnel_transport::ConnectionStanding>,
-    ) -> Result<(ValidatedClaims, OwnedSemaphorePermit), NotEntered> {
-        let claims = oidc.identify(authorization)?;
+    ) -> Result<(VerifiedCaller, OwnedSemaphorePermit), NotEntered> {
+        self.enter_after_precheck(credentials, context, trusted_context, connection, None)
+            .await
+    }
+
+    // A provider may have spent the proof before a readiness wait. A
+    // retained result belongs only to the current request and route.
+    async fn enter_after_precheck(
+        &self,
+        credentials: CallerCredentials<'_>,
+        context: CallerRequestContext<'_>,
+        trusted_context: Option<&TrustedCallerContext>,
+        connection: Option<&tunnel_transport::ConnectionStanding>,
+        retained: Option<RetainedCaller>,
+    ) -> Result<(VerifiedCaller, OwnedSemaphorePermit), NotEntered> {
+        let verify = async |retained: Option<RetainedCaller>| {
+            match retained {
+                Some(caller) => caller.current(),
+                None => {
+                    self.caller_auth
+                        .verify(credentials, context, trusted_context)
+                        .await
+                }
+            }
+            .map_err(NotEntered::Refused)
+        };
+        let caller = verify(retained).await?;
         // Its connection keeps its place from now on, also while the call
         // waits for one (M6-C946).
         if !keeps_its_place(connection) {
@@ -905,12 +954,14 @@ impl HttpState {
         }
         let line = &self.scoped_admission.line;
         if let Some(place) = line.place_now() {
-            return Ok((claims, place));
+            return Ok((caller, place));
         }
-        let caller = claims.caller();
-        drop(claims);
+        let identity = caller.admission_key();
+        let expires_at = caller.expires_at;
+        let caller_key = tunnel_catalog::CallerKey::from_bytes(identity);
+        let retained = RetainedCaller::for_wait(&self.caller_auth, context.route, caller);
         let counters = self.handle.http_forward_diagnostics().call_waits();
-        let place = line.place_later(caller, counters).await;
+        let place = line.place_later(caller_key, counters).await;
         let place = place.ok_or(NotEntered::Full)?;
         // A relay that left its group during the wait passes no call on. The
         // routes read this before the wait, and the owner of an exit on
@@ -918,10 +969,36 @@ impl HttpState {
         if !cluster_is_ready(self) {
             return Err(NotEntered::Unready);
         }
-        // In the meantime the token can have expired, or its key can have been
-        // withdrawn.
-        let claims = oidc.identify(authorization)?;
-        Ok((claims, place))
+        // Reusable credentials must still verify against the current keys.
+        let mut caller = verify(retained).await?;
+        if caller.admission_key() != identity {
+            return Err(NotEntered::Refused(CallerAuthError::InvalidContext));
+        }
+        caller.expires_at = caller.expires_at.min(expires_at);
+        if !caller.is_live_at(Utc::now()) {
+            return Err(NotEntered::Refused(CallerAuthError::Expired));
+        }
+        Ok((caller, place))
+    }
+}
+
+/// Never stored in shared state or carried over a peer link. The normal
+/// catalog lookup and operation-specific grant check still follow admission.
+struct RetainedCaller(VerifiedCaller);
+
+impl RetainedCaller {
+    fn for_wait(auth: &CallerAuth, route: CallerRoute, caller: VerifiedCaller) -> Option<Self> {
+        auth.policy_for(route)
+            .single_use_credentials()
+            .then_some(Self(caller))
+    }
+
+    fn current(self) -> Result<VerifiedCaller, CallerAuthError> {
+        if self.0.is_live_at(Utc::now()) {
+            Ok(self.0)
+        } else {
+            Err(CallerAuthError::Expired)
+        }
     }
 }
 
@@ -929,13 +1006,7 @@ impl HttpState {
 pub(crate) enum NotEntered {
     Full,
     Unready,
-    Refused(OidcError),
-}
-
-impl From<OidcError> for NotEntered {
-    fn from(error: OidcError) -> Self {
-        Self::Refused(error)
-    }
+    Refused(CallerAuthError),
 }
 
 impl NotEntered {
@@ -943,7 +1014,7 @@ impl NotEntered {
         match self {
             Self::Full => admission_limit_response(ADMISSION_LIMIT_RETRY_AFTER_MS),
             Self::Unready => cluster_unready_error(),
-            Self::Refused(error) => consumer_authentication_response(error, route),
+            Self::Refused(error) => caller_authentication_response(error, route),
         }
     }
 }
@@ -951,19 +1022,78 @@ impl NotEntered {
 /// What every route works with. A route's layers and extractors each copy it
 /// for each request, so a copy is one shared handle.
 #[derive(Clone)]
-pub(crate) struct HttpState(Arc<HttpStateFields>);
+pub(crate) struct HttpState {
+    fields: Arc<HttpStateFields>,
+    /// Request router's effective policy table.  Most routes use the shared
+    /// listener policy; an explicit proxy mount may carry its own immutable
+    /// policy without copying the rest of the listener state.
+    caller_auth: Arc<CallerAuth>,
+}
 
 impl core::ops::Deref for HttpState {
     type Target = HttpStateFields;
 
     fn deref(&self) -> &Self::Target {
-        &self.0
+        &self.fields
     }
 }
 
 impl From<HttpStateFields> for HttpState {
     fn from(fields: HttpStateFields) -> Self {
-        Self(Arc::new(fields))
+        let caller_auth = Arc::clone(&fields.caller_auth);
+        Self {
+            fields: Arc::new(fields),
+            caller_auth,
+        }
+    }
+}
+
+impl HttpState {
+    pub(crate) fn with_caller_auth(&self, caller_auth: Arc<CallerAuth>) -> Self {
+        Self {
+            fields: Arc::clone(&self.fields),
+            caller_auth,
+        }
+    }
+}
+
+/// Only typed values inserted by an embedding host or the dedicated pinned
+/// consumer TLS listener can reach a caller verifier. There is no identity
+/// header fallback.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CallerRequestExtensions {
+    pub(crate) trusted_context: Option<TrustedCallerContext>,
+    pub(crate) transport_identity: Option<tunnel_catalog::VerifiedTransportIdentity>,
+}
+
+impl<S> FromRequestParts<S> for CallerRequestExtensions
+where
+    S: Send + Sync,
+{
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        Ok(caller_request_extensions(&parts.extensions))
+    }
+}
+
+pub(crate) fn caller_request_extensions(extensions: &Extensions) -> CallerRequestExtensions {
+    let transport_identity = extensions.get::<VerifiedConsumerProxy>().and_then(|proxy| {
+        Some(tunnel_catalog::VerifiedTransportIdentity {
+            spki_sha256: *proxy.spki_sha256().as_bytes(),
+            certificate_not_before: chrono::DateTime::from_timestamp(
+                proxy.certificate_not_before(),
+                0,
+            )?,
+            certificate_expires_at: chrono::DateTime::from_timestamp(
+                proxy.certificate_expires_at(),
+                0,
+            )?,
+        })
+    });
+    CallerRequestExtensions {
+        trusted_context: extensions.get::<TrustedCallerContext>().cloned(),
+        transport_identity,
     }
 }
 
@@ -973,7 +1103,7 @@ pub(crate) struct HttpStateFields {
     /// Shared, so that a socket's task holds one pointer to it.
     pub(crate) handle: Arc<RelayHandle>,
     pub(crate) catalog: Option<SharedCatalog>,
-    pub(crate) oidc: Option<Arc<OidcVerifier>>,
+    pub(crate) caller_auth: Arc<CallerAuth>,
     pub(crate) limits: RelayLimits,
     /// Reserved before reading a request body; bounds aggregate materialization.
     /// This is the relay-global process bound and is deliberately not
@@ -1044,6 +1174,25 @@ pub fn router_with_peer(
         .merge(device_router_with_peer(handle, Some(catalog), limits, peer))
 }
 
+/// Build public and device routes with a provider-neutral caller policy.
+/// `CallerAuth::deny_by_default` lets an embedding configure only the routes
+/// assigned to external identities.
+pub fn router_with_caller_auth(
+    handle: RelayHandle,
+    catalog: SharedCatalog,
+    caller_auth: Arc<CallerAuth>,
+    limits: RelayLimits,
+) -> Router {
+    Router::new()
+        .merge(consumer_router_with_caller_auth(
+            handle.clone(),
+            catalog.clone(),
+            caller_auth,
+            limits.clone(),
+        ))
+        .merge(device_router_with_peer(handle, Some(catalog), limits, None))
+}
+
 pub fn consumer_router(
     handle: RelayHandle,
     catalog: SharedCatalog,
@@ -1051,6 +1200,26 @@ pub fn consumer_router(
     limits: RelayLimits,
 ) -> Router {
     consumer_router_with_peer(handle, catalog, oidc, limits, None)
+}
+
+/// Build consumer routes with a provider-neutral caller policy table.
+pub fn consumer_router_with_caller_auth(
+    handle: RelayHandle,
+    catalog: SharedCatalog,
+    caller_auth: Arc<CallerAuth>,
+    limits: RelayLimits,
+) -> Router {
+    consumer_router_with_caller_auth_and_peer_and_barriers(
+        handle,
+        catalog,
+        caller_auth,
+        limits,
+        None,
+        None,
+        None,
+        None,
+        crate::health::ReadinessChecks::default(),
+    )
 }
 
 /// Build consumer routes with optional direct owner forwarding.
@@ -1104,13 +1273,42 @@ pub fn consumer_router_with_peer_and_barriers(
     http_forward: Option<crate::http::forward::HttpForwardExports>,
     readiness: crate::health::ReadinessChecks,
 ) -> Router {
+    let caller_auth = Arc::new(CallerAuth::oidc(oidc).expect("valid OIDC caller policy"));
+    consumer_router_with_caller_auth_and_peer_and_barriers(
+        handle,
+        catalog,
+        caller_auth,
+        limits,
+        peer,
+        consumer_upgrade_barrier,
+        peer_admission_barrier,
+        http_forward,
+        readiness,
+    )
+}
+
+/// Build consumer routes with one provider-neutral route policy table.
+/// Admission and peer ownership use this same table; route handlers do not
+/// create provider-specific fallback paths.
+#[allow(clippy::too_many_arguments)]
+pub fn consumer_router_with_caller_auth_and_peer_and_barriers(
+    handle: RelayHandle,
+    catalog: SharedCatalog,
+    caller_auth: Arc<CallerAuth>,
+    limits: RelayLimits,
+    peer: Option<Arc<PeerRuntime>>,
+    consumer_upgrade_barrier: Option<Arc<ConsumerUpgradeBarrier>>,
+    peer_admission_barrier: Option<Arc<PeerAdmissionBarrier>>,
+    http_forward: Option<crate::http::forward::HttpForwardExports>,
+    readiness: crate::health::ReadinessChecks,
+) -> Router {
     let admission = Arc::new(Semaphore::new(limits.max_pending_operations));
     let scoped_admission = ScopedAdmission::for_limits(&limits, Arc::clone(&admission));
     let _ = handle.exit_counts().set(Arc::clone(&scoped_admission));
     let state = HttpState::from(HttpStateFields {
         handle: Arc::new(handle),
         catalog: Some(catalog),
-        oidc: Some(oidc),
+        caller_auth,
         scoped_admission,
         admission,
         connects: Arc::default(),
@@ -1122,76 +1320,86 @@ pub fn consumer_router_with_peer_and_barriers(
         http_forward: http_forward.map(Arc::new),
         device_key_proof: None,
     });
+    let proxy_only = state
+        .http_forward
+        .as_ref()
+        .is_some_and(|exports| crate::http::forward::is_http_proxy_only(exports));
+    let proxy_mounts = state
+        .http_forward
+        .as_ref()
+        .map(|exports| exports.proxy_mounts().to_vec())
+        .unwrap_or_default();
     let embedded_http_mounts = state
         .http_forward
         .as_ref()
         .map_or(&[][..], |exports| exports.embedded_http_mounts());
-    let proxy_only = embedded_http_mounts.is_empty()
-        && state
-            .http_forward
-            .as_ref()
-            .is_some_and(|exports| crate::http::forward::is_http_proxy_only(exports));
+    let has_mounts = !proxy_mounts.is_empty() || !embedded_http_mounts.is_empty();
     // `/version` rides with the health routes: wherever a relay answers
     // `/readyz` it also says which code it is.
     let health = health::router::<HttpState>(state.peer.clone(), readiness)
         .merge(crate::build_identity::router::<HttpState>());
-    let health = if proxy_only {
+    let health = if proxy_only && !has_mounts {
         health.layer(middleware::from_fn_with_state(
             state.clone(),
             crate::http::forward::http_proxy_health_gate,
         ))
+    } else if proxy_only {
+        health.layer(middleware::from_fn(
+            crate::http::forward::http_proxy_mount_health_gate,
+        ))
     } else {
         health
     };
-    if proxy_only {
-        Router::new()
+    if proxy_only && !has_mounts {
+        return Router::new()
             .merge(health)
             .fallback(crate::http::forward::http_proxy_route)
             .with_state(state)
-            .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
-    } else {
-        let router = Router::new()
-            .merge(health)
-            .route("/v1/devices", get(list_devices))
-            .route("/v1/devices/{device}/services", get(list_services))
-            .route("/v1/devices/{device}/services/{service}/echo", post(echo))
-            .route(
-                "/v1/devices/{device}/services/{service}/stream",
-                get(echo_stream),
-            )
-            // One URL for the descriptor and the upgrade, registered for every
-            // method so the 405 is this route's own typed answer rather than the
-            // router's fallback: the contract requires the filesystem error body
-            // there too.
-            .route(
-                "/v1/devices/{device}/services/{service}/fs",
-                axum::routing::any(crate::http::fs::fs_route),
-            );
-        let router = if embedded_http_mounts.is_empty() {
-            router
-                .route(
-                    "/v1/devices/{device}/services/{service}/http/{*path}",
-                    axum::routing::any(crate::http::forward::http_forward_route),
-                )
-                // M3-11: RFC 9728 protected-resource metadata for every
-                // `http-forward` route, at the path-inserted well-known location.
-                .route(
-                    "/.well-known/oauth-protected-resource/v1/devices/{device}/services/{service}/http/{*path}",
-                    get(crate::http::forward::authorization::protected_resource_metadata_route),
-                )
-        } else {
-            // A mounted proxy must not expose a second, dynamic HTTP target.
-            router
-        };
-        let router = router
-            // A known path with an unserved method is a typed not-dispatched
-            // rejection, so a GET/HEAD/OPTIONS shape at the POST-only echo route
-            // is proven never to select, reselect or dispatch to an owner.
-            .method_not_allowed_fallback(method_not_allowed);
-        crate::http::embedded_mount::add_routes(router, &state, embedded_http_mounts)
-            .with_state(state)
-            .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
+            .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES));
     }
+    let mut router = Router::new()
+        .merge(health)
+        .route("/v1/devices", get(list_devices))
+        .route("/v1/devices/{device}/services", get(list_services))
+        .route("/v1/devices/{device}/services/{service}/echo", post(echo))
+        .route(
+            "/v1/devices/{device}/services/{service}/stream",
+            get(echo_stream),
+        )
+        // One URL for the descriptor and upgrade. Its own handler returns
+        // the filesystem error body for methods it does not accept.
+        .route(
+            "/v1/devices/{device}/services/{service}/fs",
+            axum::routing::any(crate::http::fs::fs_route),
+        );
+    if !proxy_only {
+        router = router
+            .route(
+                "/v1/devices/{device}/services/{service}/http/{*path}",
+                axum::routing::any(crate::http::forward::http_forward_route),
+            )
+            // M3-11: RFC 9728 protected-resource metadata for HTTP forwarding.
+            .route(
+                "/.well-known/oauth-protected-resource/v1/devices/{device}/services/{service}/http/{*path}",
+                get(crate::http::forward::authorization::protected_resource_metadata_route),
+            );
+    }
+    for mount in proxy_mounts {
+        let handler = || {
+            axum::routing::any(crate::http::forward::http_proxy_mount_route)
+                .layer(Extension(mount.clone()))
+        };
+        let root = mount.path_prefix().trim_end_matches('/');
+        router = router
+            .route(mount.path_prefix(), handler())
+            .route(&format!("{root}/{{*path}}"), handler());
+    }
+    // A known path with an unserved method returns a typed not-dispatched
+    // outcome before selecting or dispatching to an owner.
+    crate::http::embedded_mount::add_routes(router, &state, embedded_http_mounts)
+        .method_not_allowed_fallback(method_not_allowed)
+        .with_state(state)
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
 }
 
 pub fn device_router(handle: RelayHandle, limits: RelayLimits) -> Router {
@@ -1353,7 +1561,10 @@ fn device_routes_and_state(
     let state = HttpState::from(HttpStateFields {
         handle: Arc::new(handle),
         catalog,
-        oidc: None,
+        caller_auth: Arc::new(
+            CallerAuth::deny_by_default(tunnel_catalog::CallerAuthLimits::default())
+                .expect("valid default caller authentication limits"),
+        ),
         // Device sockets authenticate with their own mTLS identity and are
         // already bounded per device by the actor; the consumer-side per-owner
         // bound is carried here only so both routers share one state type.
@@ -1393,7 +1604,10 @@ pub(crate) use self::discovery::*;
 use self::errors::*;
 pub(crate) use self::peer_ingress::*;
 
-pub use self::peer_ingress::{peer_ingress_handler, peer_ingress_handler_with_http_forward};
+pub use self::peer_ingress::{
+    peer_ingress_handler, peer_ingress_handler_with_caller_auth,
+    peer_ingress_handler_with_http_forward,
+};
 
 #[cfg(test)]
 mod tests;

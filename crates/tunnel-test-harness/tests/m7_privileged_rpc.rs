@@ -24,10 +24,13 @@ use chrono::{Duration as ChronoDuration, Utc};
 use http::StatusCode;
 use tokio::{sync::Notify, task::JoinHandle, time::timeout};
 use tokio_util::sync::CancellationToken;
-use tunnel_catalog::{Catalog, MemoryCatalog, OwnerClaim, OwnerToken, SharedCatalog};
+use tunnel_catalog::{
+    CallerKind, CallerPrincipal, Catalog, MemoryCatalog, OwnerClaim, OwnerToken, SharedCatalog,
+    VerifiedCallerContext as VerifiedCaller,
+};
 use tunnel_cluster::{
     envelope::{
-        ConsumerStreamsRequest, Destination, ForwardedConsumerBearer, InternalRequest,
+        ConsumerStreamsRequest, Destination, ForwardedCallerContext, InternalRequest,
         InternalRoute, OperationStatusRequest, PeerIdentity, RequestEnvelope, VerifiedPeerIdentity,
     },
     membership::{
@@ -440,9 +443,20 @@ impl<H> RpcFixtureParts<H> {
     }
 
     fn customer_envelope(&self) -> RequestEnvelope {
-        let bearer =
-            ForwardedConsumerBearer::new("m7-synthetic-customer.jwt", self.owner.token.clone())
-                .expect("synthetic customer bearer");
+        let caller = VerifiedCaller::new(
+            CallerPrincipal::new(
+                CallerKind::User,
+                edge_cases::CUSTOMER_ISSUER,
+                edge_cases::CUSTOMER_SUBJECT,
+            )
+            .expect("synthetic customer principal"),
+            None,
+            std::collections::BTreeSet::from([edge_cases::SHARED_REQUIRED_SCOPE.to_owned()]),
+            Utc::now() + ChronoDuration::seconds(30),
+        )
+        .expect("synthetic customer context");
+        let forwarded = ForwardedCallerContext::new(caller, self.owner.token.clone())
+            .expect("synthetic forwarded customer context");
         let mut envelope = RequestEnvelope::new(
             InternalRoute::ConsumerStreams,
             "m7-rpc-customer-request",
@@ -453,7 +467,9 @@ impl<H> RpcFixtureParts<H> {
             InternalRequest::ConsumerStreams(ConsumerStreamsRequest {
                 stream_id: edge_cases::SHARED_APPLICATION_ID.to_owned(),
                 required_scope: edge_cases::SHARED_REQUIRED_SCOPE.to_owned(),
-                bearer,
+                public_route: tunnel_catalog::CallerRoute::Unary,
+                is_upgrade: false,
+                caller: forwarded,
                 bytes: Vec::new(),
             }),
         );

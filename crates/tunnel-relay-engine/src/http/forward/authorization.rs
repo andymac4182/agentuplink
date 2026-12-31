@@ -25,7 +25,6 @@
 //! requires the `resource` value to equal.
 
 use axum::http::HeaderValue;
-use tunnel_catalog::OidcError;
 
 use super::*;
 
@@ -101,12 +100,12 @@ pub(crate) fn with_bearer_challenge(
     exports: &HttpForwardExports,
     headers: &HeaderMap,
     uri: &axum::http::Uri,
-    error: &OidcError,
+    error: &CallerAuthError,
     scopes: &[String],
 ) -> Response {
     let origin = resource_origin(exports, headers, uri);
     let path = resource_path(exports, uri);
-    if let Some(challenge) = bearer_challenge(origin.as_deref(), &path, error, scopes) {
+    if let Some(challenge) = caller_bearer_challenge(origin.as_deref(), &path, error, scopes) {
         response
             .headers_mut()
             .insert(header::WWW_AUTHENTICATE, challenge);
@@ -114,24 +113,37 @@ pub(crate) fn with_bearer_challenge(
     response
 }
 
-/// Format the protected-resource challenge without changing its credential
-/// verdict or the published scope set.
-pub(crate) fn bearer_challenge(
+/// Provider-neutral protected-resource challenge for a bearer route. The
+/// route policy supplies its advertised permissions; no provider error detail
+/// or credential is copied into the challenge.
+pub(crate) fn caller_bearer_challenge(
     origin: Option<&str>,
     resource_path: &str,
-    error: &OidcError,
+    error: &tunnel_catalog::CallerAuthError,
     scopes: &[String],
 ) -> Option<HeaderValue> {
+    use tunnel_catalog::{CallerAuthError, CallerVerificationError};
+
     let error_code = match error {
-        OidcError::MissingBearer => None,
-        OidcError::InvalidToken
-        | OidcError::DisallowedAlgorithm
-        | OidcError::MissingKeyId
-        | OidcError::UnknownKey
-        | OidcError::ClaimsRejected
-        | OidcError::UnknownConsumer => Some("invalid_token"),
-        OidcError::InsufficientScope => Some("insufficient_scope"),
-        OidcError::Catalog(_) | OidcError::InvalidConfiguration => return None,
+        CallerAuthError::MissingCredential
+        | CallerAuthError::Verification(CallerVerificationError::MissingCredential) => None,
+        CallerAuthError::InsufficientPermission
+        | CallerAuthError::Verification(CallerVerificationError::InsufficientPermission) => {
+            Some("insufficient_scope")
+        }
+        CallerAuthError::Catalog(_)
+        | CallerAuthError::CapacityExhausted
+        | CallerAuthError::MissingTrustedContext
+        | CallerAuthError::RouteNotConfigured
+        | CallerAuthError::ActorNotAllowed
+        | CallerAuthError::DelegationNotAllowed
+        | CallerAuthError::IssuerNotAllowed
+        | CallerAuthError::PermissionOutsideCeiling
+        | CallerAuthError::UpgradeMismatch
+        | CallerAuthError::InvalidPolicy
+        | CallerAuthError::Verification(CallerVerificationError::Unavailable)
+        | CallerAuthError::VerificationTimedOut => return None,
+        _ => Some("invalid_token"),
     };
     let mut parameters = Vec::new();
     if let Some(code) = error_code {
@@ -142,19 +154,8 @@ pub(crate) fn bearer_challenge(
             "resource_metadata=\"{origin}{PROTECTED_RESOURCE_WELL_KNOWN}{resource_path}\""
         ));
     }
-    // The same set the metadata's `scopes_supported` publishes (review of
-    // #173): a client that requests exactly these gets a usable token.
     parameters.push(format!("scope=\"{}\"", scopes.join(" ")));
     HeaderValue::from_str(&format!("Bearer {}", parameters.join(", "))).ok()
-}
-
-/// The scopes a token needs on an `http-forward` route: `http:invoke` and
-/// every scope the relay requires of all tokens.
-pub(crate) fn scopes_supported(oidc: &tunnel_catalog::OidcVerifier) -> Vec<String> {
-    let mut scopes: std::collections::BTreeSet<String> =
-        oidc.config().required_scopes.iter().cloned().collect();
-    scopes.insert(crate::HTTP_FORWARD_OPERATION.to_owned());
-    scopes.into_iter().collect()
 }
 
 /// `GET /.well-known/oauth-protected-resource/v1/devices/{device}/services/{service}/http/{*path}`:
@@ -172,7 +173,13 @@ pub(crate) async fn protected_resource_metadata_route(
             "not_dispatched",
         )
     };
-    let (Some(exports), Some(oidc)) = (state.http_forward.as_ref(), state.oidc.as_ref()) else {
+    let Some(exports) = state.http_forward.as_ref() else {
+        return not_found();
+    };
+    let Some(provider) = state
+        .caller_auth
+        .metadata_for(tunnel_catalog::CallerRoute::HttpForward)
+    else {
         return not_found();
     };
     if Uuid::parse_str(&device).is_err()
@@ -193,12 +200,29 @@ pub(crate) async fn protected_resource_metadata_route(
             "{origin}{}/v1/devices/{device}/services/{service}/http/{path}",
             exports.mount_prefix()
         ),
-        "authorization_servers": [oidc.config().issuer.clone()],
-        "scopes_supported": scopes_supported(oidc),
+        "authorization_servers": [provider.authorization_server],
+        "scopes_supported": scopes_supported_for_caller_auth(
+            &state.caller_auth,
+            tunnel_catalog::CallerRoute::HttpForward,
+        ),
         "bearer_methods_supported": ["header"],
         "resource_name": "Agent Uplink http-forward export",
     });
     (StatusCode::OK, Json(body)).into_response()
+}
+
+pub(crate) fn scopes_supported_for_caller_auth(
+    caller_auth: &tunnel_catalog::CallerAuth,
+    route: tunnel_catalog::CallerRoute,
+) -> Vec<String> {
+    let mut scopes: std::collections::BTreeSet<String> = caller_auth
+        .metadata_for(route)
+        .into_iter()
+        .flat_map(|metadata| metadata.scopes_supported)
+        .collect();
+    scopes.extend(caller_auth.permissions_for(route));
+    scopes.insert(crate::HTTP_FORWARD_OPERATION.to_owned());
+    scopes.into_iter().collect()
 }
 
 #[cfg(test)]
@@ -233,34 +257,36 @@ mod tests {
         let path = "/v1/devices/d/services/s/http/mcp";
         let origin = Some("https://relay.test");
         let value = |error| {
-            bearer_challenge(origin, path, &error, &["http:invoke".to_owned()])
+            caller_bearer_challenge(origin, path, &error, &["http:invoke".to_owned()])
                 .map(|value| value.to_str().expect("ASCII").to_owned())
         };
         let metadata = "resource_metadata=\"https://relay.test/.well-known/oauth-protected-resource/v1/devices/d/services/s/http/mcp\"";
         assert_eq!(
-            value(OidcError::MissingBearer).as_deref(),
+            value(CallerAuthError::MissingCredential).as_deref(),
             Some(format!("Bearer {metadata}, scope=\"http:invoke\"").as_str())
         );
         assert_eq!(
-            value(OidcError::ClaimsRejected).as_deref(),
+            value(CallerAuthError::Expired).as_deref(),
             Some(
                 format!("Bearer error=\"invalid_token\", {metadata}, scope=\"http:invoke\"")
                     .as_str()
             )
         );
         assert_eq!(
-            value(OidcError::InsufficientScope).as_deref(),
+            value(CallerAuthError::InsufficientPermission).as_deref(),
             Some(
                 format!("Bearer error=\"insufficient_scope\", {metadata}, scope=\"http:invoke\"")
                     .as_str()
             )
         );
-        assert_eq!(value(OidcError::InvalidConfiguration), None);
+        assert_eq!(value(CallerAuthError::InvalidPolicy), None);
+        assert_eq!(value(CallerAuthError::ActorNotAllowed), None);
+        assert_eq!(value(CallerAuthError::DelegationNotAllowed), None);
         assert_eq!(
-            bearer_challenge(
+            caller_bearer_challenge(
                 None,
                 path,
-                &OidcError::MissingBearer,
+                &CallerAuthError::MissingCredential,
                 &["http:invoke".to_owned()]
             )
             .map(|value| value.to_str().expect("ASCII").to_owned())
@@ -279,7 +305,7 @@ mod tests {
             &HttpForwardExports::new(),
             &headers,
             &uri,
-            &OidcError::ClaimsRejected,
+            &CallerAuthError::Expired,
             &["http:invoke".to_owned()],
         );
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);

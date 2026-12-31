@@ -503,6 +503,94 @@ async fn m7_attachment_tickets_are_one_use_owner_and_binding_bound() {
 
 #[tokio::test]
 #[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn m7_recovery_keeps_longer_tickets_indexed_when_shorter_tickets_expire() {
+    let (catalog, fixture, namespace) = catalog().await;
+    let owner = catalog
+        .claim_owner(&claim_request(&fixture, "m7-incarnation", "node-a"))
+        .await
+        .expect("claim owner");
+    let long = AttachmentTicketIssueRequest {
+        tenant_id: fixture.devices[0].tenant_id,
+        device_id: fixture.devices[0].device_id,
+        spki_fingerprint: fixture.credentials[0].spki_fingerprint.clone(),
+        owner: owner.token.clone(),
+        generation: 1,
+        connection_id: "long".into(),
+        purpose: "initial".into(),
+        binding_digest: "binding-a".into(),
+        expires_at: Utc::now() + Duration::seconds(20),
+    };
+    let index = format!(
+        "tunnel-catalog:{namespace}:coord:tickets:m7-incarnation:{}:{}",
+        long.tenant_id, long.device_id
+    );
+    let mut raw = raw_connection().await;
+    catalog
+        .issue_attachment_ticket(&AttachmentTicketIssueRequest {
+            connection_id: "first".into(),
+            expires_at: Utc::now() + Duration::seconds(4),
+            ..long.clone()
+        })
+        .await
+        .expect("earlier ticket");
+    let ticket = catalog
+        .issue_attachment_ticket(&long)
+        .await
+        .expect("long ticket");
+    let short = AttachmentTicketIssueRequest {
+        connection_id: "short".into(),
+        expires_at: Utc::now() + Duration::seconds(1),
+        ..long.clone()
+    };
+    catalog
+        .issue_attachment_ticket(&short)
+        .await
+        .expect("short ticket");
+    let ttl_ms: i64 = redis::cmd("PTTL")
+        .arg(&index)
+        .query_async(&mut raw)
+        .await
+        .expect("shared deadline");
+    assert!(
+        ttl_ms > 4_000 && ttl_ms <= 20_000,
+        "index must cover the longest deadline"
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(1_050)).await;
+    let members: usize = redis::cmd("ZCARD")
+        .arg(&index)
+        .query_async(&mut raw)
+        .await
+        .expect("live and lazily pruned members");
+    assert_eq!(members, 3);
+    catalog
+        .observe_durable_catalog()
+        .await
+        .expect("expired member is harmless");
+    let consume = AttachmentTicketConsumeRequest {
+        ticket: ticket.ticket,
+        tenant_id: long.tenant_id,
+        device_id: long.device_id,
+        spki_fingerprint: long.spki_fingerprint,
+        owner: long.owner,
+        generation: long.generation,
+        connection_id: long.connection_id,
+        purpose: long.purpose,
+        binding_digest: long.binding_digest,
+    };
+    catalog
+        .consume_attachment_ticket(&consume)
+        .await
+        .expect("live ticket");
+    catalog
+        .observe_durable_catalog()
+        .await
+        .expect("replay record is harmless");
+    assert!(catalog.consume_attachment_ticket(&consume).await.is_err());
+    cleanup(&catalog).await;
+}
+
+#[tokio::test]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
 async fn m7_ticket_is_fenced_when_the_bound_credential_is_revoked() {
     let (catalog, fixture, _namespace) = catalog().await;
     let owner = catalog

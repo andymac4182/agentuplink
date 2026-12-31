@@ -2000,6 +2000,30 @@ impl SpkiReplacementFixture {
 // Harness peer client: present one certificate to relay A's private listener
 // ---------------------------------------------------------------------------
 
+#[tokio::test]
+async fn a_silent_peer_probe_drains_before_the_endpoint_deadline() -> Result<()> {
+    // Receive the Initial but send no ACK. When the probe expires, Quinn
+    // still has to drain the connection without a measured round trip.
+    let sink = std::net::UdpSocket::bind("127.0.0.1:0")?;
+    sink.set_nonblocking(true)?;
+    let pki = FixturePki::new()?;
+    let peer = pki.issue_peer("relay-a")?;
+    let pin = spki_sha256_from_der(&peer.certificate_der)
+        .map_err(|error| HarnessError::Pki(format!("relay-a SPKI: {error}")))?;
+    let client = credential("probe", &pki.issue_peer("relay-b")?, &pki);
+    let outcome = probe_relay_peer(
+        sink.local_addr()?,
+        &client,
+        &pki.peer_ca.certificate_pem,
+        pin,
+        Duration::from_millis(250),
+    )
+    .await?;
+    assert!(sink.recv(&mut [0; 2048])? > 0);
+    assert_eq!(outcome, PeerProbeOutcome::Rejected("timeout".into()));
+    Ok(())
+}
+
 async fn probe_relay_peer(
     relay_peer_bind: SocketAddr,
     credential: &PeerCredential,
@@ -2007,17 +2031,24 @@ async fn probe_relay_peer(
     relay_spki: SpkiSha256,
     deadline: Duration,
 ) -> Result<PeerProbeOutcome> {
-    let client_config = load_peer_client_config_from_pem(
+    let mut client_config = load_peer_client_config_from_pem(
         credential.chain_pem.as_bytes(),
         credential.key_pem.as_bytes(),
         peer_ca_pem.as_bytes(),
     )
     .map_err(|error| HarnessError::Pki(format!("{} peer client TLS: {error}", credential.label)))?;
+    // Match the relay's transport settings on the endpoint as well as the
+    // pool. Before the first ACK, Quinn derives its drain time from the
+    // initial RTT. Its stock estimate can exceed our two-second shutdown.
+    let limits = PeerTransportLimits::default();
+    limits
+        .apply_to_client_config(&mut client_config)
+        .map_err(|error| HarnessError::Process(format!("peer probe transport: {error}")))?;
     let mut endpoint = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))?;
     endpoint.set_default_client_config(client_config);
     let pins = ApprovedPeerPins::new([relay_spki])
         .map_err(|error| HarnessError::Pki(format!("relay pin set: {error}")))?;
-    let client = PeerClient::new(endpoint.clone(), pins, PeerTransportLimits::default())
+    let client = PeerClient::new(endpoint.clone(), pins, limits)
         .map_err(|error| HarnessError::Process(format!("peer client: {error}")))?;
     let outcome = timeout(deadline, async {
         let connection = match client
@@ -2557,6 +2588,8 @@ fn write_client_config(
     let config = ConnectConfig {
         device_id: device_id.to_string(),
         relay_url: format!("wss://localhost:{}/v1/tunnel/control", device_bind.port()),
+        gateway_credential_file: None,
+        viewer_mtls: None,
         credentials: CredentialConfig {
             client_certificate: certificate_path,
             client_key: key_path,

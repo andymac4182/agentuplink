@@ -27,6 +27,8 @@ describing a procedure the code does not have.**
 For first enrollment, see [device approval and certificate renewal](device-certificate-lifecycle.md).
 For two independent devices serving the same HTTP endpoint, see
 [active-active groups](http-proxy.md#active-active-client-groups).
+For the stock single-node relay behind an HTTPS-terminating proxy, see
+[proxy-terminated deployment](proxy-terminated-deployment.md).
 
 > **Same-device credential replacement (M6-C56).** The earlier limitation was
 > deferred by owner decision on 2026-09-25; it is superseded by the operator
@@ -501,6 +503,14 @@ valid (M6-C54).
 
 ### 2.2 Relay listener identities
 
+For a gateway deployment, choose the [listener and identity policies](deployment-extensions.md)
+first. A [single private origin](proxy-terminated-deployment.md) uses
+`[proxy_terminated]` and requires a device key proof on every WebSocket.
+For forwarded viewer certificates, use the dedicated TLS listener and
+[`[protected_proxy]`](protected-proxy.md). Exits can read an independent
+[gateway credential](gateway-credentials.md) from an owner-only broker file
+before each handshake. The table below describes the direct listeners.
+
 The relay reads PEM files named in its configuration. It generates none of
 them, and `check-serve-config` validates the names without reading the files.
 See `examples/m1-relay.toml`:
@@ -509,6 +519,7 @@ See `examples/m1-relay.toml`:
 | --- | --- |
 | `consumer_tls_cert_chain`, `consumer_tls_private_key` | Server certificate and key for the public consumer HTTPS listener |
 | `consumer_tls_client_ca` (optional) | CA for consumer client certificates, only if consumers must also use mTLS |
+| `[caller_verification]` (optional) | [External service, delegated-user and staff policies](caller-verification.md), including pinned gateway handoff. Only routes assigned to OIDC need OIDC settings. |
 | `device_tls_cert_chain`, `device_tls_private_key` | Server certificate and key for the device mTLS listener |
 | `device_tls_client_ca` | CA that issued device certificates (section 2.1) |
 | `oidc_issuer`, `oidc_audience`, `oidc_jwks_path` | Your consumer identity issuer, accepted audiences, and either a local JWKS file or one to eight distinct HTTPS JWKS URLs |
@@ -850,10 +861,12 @@ file for a secret URL, or set `redis_url` in the profile. You can supply
 separate CA and client-certificate files. [redis-tls.md](redis-tls.md) gives the
 fields and the file rules. If the URL carries a password, the relay redacts it
 from its errors, but the URL is still in the configuration file, so protect that
-file like a key. Use the provider's writable primary DNS endpoint with Redis
-cluster mode disabled (and database 0 where required); the relay rejects
-ElastiCache `clustercfg`, serverless and read-only endpoints and does not
-perform automatic promotion. **Do not disable Redis's `default` user when the append-only
+file like a key. For the default standalone profile, use the provider's
+writable primary DNS endpoint with Redis cluster mode disabled and database 0
+where required. This profile rejects ElastiCache `clustercfg`, serverless and
+read-only endpoints. Use the explicit [partition profile](redis-cluster.md)
+for a cluster configuration endpoint. Neither profile automatically approves
+a replacement primary. **Do not disable Redis's `default` user when the append-only
 file is on** (M6-C66): with `user default off` and the relay on its own ACL
 user, Redis 8.4.0 refused to replay the relay's `MULTI`/`EXEC` transactions from
 the append-only file on restart (1,298 `NOPERM` errors in its log) and came back
@@ -861,6 +874,14 @@ with 5 keys, none of them a tenant, device or credential. With `default`
 enabled behind the same password, the same file replayed to 69 keys. No least-privilege Redis ACL for the relay has been derived or
 tested; the Redis durability settings the design needs are in
 [cluster.md](cluster.md#redis-durability-backup-and-recovery).
+
+The standalone endpoint rule above is the default. An explicit `[redis_cluster]`
+table selects one fixed hash-slot partition for the relay or embedded profile;
+it requires `rediss://`, database 0, and an operator allow-list of the
+configuration endpoint and topology hosts. It is not a client routing setting
+and it cannot use the single-run restart-continuity shortcut. See
+[Redis Cluster catalog partitions](redis-cluster.md) for provisioning, safe
+migration, recovery and rollback.
 
 When `serve`, `activate-first-incarnation`, `provision-catalog`,
 `recovery-observe` or `recover` cannot open Redis, the error names where and
@@ -932,7 +953,7 @@ their own user and device on your relay:
 
 | Command | What it does |
 | --- | --- |
-| `add-user --records USER.toml` | Adds one user, bound to the `sub` your identity issuer gives them, as a member of an existing tenant |
+| `add-user --records USER.toml` | Adds a member of an existing tenant by OIDC subject or a [configured external identity](caller-verification.md#provision-identities) |
 | `add-device --records DEVICE.toml` | Adds one device, owned by an existing member, with the credential of its issued certificate |
 | `add-credential --records CREDENTIAL.toml` | Adds a fresh key/certificate to an existing active device, keeps `previous_credential` through an explicit overlap of no more than 24 hours, and requires the new certificate expiry to extend the predecessor |
 | `add-service --records SERVICE.toml` | Adds one service to an existing device, of the types in section 2.3 |
@@ -1119,9 +1140,11 @@ leave a namespace partly provisioned; one left partly written by an earlier
 ## 3. Deployment
 
 Redis is the only coordination store. There is no second store and no local
-catalog. One Redis primary serves every relay; use its managed primary DNS name
-with cluster mode off, not a cluster-mode/read-only/failover endpoint; there is
-no automatic failover.
+catalog. The standalone profile uses one managed primary with cluster mode
+off. The explicit Redis Cluster profile uses one operator-selected partition
+per profile. Neither profile turns asynchronous Redis replication into a
+consensus or automatic continuity proof; uncertain authority requires the
+documented recovery workflow.
 
 For end-user deployments, keep Redis, `tunnel-relay`, `tunnel-authority` and
 any public Node/HTTP server on controlled server hosts. Install
@@ -1966,6 +1989,16 @@ relay does not serve a customer whose stored settings hold one: its log says
 that they cannot be read. Without a setting the older version does what it did
 before that setting existed.
 
+For a gateway or partitioned deployment, first restore a complete profile
+the older release can serve. Keep traffic fenced until the replacement
+listener and identity policies have been tested. Removing `redis_cluster`
+changes the catalog keys the relay looks up. Follow the
+[partition rollback procedure](redis-cluster.md#migration-from-standalone-redis)
+and reconcile any later revocations before serving. When the
+[private caller envelope](caller-auth.md) changes, roll back all relay peers
+together. Do not disable a required device proof or gateway check to make
+an older binary start.
+
 1. While the newer relay still runs, take the settings below out of each file.
    For a customer's file use the newer program's `tunnel-relay public update`.
 2. Check each file with the **older** programs: `tunnel-relay check-serve-config
@@ -1985,12 +2018,16 @@ New since 69a34bf1:
 | File of the | Take out | What it does |
 | --- | --- | --- |
 | customer | `http_proxy.connect` | Open connections to where a caller says, as far as the device's owner allows (`connect_policies`). |
+| exit node | `connection.device_auth = "mtls-and-key-proof"` | Authenticate the edge with viewer mTLS and prove possession of the same device credential to the relay on each upgraded WebSocket. |
 | exit node | `connection.follow_network` | Act as soon as this host reaches the relay from another address, as after a change of Wi-Fi network, instead of waiting for silence. |
 | exit node | `connection.tcp_congestion` | How this exit's operating system paces WebSocket and HTTP/2 uploads to the relay: `"system"` (default, whatever the host uses), `"cubic"` or the opt-in `"bbr"`. |
 | exit node | `exports.ID.proxy.connect_allow` | With `options.connect`, what may be opened through this service, such as `tcp:5900` for this device (docs/connect.md). |
 | exit node | `exports.ID.proxy.keep_idle_seconds` | How many seconds an unused connection to the service is kept for the same caller, at most 60; 0 keeps none. |
 | exit node | `exports.ID.proxy.options.connect` | Open connections to where a caller says, as far as the device's owner allows (`connect_policies`). |
+| exit node | `gateway_credential_file` | Read an origin-bound credential from an owner-only broker file before each device WebSocket handshake. |
 | exit node | `limits.http_open_renew` | Offer to keep a permission offer fresh for 30 seconds after a call, with one small message a second. |
+| exit node | `viewer_mtls` | Present a separate client certificate to the WebSocket gateway and prove the device key to the relay. |
+| relay | `caller_verification` | Optional verification of service, delegated and staff credentials. |
 | relay | `cluster.even_out_per_second` | How many exits a second this relay may let go to other relays while it holds more than a quarter above the average of all relays (task row M7-C269). |
 | relay | `cluster.leave_seconds` | How long this relay may take, when it is told to stop, to let its exits go to other relays first (task row M7-C266). |
 | relay | `device_follow_network` | Keep up with a device that changes network. |
@@ -2002,6 +2039,10 @@ New since 69a34bf1:
 | relay | `http_body_zstd_max_busy_percent` | Leave the bodies of new calls plain while this relay's threads are at least this busy, in percent, `1..=100`. |
 | relay | `http_open_renew` | Keep an offer fresh for the exits in use. |
 | relay | `max_waiting_calls` | Calls that may wait up to 2 seconds for one of the relay's own `max_pending_operations` places, `0..=8192`. |
+| relay | `protected_proxy` | Opt in to a generic protected final proxy hop that carries viewer certificates in `Client-Cert` request headers. |
+| relay | `proxy_terminated` | Opt-in stock process behind an HTTPS-terminating reverse proxy. |
+| relay | `recovery.deployment_id` | For a single relay with a Redis Cluster partition, the independent deployment identity used by the recovery approver. |
+| relay | `redis_cluster` | Explicitly select one operator-provisioned Redis Cluster catalog partition. |
 | relay | `redis_transport` | Which connections to Redis `redis-transport` carries in place of redis-rs: `"off"`, `"maintenance"` or `"authorization"`. |
 | relay | `share_exit_between_callers` | Keep places on an exit free for callers with few calls open there. |
 <!-- settings-since: end -->

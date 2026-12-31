@@ -21,9 +21,17 @@ mod demo_catalog;
 mod demo_certificate;
 #[cfg(unix)]
 mod demo_enrollment;
+mod redis_partitions;
 
+use axum::{
+    extract::State,
+    http::{StatusCode, header::HOST},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+};
 use chrono::Utc;
 use std::{
+    collections::HashSet,
     env,
     error::Error,
     ffi::{OsStr, OsString},
@@ -34,7 +42,12 @@ use std::{
     time::Duration,
 };
 
+use axum::Router;
+use axum::extract::Request;
 use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+use tokio::task::{JoinHandle, JoinSet};
+use tokio_util::sync::CancellationToken;
 use tracing_subscriber::{EnvFilter, fmt};
 use tunnel_catalog::{CatalogConnectionFailure, RedisCatalog, SharedCatalog};
 use tunnel_relay::{
@@ -212,6 +225,7 @@ struct ServeInterrupted {
 #[derive(Clone, Copy, Debug)]
 enum ServePhase {
     Startup,
+    PartitionStartup,
     Drain(StopSignal),
     /// A finite writing command abandoned by a second stop request.
     Command {
@@ -226,6 +240,11 @@ impl std::fmt::Display for ServeInterrupted {
             ServePhase::Startup => write!(
                 formatter,
                 "{} received during startup; serve stopped before any listener was serving",
+                self.signal.name()
+            ),
+            ServePhase::PartitionStartup => write!(
+                formatter,
+                "{} received while starting the partition group",
                 self.signal.name()
             ),
             ServePhase::Drain(first) => write!(
@@ -344,6 +363,12 @@ async fn run() -> Result<(), Box<dyn Error>> {
             if command == OsStr::new("check-serve-config") && flag == OsStr::new("--config") =>
         {
             check_serve_config(Path::new(path))?;
+        }
+        [command, rest @ ..] if rest.len() >= 4 && command == OsStr::new("check-serve-config") => {
+            redis_partitions::check(rest)?;
+        }
+        [command, rest @ ..] if rest.len() >= 4 && command == OsStr::new("serve") => {
+            redis_partitions::serve(rest).await?;
         }
         [command, flag, path]
             if command == OsStr::new("check-credentials") && flag == OsStr::new("--config") =>
@@ -528,6 +553,13 @@ async fn run() -> Result<(), Box<dyn Error>> {
 /// a certificate from a relay that exits on every start.
 fn check_credentials(path: &Path) -> Result<(), Box<dyn Error>> {
     let config = ServeFile::parse(&fs::read_to_string(path)?)?.config;
+    if config.proxy_terminated.is_some() {
+        println!(
+            "This proxy-terminated profile has no relay TLS serving key: the HTTPS terminator owns the public certificate. Device TLS identities are checked through protocol key proof against the configured device CA ({}).",
+            config.device_tls_client_ca.display()
+        );
+        return Ok(());
+    }
     if !config.has_own_listeners() {
         println!(
             "This configuration has no listener of its own (a relay embedded in a host process): there is no serving credential to check."
@@ -648,15 +680,34 @@ fn check_credentials(path: &Path) -> Result<(), Box<dyn Error>> {
 
 fn check_serve_config(path: &Path) -> Result<(), Box<dyn Error>> {
     let config = ServeFile::parse(&fs::read_to_string(path)?)?.config;
+    if let Some(proxy) = &config.proxy_terminated {
+        println!(
+            "Proxy-terminated single-node serving configuration is valid: origin_bind={} protocol=http/1.1 relay_hostnames={} trusted_proxy_cidrs={} path_prefix={} recovery={}. `serve` owns this one HTTP/1.1 listener; the configured HTTPS proxy terminates public TLS and only the listed source networks and Host names are admitted. This command validated the configuration document only; it opened no socket, contacted no Redis authority, and read no credential material.",
+            proxy.bind,
+            proxy.relay_hostnames.len(),
+            proxy.trusted_proxy_cidrs.len(),
+            proxy.path_prefix.as_deref().unwrap_or("/"),
+            if config.recovery.is_some() {
+                "configured"
+            } else {
+                "absent"
+            },
+        );
+        return Ok(());
+    }
     if let Some(embedded) = &config.embedded {
         // An embedded relay has no listener of its own to name.
         println!(
-            "Relay embedded configuration is valid: relay_hostnames={} path_prefix={} drop_request_headers={} cluster=configured recovery={}. \
+            "Relay embedded configuration is valid: relay_hostnames={} path_prefix={} drop_request_headers={} cluster=configured redis_cluster={} recovery={}. \
              It is for a relay embedded in a host process; `serve` does not run it. \
              This command validated the configuration document only; it opened no socket, contacted no Redis authority, and read no credential material.",
             embedded.relay_hostnames.len(),
             embedded.path_prefix.as_deref().unwrap_or("/"),
             embedded.drop_request_headers.len(),
+            config.redis_cluster.as_ref().map_or_else(
+                || "absent".to_owned(),
+                |profile| { format!("partition={}", profile.partition) }
+            ),
             if config.recovery.is_some() {
                 "configured"
             } else {
@@ -668,6 +719,11 @@ fn check_serve_config(path: &Path) -> Result<(), Box<dyn Error>> {
     if config.cloudfront.is_some() {
         println!(
             "Device transport uses CloudFront viewer mTLS passthrough over WebSocket with a pinned origin client."
+        );
+    }
+    if config.protected_proxy.is_some() {
+        println!(
+            "Device transport uses protected proxy viewer-certificate passthrough over WebSocket with a pinned final TLS hop."
         );
     }
     #[cfg(feature = "public")]
@@ -682,7 +738,7 @@ fn check_serve_config(path: &Path) -> Result<(), Box<dyn Error>> {
         }
     };
     println!(
-        "Relay serving configuration is valid: consumer_bind={} device_bind={} cluster={} recovery={}. \
+        "Relay serving configuration is valid: consumer_bind={} device_bind={} cluster={} redis_cluster={} recovery={}. \
          This command validated the configuration document only; it opened no socket, contacted no Redis authority, and read no credential material.",
         bind(config.consumer_bind),
         bind(config.device_bind),
@@ -691,6 +747,10 @@ fn check_serve_config(path: &Path) -> Result<(), Box<dyn Error>> {
         } else {
             "absent"
         },
+        config.redis_cluster.as_ref().map_or_else(
+            || "absent".to_owned(),
+            |profile| { format!("partition={}", profile.partition) }
+        ),
         if config.recovery.is_some() {
             "configured"
         } else {
@@ -879,9 +939,11 @@ fn checked_recovery_config(config: &ServeConfig) -> Result<RecoveryWorkflowConfi
         .recovery
         .as_ref()
         .ok_or("recovery commands require a [recovery] configuration section")?;
-    let cluster = config
+    let deployment_id = config
         .cluster
         .as_ref()
+        .map(|cluster| cluster.deployment_id.as_str())
+        .or(recovery.deployment_id.as_deref())
         .ok_or("recovery commands require [cluster].deployment_id")?;
     let redis_tls_material = RedisTlsMaterialPaths {
         root_ca_path: recovery
@@ -911,13 +973,14 @@ fn checked_recovery_config(config: &ServeConfig) -> Result<RecoveryWorkflowConfi
         .unwrap_or(&config.deployment_incarnation);
     Ok(RecoveryWorkflowConfig::new(
         redis_url,
-        &cluster.deployment_id,
+        deployment_id,
         &config.redis_namespace,
         deployment_incarnation,
         recovery.fence_path.clone(),
         recovery.trusted_keys_path.clone(),
         redis_tls_material,
-    )?)
+    )?
+    .with_redis_cluster(config.redis_cluster.clone())?)
 }
 
 async fn recovery_initialize(args: &[OsString]) -> Result<(), Box<dyn Error>> {
@@ -925,10 +988,8 @@ async fn recovery_initialize(args: &[OsString]) -> Result<(), Box<dyn Error>> {
     let config_path = parsed.config_path.expect("validated recovery config path");
     let config = ServeFile::parse(&fs::read_to_string(&config_path)?)?.config;
     let workflow = checked_recovery_config(&config)?;
-    let identity = RecoveryFenceIdentity::new(
-        workflow.deployment_id.clone(),
-        workflow.redis_namespace.clone(),
-    )?;
+    let identity =
+        RecoveryFenceIdentity::new(workflow.deployment_id.clone(), workflow.recovery_scope())?;
     let fence_path = workflow.fence_path.clone();
     tokio::task::spawn_blocking(move || {
         RecoveryApprovalVersionStore::bootstrap(fence_path, identity)
@@ -937,7 +998,8 @@ async fn recovery_initialize(args: &[OsString]) -> Result<(), Box<dyn Error>> {
     .map_err(|_| "recovery fence initialization task failed")??;
     println!(
         "Initialized recovery approval fence for deployment {} namespace {}.",
-        workflow.deployment_id, workflow.redis_namespace
+        workflow.deployment_id,
+        workflow.recovery_scope(),
     );
     Ok(())
 }
@@ -993,13 +1055,35 @@ async fn serve(path: &Path) -> Result<(), Box<dyn Error>> {
         Serving::Single {
             running,
             continuity,
+            mut proxy_ingress,
             #[cfg(feature = "public")]
             public,
         } => {
-            let signal = stop.recv().await?;
+            let signal = if let Some(proxy_ingress) = &mut proxy_ingress {
+                tokio::select! {
+                    signal = stop.recv() => signal?,
+                    result = &mut proxy_ingress.task => {
+                        if let Some(continuity) = continuity {
+                            continuity.stop();
+                        }
+                        let _ = running.shutdown().await;
+                        let error = match result {
+                            Ok(Ok(())) => "listener ended without a stop request".to_owned(),
+                            Ok(Err(error)) => error.to_string(),
+                            Err(error) => format!("listener task failed: {error}"),
+                        };
+                        return Err(format!("proxy-terminated origin listener stopped: {error}").into());
+                    }
+                }
+            } else {
+                stop.recv().await?
+            };
             eprintln!("tunnel-relay stopping: signal={}", signal.name());
             if let Some(continuity) = continuity {
                 continuity.stop();
+            }
+            if let Some(proxy_ingress) = &mut proxy_ingress {
+                proxy_ingress.stop_accepting().await?;
             }
             drain_unless_interrupted(&mut stop, signal, async move {
                 #[cfg(feature = "public")]
@@ -1009,6 +1093,9 @@ async fn serve(path: &Path) -> Result<(), Box<dyn Error>> {
                 running.shutdown().await.map_err(Into::into)
             })
             .await?;
+            if let Some(proxy_ingress) = proxy_ingress {
+                proxy_ingress.finish().await?;
+            }
             eprintln!("tunnel-relay stopped: signal={}", signal.name());
             Ok(())
         }
@@ -1023,11 +1110,173 @@ enum Serving {
     Single {
         running: tunnel_relay::RunningRelay,
         continuity: Option<ContinuityTask>,
+        /// The single plain HTTP/1.1 origin listener, when this process is
+        /// configured behind an HTTPS terminator.
+        proxy_ingress: Option<ProxyTerminatedListener>,
         /// With `[public]`.
         #[cfg(feature = "public")]
         public: Option<tunnel_public::Service>,
     },
     Cluster(ClusterServing),
+}
+
+/// The owned origin accept loop for `[proxy_terminated]`.
+struct ProxyTerminatedListener {
+    stop: CancellationToken,
+    ended: CancellationToken,
+    stopped_accepting: Option<oneshot::Receiver<()>>,
+    task: JoinHandle<Result<(), std::io::Error>>,
+}
+
+impl ProxyTerminatedListener {
+    fn start(
+        listener: TcpListener,
+        router: Router,
+        config: &tunnel_relay::ProxyTerminatedConfig,
+        relay_stop: tokio_util::sync::WaitForCancellationFutureOwned,
+        max_connections: usize,
+    ) -> Result<Self, Box<dyn Error>> {
+        let networks = config.trusted_proxy_networks();
+        let hostnames = config
+            .relay_hostnames
+            .iter()
+            .filter_map(|hostname| {
+                tunnel_protocol::device_proof::normalize_relay_hostname(hostname)
+            })
+            .collect::<HashSet<_>>();
+        let router = router.layer(middleware::from_fn_with_state(
+            Arc::new(hostnames),
+            require_configured_proxy_host,
+        ));
+        let stop = CancellationToken::new();
+        let (stopped_tx, stopped_accepting) = oneshot::channel();
+        let serving = serve_proxy_origin(
+            listener,
+            router,
+            networks,
+            stop.clone(),
+            relay_stop,
+            max_connections,
+            stopped_tx,
+        );
+        // The partition supervisor also needs to notice a listener failure
+        // while a later partition is still starting. Keep the join handle
+        // here for orderly drain and preserve failures, including panics.
+        let ended = CancellationToken::new();
+        let on_drop = ended.clone().drop_guard();
+        let task = tokio::spawn(async move {
+            let _on_drop = on_drop;
+            serving.await
+        });
+        Ok(Self {
+            stop,
+            ended,
+            stopped_accepting: Some(stopped_accepting),
+            task,
+        })
+    }
+
+    async fn stop_accepting(&mut self) -> Result<(), Box<dyn Error>> {
+        self.stop.cancel();
+        if let Some(stopped) = self.stopped_accepting.take() {
+            stopped.await.map_err(|error| {
+                format!("proxy-terminated listener accept loop did not stop: {error}")
+            })?;
+        }
+        Ok(())
+    }
+
+    async fn finish(self) -> Result<(), Box<dyn Error>> {
+        self.task.await??;
+        Ok(())
+    }
+}
+
+async fn require_configured_proxy_host(
+    State(hostnames): State<Arc<HashSet<String>>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let configured_host = request.headers().get_all(HOST).iter().collect::<Vec<_>>();
+    let allowed = (configured_host.len() == 1)
+        .then(|| configured_host[0].to_str().ok())
+        .flatten()
+        .and_then(|authority| authority.parse::<http::uri::Authority>().ok())
+        .filter(|authority| !authority.as_str().contains('@'))
+        .and_then(|authority| {
+            tunnel_protocol::device_proof::normalize_relay_hostname(authority.host())
+        })
+        .is_some_and(|hostname| hostnames.contains(&hostname));
+    if allowed {
+        next.run(request).await
+    } else {
+        StatusCode::MISDIRECTED_REQUEST.into_response()
+    }
+}
+
+async fn serve_proxy_origin(
+    listener: TcpListener,
+    router: Router,
+    networks: Vec<tunnel_relay::TrustedProxyCidr>,
+    stop: CancellationToken,
+    relay_stop: tokio_util::sync::WaitForCancellationFutureOwned,
+    max_connections: usize,
+    stopped_accepting: oneshot::Sender<()>,
+) -> Result<(), std::io::Error> {
+    let permits = Arc::new(tokio::sync::Semaphore::new(max_connections));
+    let connections_stop = CancellationToken::new();
+    let mut connections = JoinSet::new();
+    tokio::pin!(relay_stop);
+    let mut relay_stopped = false;
+    let accept_result = loop {
+        tokio::select! {
+            _ = stop.cancelled() => break Ok(()),
+            _ = &mut relay_stop => {
+                relay_stopped = true;
+                break Ok(());
+            }
+            joined = connections.join_next(), if !connections.is_empty() => {
+                let _ = joined;
+            }
+            accepted = listener.accept() => {
+                let (socket, peer) = match accepted {
+                    Ok(accepted) => accepted,
+                    Err(error) => break Err(error),
+                };
+                if !networks.iter().any(|network| network.contains(peer.ip())) {
+                    continue;
+                }
+                let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
+                    continue;
+                };
+                let router = router.clone();
+                let connection_stop = connections_stop.child_token();
+                connections.spawn(async move {
+                    let _permit = permit;
+                    let _ = tunnel_transport::serve_io_with_options(
+                        socket,
+                        router,
+                        None,
+                        connection_stop,
+                        tunnel_transport::ListenerTimeouts::default(),
+                        tunnel_transport::ServeIoOptions { single_request: true },
+                    )
+                    .await;
+                });
+            }
+        }
+    };
+    let _ = stopped_accepting.send(());
+    // Stop accepting before `RunningRelay::shutdown`, while upgraded sockets
+    // remain available for the relay's ordered drain. The relay token is
+    // cancelled after it closes its sessions; then any remaining origin
+    // connections are cut off and joined.
+    if accept_result.is_ok() && !relay_stopped {
+        relay_stop.await;
+    }
+    connections_stop.cancel();
+    while connections.join_next().await.is_some() {}
+    accept_result
 }
 
 /// A library startup error as this executable's error type.  The concrete
@@ -1064,7 +1313,7 @@ async fn start_when_redis_can_be_used(
     path: &Path,
     file: &ServeFile,
     public: &tunnel_public::ServiceConfig,
-    oidc: Option<Oidc>,
+    caller_auth: Option<CallerAuth>,
 ) -> Result<Serving, Box<dyn Error>> {
     let mut waiting: Option<tunnel_public::health::Waiting> = None;
     let mut said = None;
@@ -1075,7 +1324,7 @@ async fn start_when_redis_can_be_used(
                 if let Some(waiting) = waiting.take() {
                     waiting.end().await;
                 }
-                match start_with(path, file, oidc.clone(), authority).await {
+                match start_with(path, file, caller_auth.clone(), authority).await {
                     Ok(serving) => {
                         if said.is_some() {
                             eprintln!("tunnel-relay: Redis can be used; serving");
@@ -1206,7 +1455,7 @@ async fn open_authority(config: &ServeConfig) -> Result<Authority, Box<dyn Error
     .map_err(boxed)?;
     // M6-C65: a single relay may adopt a restarted Redis run the namespace
     // allows; a cluster relay never does (recovery stays the cluster's path).
-    if config.cluster.is_none() {
+    if config.cluster.is_none() && config.redis_cluster.is_none() {
         catalog.enable_run_rebinding()?;
     }
     // A single relay that opted in also keeps a continuity witness, so a
@@ -1263,6 +1512,10 @@ async fn start_serving(path: &Path) -> Result<Serving, Box<dyn Error>> {
     // refused: a deploy of the wrong commit is found in the first log line.
     eprintln!("{} starting", tunnel_relay::build_identity::line());
     let file = ServeFile::parse(&fs::read_to_string(path)?)?;
+    start_serving_file(path, &file).await
+}
+
+async fn start_serving_file(path: &Path, file: &ServeFile) -> Result<Serving, Box<dyn Error>> {
     let config = &file.config;
     if config.embedded.is_some() {
         return Err(
@@ -1279,25 +1532,25 @@ async fn start_serving(path: &Path) -> Result<Serving, Box<dyn Error>> {
         eprintln!("{warning}");
     }
     // A relay for public addresses alone has no consumers of its own to verify.
-    let oidc = if config.has_own_listeners() {
-        Some(startup::oidc_verifier(config).await.map_err(boxed)?)
+    let caller_auth = if config.has_own_listeners() {
+        Some(startup::caller_auth(config).await.map_err(boxed)?)
     } else {
         None
     };
     #[cfg(feature = "public")]
     if let Some(public) = &config.public {
-        return start_when_redis_can_be_used(path, &file, public, oidc).await;
+        return start_when_redis_can_be_used(path, file, public, caller_auth).await;
     }
     let authority = open_authority(config).await?;
-    start_with(path, &file, oidc, authority).await
+    start_with(path, file, caller_auth, authority).await
 }
 
-type Oidc = std::sync::Arc<tunnel_catalog::OidcVerifier>;
+type CallerAuth = std::sync::Arc<tunnel_catalog::CallerAuth>;
 
 async fn start_with(
     path: &Path,
     file: &ServeFile,
-    oidc: Option<Oidc>,
+    caller_auth: Option<CallerAuth>,
     authority: Authority,
 ) -> Result<Serving, Box<dyn Error>> {
     let config = &file.config;
@@ -1306,7 +1559,7 @@ async fn start_with(
         let line = redis_transport::use_configured(&authority.0, which).await;
         eprintln!("{line}");
     }
-    let serving = start_listeners(file, oidc, authority).await?;
+    let serving = start_listeners(file, caller_auth, authority).await?;
     if let Some(transport) = transport {
         tokio::spawn(transport.follow());
     }
@@ -1376,20 +1629,50 @@ impl TransportSetting {
 
 async fn start_listeners(
     file: &ServeFile,
-    oidc: Option<Oidc>,
+    caller_auth: Option<CallerAuth>,
     (catalog, continuity): Authority,
 ) -> Result<Serving, Box<dyn Error>> {
     let config = &file.config;
     let redis_catalog = Arc::new(catalog);
     let catalog: SharedCatalog = redis_catalog.clone();
-    let Some(oidc) = oidc else {
+    let Some(caller_auth) = caller_auth else {
         return start_public_alone(config, redis_catalog, continuity).await;
     };
     #[cfg_attr(not(feature = "public"), allow(unused_mut))]
-    let mut options = RelayOptions::new(oidc);
+    let mut options = RelayOptions::new_with_caller_auth(caller_auth);
     #[cfg(feature = "public")]
     if config.cluster.is_some() && config.public.is_some() {
         options.public_edge = Some(tunnel_relay::public::public_edge(config).map_err(boxed)?);
+    }
+    if let Some(proxy) = &config.proxy_terminated {
+        // Bind after authority startup, so an activated-but-unprovisioned
+        // namespace refuses before any listener can serve or claim the node.
+        let listener = TcpListener::bind(proxy.bind).await?;
+        let address = listener.local_addr()?;
+        let device_ca_pem = fs::read(&config.device_tls_client_ca)?;
+        let running = file
+            .start_proxy_terminated(options, catalog, &device_ca_pem)
+            .await?;
+        let router = running
+            .embedded()
+            .ok_or("proxy-terminated relay did not expose its public router")?
+            .router();
+        let proxy_ingress = ProxyTerminatedListener::start(
+            listener,
+            router,
+            proxy,
+            running.shutdown_requested(),
+            config.listener_max_connections.saturating_mul(2),
+        )?;
+        eprintln!("tunnel-relay proxy-terminated listening: origin={address} protocol=http/1.1");
+        return single(
+            config,
+            running,
+            redis_catalog,
+            continuity,
+            Some(proxy_ingress),
+        )
+        .await;
     }
     let consumer_listener = tunnel_transport::listen(config.consumer_bind)?;
     let device_listener = tunnel_transport::listen(config.device_bind)?;
@@ -1485,7 +1768,7 @@ async fn start_listeners(
     if let Some(listener) = metrics_listener {
         start_metrics(&running, listener);
     }
-    single(config, running, redis_catalog, continuity).await
+    single(config, running, redis_catalog, continuity, None).await
 }
 
 /// Start the public listener beside a running relay, if it is configured.
@@ -1522,6 +1805,7 @@ async fn single(
     running: tunnel_relay::RunningRelay,
     catalog: Arc<RedisCatalog>,
     continuity: Option<(RedisCatalog, Duration)>,
+    proxy_ingress: Option<ProxyTerminatedListener>,
 ) -> Result<Serving, Box<dyn Error>> {
     #[cfg(feature = "public")]
     let public = match start_public(config, &running, catalog).await {
@@ -1542,6 +1826,7 @@ async fn single(
     Ok(Serving::Single {
         running,
         continuity,
+        proxy_ingress,
         #[cfg(feature = "public")]
         public,
     })
@@ -1564,7 +1849,7 @@ async fn start_public_alone(
     if let Some(listener) = metrics_listener {
         start_metrics(&running, listener);
     }
-    single(config, running, catalog, continuity).await
+    single(config, running, catalog, continuity, None).await
 }
 
 #[cfg(not(feature = "public"))]
@@ -1915,6 +2200,8 @@ fn print_help() {
                                   Revoke a grant, a device (its credentials, grants and\n\
                                   live session) or one device credential.\n\
          serve --config PATH      Start consumer HTTPS and device mTLS WSS listeners.\n\
+                                  Repeat --config for up to 16 Redis Cluster partitions.\n\
+                                  check-serve-config accepts the same group of files.\n\
          public COMMAND           Public addresses for the tenants of [public]\n\
                                   (docs/public-services.md):\n\
            init --config PATH     Create its keys and, for a relay that serves\n\

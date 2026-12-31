@@ -53,6 +53,8 @@ enum ExampleParser {
 /// The walk asserts this table lists the directory exactly, so adding an
 /// example without classifying it fails here rather than shipping unvalidated.
 const CLASSIFIED_EXAMPLES: &[(&str, ExampleParser)] = &[
+    ("caller-catalog.toml", ExampleParser::CatalogRecords),
+    ("caller-relay.toml", ExampleParser::RelayServe),
     ("cloudfront-relay.toml", ExampleParser::RelayServe),
     ("http-proxy-client.toml", ExampleParser::Client),
     ("m1-client.toml", ExampleParser::Client),
@@ -66,9 +68,12 @@ const CLASSIFIED_EXAMPLES: &[(&str, ExampleParser)] = &[
     ("m6-catalog-mcp.toml", ExampleParser::CatalogRecords),
     ("m6-catalog-proxy.toml", ExampleParser::CatalogRecords),
     ("m7-cluster-relay.toml", ExampleParser::RelayServe),
+    ("protected-proxy-relay.toml", ExampleParser::RelayServe),
+    ("proxy-terminated-relay.toml", ExampleParser::RelayServe),
     ("public-relay.toml", ExampleParser::RelayServe),
     ("public-t3-connect-tenant.toml", ExampleParser::PublicTenant),
     ("public-tenant.toml", ExampleParser::PublicTenant),
+    ("viewer-mtls-client.toml", ExampleParser::Client),
 ];
 
 fn examples_dir() -> PathBuf {

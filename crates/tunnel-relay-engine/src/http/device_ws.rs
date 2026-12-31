@@ -26,6 +26,8 @@ pub(super) fn run_device_socket<P: Send>(
 pub(super) async fn control(
     State(state): State<HttpState>,
     identity: Option<Extension<TlsIdentity>>,
+    viewer_binding: Option<Extension<VerifiedViewerBinding>>,
+    origin: Option<Extension<VerifiedOrigin>>,
     proven: Option<Extension<OnKeyProven>>,
     headers: HeaderMap,
     upgrade: WebSocketUpgrade,
@@ -36,10 +38,10 @@ pub(super) async fn control(
     let (authentication, accepted_subprotocol) = match device_authentication(
         &state,
         identity,
+        viewer_binding,
+        origin,
         &headers,
-        CONTROL_SUBPROTOCOL,
-        CONTROL_KEY_PROOF_SUBPROTOCOL,
-        "control WebSocket subprotocol required",
+        DeviceProofRole::Control,
     ) {
         Ok(authentication) => authentication,
         Err(response) => return *response,
@@ -83,6 +85,8 @@ pub(super) async fn control(
 pub(super) async fn data(
     State(state): State<HttpState>,
     identity: Option<Extension<TlsIdentity>>,
+    viewer_binding: Option<Extension<VerifiedViewerBinding>>,
+    origin: Option<Extension<VerifiedOrigin>>,
     proven: Option<Extension<OnKeyProven>>,
     headers: HeaderMap,
     upgrade: WebSocketUpgrade,
@@ -106,10 +110,10 @@ pub(super) async fn data(
     let (authentication, accepted_subprotocol) = match device_authentication(
         &state,
         identity,
+        viewer_binding,
+        origin,
         &headers,
-        DATA_SUBPROTOCOL,
-        DATA_KEY_PROOF_SUBPROTOCOL,
-        "data WebSocket subprotocol required",
+        DeviceProofRole::Data,
     ) {
         Ok(authentication) => authentication,
         Err(response) => return *response,
@@ -180,9 +184,9 @@ pub(super) async fn data(
 pub(super) enum DeviceAuthentication {
     /// The listener verified a client certificate (the mTLS profile).
     Tls(TlsIdentity),
-    /// No TLS identity reached the relay; the socket must complete the key
-    /// proof after the upgrade (task row E1-04).
-    KeyProof(device_proof::DeviceKeyProof),
+    /// A socket must complete a key proof after the upgrade. A protected
+    /// proxy can also require it to match the verified viewer credential.
+    KeyProof(device_proof::DeviceKeyProof, Option<TlsIdentity>),
 }
 
 /// Local to one relay handle. Track short overlaps even when both socket
@@ -238,7 +242,11 @@ impl Drop for DeviceIngressPermit {
 /// verified, so unauthenticated sockets cannot spend device capacity.
 pub(super) enum DeviceSocketAdmission {
     Tls(TlsIdentity, DeviceIngressPermit),
-    KeyProof(device_proof::PendingProof, Arc<DeviceIngressCounts>),
+    KeyProof(
+        device_proof::PendingProof,
+        Arc<DeviceIngressCounts>,
+        Option<TlsIdentity>,
+    ),
 }
 
 impl DeviceSocketAdmission {
@@ -257,9 +265,9 @@ impl DeviceSocketAdmission {
                     .map(|permit| Self::Tls(identity, DeviceIngressPermit::new(permit, held)))
                     .ok_or("device socket capacity exhausted")
             }
-            DeviceAuthentication::KeyProof(key_proof) => key_proof
+            DeviceAuthentication::KeyProof(key_proof, viewer) => key_proof
                 .try_begin()
-                .map(|pending| Self::KeyProof(pending, held))
+                .map(|pending| Self::KeyProof(pending, held, viewer))
                 .ok_or("device key proof capacity exhausted"),
         };
         reserved.map_err(|message| {
@@ -287,8 +295,8 @@ impl DeviceSocketAdmission {
     ) -> Option<(TlsIdentity, DeviceIngressPermit)> {
         match self {
             Self::Tls(identity, permit) => Some((identity, permit)),
-            Self::KeyProof(pending, held) => pending
-                .prove(socket, role, attachment_ticket)
+            Self::KeyProof(pending, held, viewer) => pending
+                .prove(socket, role, attachment_ticket, viewer.as_ref())
                 .await
                 .map(|(identity, permit)| (identity, DeviceIngressPermit::new(permit, held))),
         }
@@ -297,19 +305,30 @@ impl DeviceSocketAdmission {
 
 /// Decide a device socket's authentication profile before the upgrade.
 ///
-/// A socket with a TLS identity is the mTLS profile and must offer the
-/// route's ordinary subprotocol, exactly as before.  A socket without one is
-/// admitted to the key proof only when this relay is configured for it and
-/// the device offered the `+keyproof` subprotocol; otherwise it is refused
-/// `DEVICE_MTLS_REQUIRED` as before.
-pub(super) fn device_authentication(
+/// Direct mTLS uses the ordinary subprotocol. A protected proxy that also
+/// requires a proof must negotiate the proof subprotocol. A socket without
+/// a TLS identity can use key proof only when the relay is configured for it
+/// and the device offers the `+keyproof` subprotocol.
+fn device_authentication(
     state: &HttpState,
     identity: Option<Extension<TlsIdentity>>,
+    viewer_binding: Option<Extension<VerifiedViewerBinding>>,
+    origin: Option<Extension<VerifiedOrigin>>,
     headers: &HeaderMap,
-    subprotocol: &'static str,
-    key_proof_subprotocol: &'static str,
-    subprotocol_required: &'static str,
+    role: DeviceProofRole,
 ) -> Result<(DeviceAuthentication, &'static str), Box<Response>> {
+    let (subprotocol, key_proof_subprotocol, subprotocol_required) = match role {
+        DeviceProofRole::Control => (
+            CONTROL_SUBPROTOCOL,
+            CONTROL_KEY_PROOF_SUBPROTOCOL,
+            "control WebSocket subprotocol required",
+        ),
+        DeviceProofRole::Data => (
+            DATA_SUBPROTOCOL,
+            DATA_KEY_PROOF_SUBPROTOCOL,
+            "data WebSocket subprotocol required",
+        ),
+    };
     let subprotocol_refusal = || {
         Box::new(error_response(
             StatusCode::UPGRADE_REQUIRED,
@@ -320,19 +339,42 @@ pub(super) fn device_authentication(
     };
     match identity {
         Some(Extension(identity)) => {
+            match (viewer_binding, origin) {
+                (Some(Extension(binding)), Some(Extension(origin)))
+                    if binding.matches(&identity, &origin) =>
+                {
+                    if let Some(proof) = &state.device_key_proof {
+                        if !subprotocol_offered(headers, key_proof_subprotocol) {
+                            return Err(subprotocol_refusal());
+                        }
+                        return Ok((
+                            DeviceAuthentication::KeyProof(proof.clone(), Some(identity)),
+                            key_proof_subprotocol,
+                        ));
+                    }
+                }
+                (None, None) => {}
+                _ => return Err(Box::new(StatusCode::FORBIDDEN.into_response())),
+            }
             if !subprotocol_offered(headers, subprotocol) {
                 return Err(subprotocol_refusal());
             }
             Ok((DeviceAuthentication::Tls(identity), subprotocol))
         }
         None => {
+            // A request on an authenticated proxy connection must not fall
+            // back to the embedded key-proof profile when viewer validation
+            // was omitted or failed to bind the request.
+            if viewer_binding.is_some() || origin.is_some() {
+                return Err(Box::new(StatusCode::FORBIDDEN.into_response()));
+            }
             let offered_key_proof = subprotocol_offered(headers, key_proof_subprotocol);
             if !offered_key_proof && !subprotocol_offered(headers, subprotocol) {
                 return Err(subprotocol_refusal());
             }
             match (&state.device_key_proof, offered_key_proof) {
                 (Some(key_proof), true) => Ok((
-                    DeviceAuthentication::KeyProof(key_proof.clone()),
+                    DeviceAuthentication::KeyProof(key_proof.clone(), None),
                     key_proof_subprotocol,
                 )),
                 _ => Err(Box::new(error_response(

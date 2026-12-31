@@ -84,11 +84,7 @@ fn refused(error: PeerRuntimeError) -> Response {
     }
 }
 
-pub(super) async fn open(
-    state: &HttpState,
-    headers: &HeaderMap,
-    admitted: Admitted,
-) -> Result<Admission, Response> {
+pub(super) async fn open(state: &HttpState, admitted: Admitted) -> Result<Admission, Response> {
     let scope = OwnerScope::new(admitted.grant.tenant_id, admitted.device_id);
     let catalog = state.catalog.as_ref().ok_or_else(unavailable)?;
     let service = admitted.service_id;
@@ -115,7 +111,9 @@ pub(super) async fn open(
                 peer,
                 route,
                 service,
-                http::forwarded_bearer_token(headers),
+                &admitted.caller,
+                tunnel_catalog::CallerRoute::WebSocketUpgrade,
+                true,
                 http::StreamProfile::Filesystem { revision: expected },
                 Uuid::new_v4().to_string(),
                 barrier,
@@ -291,7 +289,7 @@ pub(super) async fn bridge(
 }
 
 /// Called only after the common peer, envelope, exact owner, lease and
-/// consumer JWT checks have passed. Re-read the owner's own catalog.
+/// caller-context checks have passed. Re-read the owner's own catalog.
 pub(in crate::http) async fn at_owner(
     request: InboundPeerRequest,
     handle: &crate::RelayHandle,

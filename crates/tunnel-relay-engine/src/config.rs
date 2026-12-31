@@ -8,7 +8,7 @@ use std::{sync::Arc, time::Duration};
 
 use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
-use tunnel_catalog::OidcVerifier;
+use tunnel_catalog::{CallerAuth, OidcVerifier};
 use tunnel_cluster_runtime::ClusterConfig;
 use tunnel_core::{ConfigError as CoreConfigError, RotationConfig};
 use tunnel_protocol::HttpWindow;
@@ -460,7 +460,10 @@ pub struct RelayOptions {
     /// it in without adding a second configuration path.
     pub cluster: Option<ClusterConfig>,
     pub limits: RelayLimits,
-    pub oidc: Arc<OidcVerifier>,
+    /// The exact route table used by discovery, HTTP, WebSocket and owner
+    /// admission. `new` installs OIDC as the compatibility default; embeddings
+    /// can provide an explicit provider table without a placeholder OIDC.
+    pub caller_auth: Arc<CallerAuth>,
     /// Lets the public edge of every relay in the cluster reach this one's
     /// devices.  `None` when no relay of the deployment has such an edge.
     pub public_edge: Option<PublicEdge>,
@@ -490,13 +493,32 @@ pub struct PublicEdge {
 
 impl RelayOptions {
     pub fn new(oidc: Arc<OidcVerifier>) -> Self {
+        let caller_auth =
+            Arc::new(CallerAuth::oidc(Arc::clone(&oidc)).expect("validated OIDC caller policy"));
+        Self::with_auth(caller_auth)
+    }
+
+    /// Construct relay options without creating an unused OIDC verifier.
+    pub fn new_with_caller_auth(caller_auth: Arc<CallerAuth>) -> Self {
+        Self::with_auth(caller_auth)
+    }
+
+    /// Replace the default route table with an explicitly configured caller
+    /// policy, including a default-deny table for external providers.
+    #[must_use]
+    pub fn with_caller_auth(mut self, caller_auth: Arc<CallerAuth>) -> Self {
+        self.caller_auth = caller_auth;
+        self
+    }
+
+    fn with_auth(caller_auth: Arc<CallerAuth>) -> Self {
         Self {
             node_id: "relay-local".into(),
             boot_id: uuid::Uuid::new_v4().to_string(),
             deployment_incarnation: "m1-local".into(),
             cluster: None,
             limits: RelayLimits::default(),
-            oidc,
+            caller_auth,
             public_edge: None,
             challenge_interval: Duration::from_secs(2),
             owner_lease: Duration::from_secs(30),

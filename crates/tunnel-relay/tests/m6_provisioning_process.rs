@@ -60,12 +60,25 @@ const AUDIENCE: &str = "agent-tunnel";
 const CANARY: &str = "m1-device-a-synthetic";
 const STEP_DEADLINE: Duration = Duration::from_secs(20);
 
+#[path = "m6_provisioning_process/device_gateway.rs"]
+mod device_gateway;
+use device_gateway::DeviceGateway;
+
+#[cfg(unix)]
+#[path = "m6_provisioning_process/callers.rs"]
+mod callers;
+#[cfg(unix)]
+#[path = "m6_provisioning_process/cluster_partitions.rs"]
+mod cluster_partitions;
 #[cfg(unix)]
 #[path = "m6_provisioning_process/credential_renewal.rs"]
 mod credential_renewal;
 #[cfg(unix)]
 #[path = "m6_provisioning_process/embedded_order.rs"]
 mod embedded_order;
+#[cfg(unix)]
+#[path = "m6_provisioning_process/proxy_terminated.rs"]
+mod proxy_terminated;
 #[path = "m6_provisioning_process/reenrolment_drill.rs"]
 mod reenrolment_drill;
 
@@ -136,6 +149,7 @@ fn toml_string(value: &Path) -> String {
 /// Synthetic server PKI for the relay's two listeners and the Redis TLS
 /// endpoint.  One leaf serves all three: the gate is about provisioning, not
 /// about listener identity separation.
+#[derive(Clone)]
 struct ServerPki {
     ca_pem: String,
     chain_pem: String,
@@ -160,6 +174,9 @@ fn server_pki() -> ServerPki {
     leaf_params.subject_alt_names.push(SanType::IpAddress(
         "127.0.0.1".parse().expect("loopback SAN"),
     ));
+    leaf_params.subject_alt_names.push(SanType::IpAddress(
+        "127.0.0.2".parse().expect("proxy loopback SAN"),
+    ));
     leaf_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
     leaf_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
     let issuer = rcgen::Issuer::from_ca_cert_der(ca.der(), &ca_key).expect("server CA issuer");
@@ -175,40 +192,216 @@ fn server_pki() -> ServerPki {
 
 /// A TLS terminator in front of the plaintext test Redis.  It stands in for a
 /// `rediss://` Redis; it neither reads nor alters the RESP stream.
+struct RedisTlsForwarder {
+    address: SocketAddr,
+    upstream: SocketAddr,
+    pki: ServerPki,
+    client_ca_pem: Option<String>,
+    stop: Option<tokio_util::sync::CancellationToken>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl RedisTlsForwarder {
+    async fn start(upstream: SocketAddr, pki: &ServerPki, client_ca_pem: Option<&str>) -> Self {
+        let mut forwarder = Self {
+            address: free_port(),
+            upstream,
+            pki: pki.clone(),
+            client_ca_pem: client_ca_pem.map(str::to_owned),
+            stop: None,
+            task: None,
+        };
+        forwarder.restart().await;
+        forwarder
+    }
+
+    async fn restart(&mut self) {
+        assert!(self.task.is_none(), "Redis TLS forwarder already running");
+        let server_config = tunnel_transport::load_server_config_from_pem(
+            self.pki.chain_pem.as_bytes(),
+            self.pki.key_pem.as_bytes(),
+            self.client_ca_pem.as_deref().map(str::as_bytes),
+        )
+        .expect("Redis forwarder TLS config");
+        let acceptor = TlsAcceptor::from(server_config);
+        let listener = TokioTcpListener::bind(self.address)
+            .await
+            .expect("bind Redis forwarder");
+        self.address = listener.local_addr().expect("forwarder address");
+        let upstream = self.upstream;
+        let stop = tokio_util::sync::CancellationToken::new();
+        let serve_stop = stop.clone();
+        self.task = Some(tokio::spawn(async move {
+            let mut connections = tokio::task::JoinSet::new();
+            loop {
+                tokio::select! {
+                    _ = serve_stop.cancelled() => break,
+                    accepted = listener.accept() => {
+                        let Ok((socket, _)) = accepted else { break; };
+                        let acceptor = acceptor.clone();
+                        connections.spawn(async move {
+                            let Ok(mut tls) = acceptor.accept(socket).await else { return; };
+                            let Ok(mut plain) = TcpStream::connect(upstream).await else { return; };
+                            let _ = tokio::io::copy_bidirectional(&mut tls, &mut plain).await;
+                        });
+                    }
+                }
+            }
+            connections.abort_all();
+            while connections.join_next().await.is_some() {}
+        }));
+        self.stop = Some(stop);
+    }
+
+    async fn stop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            stop.cancel();
+        }
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for RedisTlsForwarder {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            stop.cancel();
+        }
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
 async fn redis_tls_forwarder(
     upstream: SocketAddr,
     pki: &ServerPki,
     client_ca_pem: Option<&str>,
-) -> SocketAddr {
-    let server_config = tunnel_transport::load_server_config_from_pem(
-        pki.chain_pem.as_bytes(),
-        pki.key_pem.as_bytes(),
-        client_ca_pem.map(str::as_bytes),
-    )
-    .expect("Redis forwarder TLS config");
-    let acceptor = TlsAcceptor::from(server_config);
-    let listener = TokioTcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind Redis forwarder");
-    let address = listener.local_addr().expect("forwarder address");
-    tokio::spawn(async move {
-        loop {
-            let Ok((socket, _)) = listener.accept().await else {
-                return;
-            };
-            let acceptor = acceptor.clone();
-            tokio::spawn(async move {
-                let Ok(mut tls) = acceptor.accept(socket).await else {
-                    return;
-                };
-                let Ok(mut plain) = TcpStream::connect(upstream).await else {
-                    return;
-                };
-                let _ = tokio::io::copy_bidirectional(&mut tls, &mut plain).await;
-            });
+) -> RedisTlsForwarder {
+    RedisTlsForwarder::start(upstream, pki, client_ca_pem).await
+}
+
+/// Synthetic HTTPS terminator used by the stock proxy-terminated process
+/// gate. By default it forwards HTTP/1.1 unchanged. The optional gateway
+/// authenticates the device request and consumes its own header first.
+struct TestTlsTerminator {
+    address: SocketAddr,
+    upstream: SocketAddr,
+    pki: ServerPki,
+    gateway: Option<Arc<DeviceGateway>>,
+    stop: Option<tokio_util::sync::CancellationToken>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl TestTlsTerminator {
+    async fn start(
+        address: SocketAddr,
+        upstream: SocketAddr,
+        pki: &ServerPki,
+        gateway: Option<Arc<DeviceGateway>>,
+    ) -> Self {
+        let mut proxy = Self {
+            address,
+            upstream,
+            pki: pki.clone(),
+            gateway,
+            stop: None,
+            task: None,
+        };
+        proxy.restart().await;
+        proxy
+    }
+
+    async fn restart(&mut self) {
+        assert!(self.task.is_none(), "TLS terminator already running");
+        let server_config = tunnel_transport::load_server_config_from_pem(
+            self.pki.chain_pem.as_bytes(),
+            self.pki.key_pem.as_bytes(),
+            None,
+        )
+        .expect("synthetic TLS terminator config");
+        let acceptor = TlsAcceptor::from(server_config);
+        // Some platforms configure only one loopback address. Never require
+        // root or change the host's network interfaces for this fixture.
+        let listener = match TokioTcpListener::bind(self.address).await {
+            Ok(listener) => listener,
+            Err(error)
+                if self.address.port() == 0
+                    && error.kind() == std::io::ErrorKind::AddrNotAvailable =>
+            {
+                TokioTcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("bind loopback TLS terminator")
+            }
+            Err(error) => panic!("bind synthetic TLS terminator: {error}"),
+        };
+        self.address = listener.local_addr().expect("terminator address");
+        let source = SocketAddr::new(self.address.ip(), 0);
+        let upstream = self.upstream;
+        let gateway = self.gateway.clone();
+        let stop = tokio_util::sync::CancellationToken::new();
+        let serve_stop = stop.clone();
+        self.task = Some(tokio::spawn(async move {
+            let mut connections = tokio::task::JoinSet::new();
+            loop {
+                tokio::select! {
+                    _ = serve_stop.cancelled() => break,
+                    accepted = listener.accept() => {
+                        let Ok((socket, _)) = accepted else { break; };
+                        let acceptor = acceptor.clone();
+                        let gateway = gateway.clone();
+                        connections.spawn(async move {
+                            let Ok(mut tls) = acceptor.accept(socket).await else { return; };
+                            let head = if let Some(gateway) = gateway {
+                                let Ok(Some(head)) = tokio::time::timeout(
+                                    STEP_DEADLINE, gateway.request_head(&mut tls),
+                                ).await else { return; };
+                                head
+                            } else {
+                                Vec::new()
+                            };
+                            let socket = match tokio::net::TcpSocket::new_v4() {
+                                Ok(socket) => socket,
+                                Err(_) => return,
+                            };
+                            if socket.bind(source).is_err() {
+                                return;
+                            }
+                            let Ok(mut origin) = socket.connect(upstream).await else { return; };
+                            if tokio::io::AsyncWriteExt::write_all(&mut origin, &head).await.is_err() {
+                                return;
+                            }
+                            let _ = tokio::io::copy_bidirectional(&mut tls, &mut origin).await;
+                        });
+                    }
+                }
+            }
+            connections.abort_all();
+            while connections.join_next().await.is_some() {}
+        }));
+        self.stop = Some(stop);
+    }
+
+    async fn stop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            stop.cancel();
         }
-    });
-    address
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for TestTlsTerminator {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            stop.cancel();
+        }
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
 }
 
 fn parse_plaintext_redis(url: &str) -> (SocketAddr, u32) {
@@ -497,7 +690,7 @@ async fn consumer_request(
         STEP_DEADLINE,
         consumer_request_unbounded(
             consumer,
-            server_ca_pem,
+            consumer_tls(server_ca_pem)?,
             false,
             method,
             path,
@@ -525,7 +718,7 @@ async fn consumer_request_h2(
         STEP_DEADLINE,
         consumer_request_unbounded(
             consumer,
-            server_ca_pem,
+            consumer_tls(server_ca_pem)?,
             true,
             method,
             path,
@@ -541,7 +734,7 @@ async fn consumer_request_h2(
 #[allow(clippy::too_many_arguments)]
 async fn consumer_request_unbounded(
     consumer: SocketAddr,
-    server_ca_pem: &str,
+    mut config: rustls::ClientConfig,
     http2: bool,
     method: &str,
     path: &str,
@@ -549,7 +742,6 @@ async fn consumer_request_unbounded(
     headers: &[(&str, &str)],
     body: &[u8],
 ) -> Result<(u16, hyper::HeaderMap, Vec<u8>), String> {
-    let mut config = consumer_tls(server_ca_pem)?;
     if http2 {
         config.alpn_protocols = vec![b"h2".to_vec()];
     }
@@ -558,7 +750,8 @@ async fn consumer_request_unbounded(
         .map_err(|error| format!("consumer connect: {error}"))?;
     let tls = TlsConnector::from(Arc::new(config))
         .connect(
-            rustls::pki_types::ServerName::try_from("127.0.0.1").expect("IP server name"),
+            rustls::pki_types::ServerName::try_from(consumer.ip().to_string())
+                .expect("IP server name"),
             tcp,
         )
         .await
@@ -569,7 +762,15 @@ async fn consumer_request_unbounded(
             .version(hyper::Version::HTTP_2)
             .uri(format!("https://127.0.0.1:{}{path}", consumer.port()))
     } else {
-        request.uri(path).header("host", consumer.to_string())
+        let request = request.uri(path);
+        if headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("host"))
+        {
+            request
+        } else {
+            request.header("host", consumer.to_string())
+        }
     };
     request = request.header("authorization", format!("Bearer {token}"));
     for (name, value) in headers {
@@ -765,7 +966,12 @@ fn start_serve(
     let mut relay_lines = Vec::new();
     loop {
         match listening_rx.recv_timeout(Duration::from_millis(200)) {
-            Ok(line) if line.starts_with("tunnel-relay listening") => break,
+            Ok(line)
+                if line.starts_with("tunnel-relay listening")
+                    || line.starts_with("tunnel-relay proxy-terminated listening") =>
+            {
+                break;
+            }
             Ok(line) => relay_lines.push(line),
             Err(_) => {}
         }
@@ -796,6 +1002,8 @@ struct Provisioned {
     namespace: String,
     work: PathBuf,
     pki: ServerPki,
+    redis_tls: RedisTlsForwarder,
+    proxy: Option<TestTlsTerminator>,
     issuer_key: jsonwebtoken::EncodingKey,
     consumer: SocketAddr,
     device: Uuid,
@@ -814,6 +1022,7 @@ struct Provisioned {
     /// The relay binary and configuration the day-2 commands use (M6-C31).
     relay_bin: PathBuf,
     relay_config: PathBuf,
+    proxy_origin: Option<SocketAddr>,
 }
 
 /// The service type one gate provisions (task row M6-C57), and what the relay
@@ -942,12 +1151,71 @@ async fn provision_and_serve_kind(
 /// What a gate may change in the shared bring-up.
 #[derive(Default)]
 struct ProvisionOptions {
+    /// Use the external caller examples with this local verifier.
+    caller: Option<(PathBuf, u32)>,
     /// A plaintext Redis the gate owns, instead of `TEST_REDIS_URL`.
     redis_url: Option<String>,
     /// Top-level relay configuration lines added to the shipped example.
     relay_top_level: String,
     /// Skip the four M6-C72 failing activations (other gates prove them).
     skip_stage_cases: bool,
+    /// Run the stock relay behind a synthetic TLS-terminating proxy.
+    proxy_terminated: bool,
+    /// Require the exit CLI to present a separate device gateway credential.
+    gateway: Option<Arc<DeviceGateway>>,
+}
+
+fn remove_top_level_keys(document: &str, keys: &[&str]) -> String {
+    document
+        .lines()
+        .filter(|line| {
+            !keys
+                .iter()
+                .any(|key| line.starts_with(&format!("{key} = ")))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n"
+}
+
+fn provision_device_identity(
+    work: &Path,
+    device: Uuid,
+    client_bin: &Path,
+    client_config: &Path,
+    server_ca: &Path,
+) -> (PathBuf, PathBuf) {
+    step(
+        "device key and CSR (tunnel-exit-node credentials create)",
+        Command::new(client_bin)
+            .args(["credentials", "create", "--config"])
+            .arg(client_config)
+            .args(["--csr-out", "device.csr"]),
+    );
+
+    // --- The issuer's step: sign the ML-DSA CSR with the device role SAN. ---
+    let device_ca_key = work.join("device-ca-key.pem");
+    let device_ca = work.join("device-ca.pem");
+    write_mldsa_device_ca(&device_ca, &device_ca_key, "M6-C21 synthetic device CA");
+    let device_cert = work.join("device/device-cert.pem");
+    issue_mldsa_device_certificate(
+        &work.join("device/device.csr"),
+        &device_ca,
+        &device_ca_key,
+        &device_cert,
+        device,
+        None,
+        None,
+    );
+    step(
+        "certificate import (tunnel-exit-node credentials import)",
+        Command::new(client_bin)
+            .args(["credentials", "import", "--config"])
+            .arg(client_config)
+            .args(["--certificate", "device-cert.pem", "--server-ca"])
+            .arg(server_ca),
+    );
+    (device_ca, device_ca_key)
 }
 
 async fn provision_and_serve_with(
@@ -977,7 +1245,12 @@ async fn provision_and_serve_with(
     // docs/operator.md uses them: an example whose identifiers disagree with
     // its partner makes this gate red.
     let examples = repository().join("examples");
-    let records_example = kind.records_example();
+    let records_example = if options.caller.is_some() {
+        assert_eq!(kind, ServiceKind::Echo);
+        "caller-catalog.toml"
+    } else {
+        kind.records_example()
+    };
     let catalog_example = fs::read_to_string(examples.join(records_example))
         .unwrap_or_else(|error| panic!("read {records_example}: {error}"));
     let catalog_value: toml::Value = toml::from_str(&catalog_example).expect("parse catalog");
@@ -988,9 +1261,12 @@ async fn provision_and_serve_with(
             .unwrap_or_else(|| panic!("{records_example} [{table}].id"))
     };
     let (device, service) = (id("device"), id("service"));
-    let subject = catalog_value["user"]["oidc_subject"]
-        .as_str()
-        .unwrap_or_else(|| panic!("{records_example} [user].oidc_subject"))
+    let user = &catalog_value["user"];
+    let subject = user
+        .get("oidc_subject")
+        .or_else(|| user.get("external_identity")?.get("subject"))
+        .and_then(toml::Value::as_str)
+        .unwrap_or_else(|| panic!("{records_example} [user] identity"))
         .to_owned();
     let _namespace_guard = NamespaceGuard {
         upstream,
@@ -1018,8 +1294,21 @@ async fn provision_and_serve_with(
     let redis_tls = redis_tls_forwarder(upstream, &pki, None).await;
     let (issuer_key, jwks) = oidc_issuer(&work);
 
-    let consumer = free_port();
+    let mut consumer = if options.proxy_terminated {
+        SocketAddr::new("127.0.0.2".parse().expect("proxy loopback"), 0)
+    } else {
+        free_port()
+    };
     let device_listener = free_port();
+    let proxy_origin = options.proxy_terminated.then(free_port);
+    let proxy = if let Some(origin) = proxy_origin {
+        Some(TestTlsTerminator::start(consumer, origin, &pki, options.gateway).await)
+    } else {
+        None
+    };
+    if let Some(proxy) = &proxy {
+        consumer = proxy.address;
+    }
 
     // --- The device owner's steps, with the shipped client. ---
     let mut client_toml =
@@ -1028,10 +1317,20 @@ async fn provision_and_serve_with(
         &client_toml,
         "relay_url",
         &format!(
-            "\"wss://127.0.0.1:{}/v1/tunnel/control\"",
-            device_listener.port()
+            "\"wss://{}/v1/tunnel/control\"",
+            if options.proxy_terminated {
+                consumer
+            } else {
+                device_listener
+            }
         ),
     );
+    if options.proxy_terminated {
+        let credentials = client_toml
+            .find("[credentials]")
+            .expect("client profile credentials table");
+        client_toml.insert_str(credentials, "[connection]\ndevice_auth = \"key-proof\"\n\n");
+    }
     if let Some(rotation) = rotation {
         client_toml = with_rotation(&client_toml, rotation);
     }
@@ -1041,48 +1340,41 @@ async fn provision_and_serve_with(
     }
     let client_config = work.join("device/client.toml");
     fs::write(&client_config, client_toml).expect("client config");
-    step(
-        "device key and CSR (tunnel-exit-node credentials create)",
-        Command::new(&client_bin)
-            .args(["credentials", "create", "--config"])
-            .arg(&client_config)
-            .args(["--csr-out", "device.csr"]),
-    );
-
-    // --- The issuer's step: sign the ML-DSA CSR with the device role SAN. ---
-    let device_ca_key = work.join("device-ca-key.pem");
-    let device_ca = work.join("device-ca.pem");
-    write_mldsa_device_ca(&device_ca, &device_ca_key, "M6-C21 synthetic device CA");
-    let device_cert = work.join("device/device-cert.pem");
-    issue_mldsa_device_certificate(
-        &work.join("device/device.csr"),
-        &device_ca,
-        &device_ca_key,
-        &device_cert,
-        device,
-        None,
-        None,
-    );
-    step(
-        "certificate import (tunnel-exit-node credentials import)",
-        Command::new(&client_bin)
-            .args(["credentials", "import", "--config"])
-            .arg(&client_config)
-            .args(["--certificate", "device-cert.pem", "--server-ca"])
-            .arg(&server_ca),
-    );
+    let (device_ca, device_ca_key) =
+        provision_device_identity(&work, device, &client_bin, &client_config, &server_ca);
 
     // --- The operator's steps, with the shipped relay. ---
-    let mut relay_toml =
-        fs::read_to_string(examples.join("m1-relay.toml")).expect("read m1-relay.toml");
-    for (key, value) in [
+    let mut relay_toml = if let Some((socket, uid)) = &options.caller {
+        let template = fs::read_to_string(examples.join("caller-relay.toml")).unwrap();
+        let profile = set_key(&template, "socket", &toml_string(socket));
+        set_key(&profile, "verifier_uid", &uid.to_string())
+    } else {
+        let template = fs::read_to_string(examples.join("m1-relay.toml")).unwrap();
+        let profile = set_key(&template, "oidc_issuer", &format!("\"{ISSUER}\""));
+        set_key(&profile, "oidc_jwks_path", &toml_string(&jwks))
+    };
+    if options.proxy_terminated {
+        relay_toml = remove_top_level_keys(
+            &relay_toml,
+            &[
+                "consumer_bind",
+                "device_bind",
+                "device_tls_cert_chain",
+                "device_tls_private_key",
+                "consumer_tls_cert_chain",
+                "consumer_tls_private_key",
+            ],
+        );
+    }
+    let listener_values = [
         ("consumer_bind", format!("\"{consumer}\"")),
         ("device_bind", format!("\"{device_listener}\"")),
-        ("oidc_issuer", format!("\"{ISSUER}\"")),
-        ("oidc_jwks_path", toml_string(&jwks)),
         (
             "redis_url",
-            format!("\"rediss://localhost:{}/{database}\"", redis_tls.port()),
+            format!(
+                "\"rediss://localhost:{}/{database}\"",
+                redis_tls.address.port()
+            ),
         ),
         ("redis_namespace", format!("\"{namespace}\"")),
         ("device_tls_cert_chain", toml_string(&server_chain)),
@@ -1091,7 +1383,21 @@ async fn provision_and_serve_with(
         ("consumer_tls_cert_chain", toml_string(&server_chain)),
         ("consumer_tls_private_key", toml_string(&server_key)),
         ("deployment_incarnation", format!("\"{incarnation}\"")),
-    ] {
+    ];
+    for (key, value) in listener_values {
+        if options.proxy_terminated
+            && matches!(
+                key,
+                "consumer_bind"
+                    | "device_bind"
+                    | "device_tls_cert_chain"
+                    | "device_tls_private_key"
+                    | "consumer_tls_cert_chain"
+                    | "consumer_tls_private_key"
+            )
+        {
+            continue;
+        }
         relay_toml = set_key(&relay_toml, key, &value);
     }
     if let Some(rotation) = rotation {
@@ -1100,8 +1406,14 @@ async fn provision_and_serve_with(
     // The shipped example sets no `boot_id` (a relay generates a fresh one
     // for every process).  These gates assert the owner record's boot, so
     // they configure a known one, which a relay without `[cluster]` accepts.
+    let proxy_table = proxy_origin.map_or_else(String::new, |origin| {
+        let proxy_ip = consumer.ip();
+        format!(
+            "\n[proxy_terminated]\nbind = \"{origin}\"\nrelay_hostnames = [\"{proxy_ip}\"]\ntrusted_proxy_cidrs = [\"{proxy_ip}/32\"]\n"
+        )
+    });
     relay_toml = format!(
-        "redis_tls_root_ca_path = {}\nboot_id = \"m6c21-boot-{nonce}\"\n{}{relay_toml}{}",
+        "redis_tls_root_ca_path = {}\nboot_id = \"m6c21-boot-{nonce}\"\n{}{relay_toml}{}{proxy_table}",
         toml_string(&server_ca),
         options.relay_top_level,
         kind.relay_tables(&catalog_value)
@@ -1147,7 +1459,7 @@ async fn provision_and_serve_with(
     // failure during the first activation names its own stage and class,
     // and prints neither the URL nor a password.  Each case fails before any
     // write, so the namespace stays empty for the real activation below.
-    let redis_authority = format!("localhost:{}/{database}", redis_tls.port());
+    let redis_authority = format!("localhost:{}/{database}", redis_tls.address.port());
     let wrong_ca = work.join("unrelated-ca.pem");
     fs::write(&wrong_ca, server_pki().ca_pem).expect("unrelated CA");
     let base_toml = fs::read_to_string(&relay_config).expect("relay config");
@@ -1218,7 +1530,10 @@ async fn provision_and_serve_with(
                 set_key(
                     &base_toml,
                     "redis_url",
-                    &format!("\"rediss://localhost:{}/{database}\"", mtls_redis.port()),
+                    &format!(
+                        "\"rediss://localhost:{}/{database}\"",
+                        mtls_redis.address.port()
+                    ),
                 ),
                 None,
                 "Redis catalog connection failed; stage=connection_establishment class=tls_alert",
@@ -1289,6 +1604,8 @@ async fn provision_and_serve_with(
         namespace,
         work,
         pki,
+        redis_tls,
+        proxy,
         issuer_key,
         consumer,
         device,
@@ -1306,6 +1623,7 @@ async fn provision_and_serve_with(
         _dir: dir,
         relay_bin,
         relay_config,
+        proxy_origin,
     }
 }
 
@@ -3800,6 +4118,7 @@ async fn m6c65_redis_restart_keeps_the_namespace_and_refuses_lost_data() {
                 "redis_restart_continuity_seconds = {M6C65_CONTINUITY_SECONDS}\n"
             ),
             skip_stage_cases: true,
+            ..ProvisionOptions::default()
         },
     )
     .await;
@@ -4307,8 +4626,8 @@ async fn m6c67_single_relay_readyz_follows_the_redis_authority() {
         ServiceKind::Echo,
         ProvisionOptions {
             redis_url: Some(redis.url()),
-            relay_top_level: String::new(),
             skip_stage_cases: true,
+            ..ProvisionOptions::default()
         },
     )
     .await;
@@ -4452,9 +4771,9 @@ async fn m6c24_private_metrics_report_aggregates_and_no_identifier() {
         None,
         ServiceKind::Echo,
         ProvisionOptions {
-            redis_url: None,
             relay_top_level: format!("metrics_bind = \"{metrics}\"\n"),
             skip_stage_cases: true,
+            ..ProvisionOptions::default()
         },
     )
     .await;

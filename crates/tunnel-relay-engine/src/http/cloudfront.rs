@@ -23,20 +23,22 @@ use base64::{
 use rustls::pki_types::CertificateDer;
 use tunnel_transport::{KeyProofVerifier, TlsIdentity};
 
+use super::VerifiedViewerBinding;
+use crate::{ProtectedProxyOptions, ViewerCertificateFormat};
+
 const CLIENT_CERT: &str = "client-cert";
 const CLIENT_CERT_CHAIN: &str = "client-cert-chain";
 
 /// The CloudFront passthrough limit is four certificates including the leaf.
 const MAX_CHAIN_CERTIFICATES: usize = tunnel_transport::MAX_KEY_PROOF_CHAIN;
 
-/// Keep the public RFC 9440 parser within the same aggregate DER budget as
-/// the device key-proof verifier (the transport crate does not export it).
-const MAX_DECODED_CERTIFICATE_BYTES: usize = 16 * 1024;
-
 /// Bound all raw certificate-header bytes before decoding any value.  This is
 /// deliberately below the listener header-list limits and keeps one request's
 /// temporary DER and base64 buffers bounded even when a proxy is misconfigured.
 const MAX_ENCODED_CERTIFICATE_BYTES: usize = 32 * 1024;
+/// Match the device key-proof verifier's aggregate DER limit independently of
+/// the header format or its encoded size.
+const MAX_DECODED_CERTIFICATE_BYTES: usize = 16 * 1024;
 
 /// Parse RFC 9440's standard structured-field certificate headers without
 /// applying any provider-specific escaping or trust assumptions.
@@ -160,9 +162,26 @@ fn decode_rfc9440_byte_sequence(
 /// [`TlsIdentity`], malformed certificate headers, and certificates that do
 /// not verify all receive the same static `403` response.
 pub(crate) fn with_cloudfront_viewer(router: Router, verifier: Arc<KeyProofVerifier>) -> Router {
+    with_viewer_certificate(router, verifier, ViewerCertificateFormat::CloudFront)
+}
+
+/// Add RFC 9440 or CloudFront viewer-certificate validation to the protected
+/// final-hop proxy profile.
+pub(crate) fn with_protected_proxy_viewer(
+    router: Router,
+    options: ProtectedProxyOptions,
+) -> Router {
+    with_viewer_certificate(router, options.viewer, options.certificate_format)
+}
+
+fn with_viewer_certificate(
+    router: Router,
+    verifier: Arc<KeyProofVerifier>,
+    format: ViewerCertificateFormat,
+) -> Router {
     router.layer(middleware::from_fn(move |request: Request, next: Next| {
         let verifier = Arc::clone(&verifier);
-        async move { verify_viewer(request, next, verifier).await }
+        async move { verify_viewer(request, next, verifier, format).await }
     }))
 }
 
@@ -170,27 +189,35 @@ async fn verify_viewer(
     mut request: Request,
     next: Next,
     verifier: Arc<KeyProofVerifier>,
+    format: ViewerCertificateFormat,
 ) -> Response {
-    if request
+    let Some(origin) = request
         .extensions()
         .get::<tunnel_transport::VerifiedOrigin>()
-        .is_none()
-        || request.extensions().get::<TlsIdentity>().is_some()
-    {
+        .copied()
+    else {
+        return forbidden();
+    };
+    let now = SystemTime::now();
+    if !origin.is_current_at(now) || request.extensions().get::<TlsIdentity>().is_some() {
         return forbidden();
     }
 
-    let chain = match certificate_chain(request.headers()) {
+    let chain = match certificate_chain(request.headers(), format) {
         Ok(chain) => chain,
         Err(()) => return forbidden(),
     };
-    let identity = match verifier.verify_device_certificate_chain(&chain, SystemTime::now()) {
+    let identity = match verifier.verify_forwarded_device_chain(&chain, now) {
         Ok(identity) => identity,
         Err(_) => return forbidden(),
     };
 
     request.headers_mut().remove(CLIENT_CERT);
     request.headers_mut().remove(CLIENT_CERT_CHAIN);
+    request.extensions_mut().insert(VerifiedViewerBinding {
+        origin_spki_sha256: origin.peer_spki_sha256(),
+        viewer_spki_sha256: identity.spki_sha256(),
+    });
     request.extensions_mut().insert(identity);
     next.run(request).await
 }
@@ -199,7 +226,10 @@ fn forbidden() -> Response {
     StatusCode::FORBIDDEN.into_response()
 }
 
-fn certificate_chain(headers: &HeaderMap) -> Result<Vec<CertificateDer<'static>>, ()> {
+fn certificate_chain(
+    headers: &HeaderMap,
+    format: ViewerCertificateFormat,
+) -> Result<Vec<CertificateDer<'static>>, ()> {
     let mut values = headers.get_all(CLIENT_CERT).iter();
     let leaf = values.next().ok_or(())?;
     if values.next().is_some() {
@@ -207,13 +237,16 @@ fn certificate_chain(headers: &HeaderMap) -> Result<Vec<CertificateDer<'static>>
     }
 
     let mut encoded_total = 0usize;
+    let mut decoded_total = 0usize;
     add_encoded_bytes(&mut encoded_total, leaf.as_bytes())?;
     let leaf = trim_ows(leaf.as_bytes());
     if leaf.is_empty() {
         return Err(());
     }
     let mut chain = Vec::with_capacity(MAX_CHAIN_CERTIFICATES);
-    chain.push(CertificateDer::from(decode_certificate(leaf)?));
+    let decoded_leaf = decode_certificate(leaf, format)?;
+    add_decoded_bytes(&mut decoded_total, decoded_leaf.len())?;
+    chain.push(CertificateDer::from(decoded_leaf));
 
     for value in headers.get_all(CLIENT_CERT_CHAIN).iter() {
         add_encoded_bytes(&mut encoded_total, value.as_bytes())?;
@@ -221,11 +254,28 @@ fn certificate_chain(headers: &HeaderMap) -> Result<Vec<CertificateDer<'static>>
             if chain.len() == MAX_CHAIN_CERTIFICATES {
                 return Err(());
             }
-            chain.push(CertificateDer::from(decode_certificate(item)?));
+            let decoded = decode_certificate(item, format)?;
+            add_decoded_bytes(&mut decoded_total, decoded.len())?;
+            if chain
+                .iter()
+                .any(|certificate| certificate.as_ref() == decoded.as_slice())
+            {
+                return Err(());
+            }
+            chain.push(CertificateDer::from(decoded));
             Ok(())
         })?;
     }
     Ok(chain)
+}
+
+fn add_decoded_bytes(total: &mut usize, count: usize) -> Result<(), ()> {
+    *total = total.checked_add(count).ok_or(())?;
+    if *total > MAX_DECODED_CERTIFICATE_BYTES {
+        Err(())
+    } else {
+        Ok(())
+    }
 }
 
 fn add_encoded_bytes(total: &mut usize, bytes: &[u8]) -> Result<(), ()> {
@@ -278,7 +328,7 @@ fn trim_ows(value: &[u8]) -> &[u8] {
     &value[start..end]
 }
 
-fn decode_certificate(value: &[u8]) -> Result<Vec<u8>, ()> {
+fn decode_certificate(value: &[u8], format: ViewerCertificateFormat) -> Result<Vec<u8>, ()> {
     if value.len() < 2 || value[0] != b':' || value[value.len() - 1] != b':' {
         return Err(());
     }
@@ -290,7 +340,7 @@ fn decode_certificate(value: &[u8]) -> Result<Vec<u8>, ()> {
     // byte sequence. Keep framing and the size budget on the wire bytes.
     // A generic URL decoder could change '+' or accept nested delimiters.
     let mut normalized = Vec::new();
-    let encoded = if field.contains(&b'%') {
+    let encoded = if format == ViewerCertificateFormat::CloudFront && field.contains(&b'%') {
         normalized.reserve_exact(field.len());
         let mut bytes = field.iter().copied();
         while let Some(byte) = bytes.next() {
@@ -334,11 +384,19 @@ mod tests {
     fn accepts_padded_and_unpadded_rfc_byte_sequences() {
         let der = [0x30, 0x00];
         assert_eq!(
-            decode_certificate(wrapped(&der, true).as_bytes()).unwrap(),
+            decode_certificate(
+                wrapped(&der, true).as_bytes(),
+                ViewerCertificateFormat::Rfc9440,
+            )
+            .unwrap(),
             der
         );
         assert_eq!(
-            decode_certificate(wrapped(&der, false).as_bytes()).unwrap(),
+            decode_certificate(
+                wrapped(&der, false).as_bytes(),
+                ViewerCertificateFormat::Rfc9440,
+            )
+            .unwrap(),
             der
         );
     }
@@ -349,17 +407,17 @@ mod tests {
         headers.insert(CLIENT_CERT, HeaderValue::from_static(":%2B%2F8%3D:"));
         headers.append(
             CLIENT_CERT_CHAIN,
-            HeaderValue::from_static(":%2b%2f8%3d:, :+/8:"),
+            HeaderValue::from_static(":MAA%3D:, :MAE%3D:"),
         );
-        headers.append(CLIENT_CERT_CHAIN, HeaderValue::from_static(":MAA%3D:"));
-        let certs = certificate_chain(&headers).unwrap();
+        headers.append(CLIENT_CERT_CHAIN, HeaderValue::from_static(":MAI%3D:"));
+        let certs = certificate_chain(&headers, ViewerCertificateFormat::CloudFront).unwrap();
         assert_eq!(certs.len(), 4);
-        for cert in &certs[..3] {
-            assert_eq!(cert.as_ref(), &[0xfb, 0xff]);
-        }
-        assert_eq!(certs[3].as_ref(), &[0x30, 0]);
-        headers.append(CLIENT_CERT_CHAIN, HeaderValue::from_static(":MAA%3D:"));
-        assert!(certificate_chain(&headers).is_err());
+        assert_eq!(certs[0].as_ref(), &[0xfb, 0xff]);
+        assert_eq!(certs[1].as_ref(), &[0x30, 0]);
+        assert_eq!(certs[2].as_ref(), &[0x30, 1]);
+        assert_eq!(certs[3].as_ref(), &[0x30, 2]);
+        headers.append(CLIENT_CERT_CHAIN, HeaderValue::from_static(":MAI%3D:"));
+        assert!(certificate_chain(&headers, ViewerCertificateFormat::CloudFront).is_err());
     }
 
     #[test]
@@ -377,16 +435,20 @@ mod tests {
             ":MAA%3D%3D:",
             ":MAA%3D;param:",
         ] {
-            assert!(decode_certificate(input.as_bytes()).is_err(), "{input}");
+            assert!(
+                decode_certificate(input.as_bytes(), ViewerCertificateFormat::CloudFront).is_err(),
+                "{input}"
+            );
         }
+        assert!(decode_certificate(b":%2B%2F8%3D:", ViewerCertificateFormat::Rfc9440).is_err());
     }
 
     #[test]
     fn rejects_parameters_junk_and_non_der() {
-        assert!(decode_certificate(b":MAA=;foo:").is_err());
-        assert!(decode_certificate(b":MAA=\0:").is_err());
-        assert!(decode_certificate(b"MAA=:").is_err());
-        assert!(decode_certificate(b":MAA=:").is_ok());
+        assert!(decode_certificate(b":MAA=;foo:", ViewerCertificateFormat::Rfc9440).is_err());
+        assert!(decode_certificate(b":MAA=\0:", ViewerCertificateFormat::Rfc9440).is_err());
+        assert!(decode_certificate(b"MAA=:", ViewerCertificateFormat::Rfc9440).is_err());
+        assert!(decode_certificate(b":MAA=:", ViewerCertificateFormat::Rfc9440).is_ok());
     }
 
     #[test]
@@ -398,16 +460,35 @@ mod tests {
         );
         headers.append(
             header::HeaderName::from_static(CLIENT_CERT_CHAIN),
-            HeaderValue::from_static(":MAA=:, :MAA=:"),
+            HeaderValue::from_static(":MAE=:, :MAI=:"),
         );
-        let chain = certificate_chain(&headers).unwrap();
+        let chain = certificate_chain(&headers, ViewerCertificateFormat::Rfc9440).unwrap();
         assert_eq!(chain.len(), 3);
+        assert_eq!(chain[0].as_ref(), &[0x30, 0]);
+        assert_eq!(chain[1].as_ref(), &[0x30, 1]);
+        assert_eq!(chain[2].as_ref(), &[0x30, 2]);
+
+        assert!(certificate_chain(&headers, ViewerCertificateFormat::CloudFront).is_ok());
 
         headers.append(
             header::HeaderName::from_static(CLIENT_CERT),
             HeaderValue::from_static(":MAA=:"),
         );
-        assert!(certificate_chain(&headers).is_err());
+        assert!(certificate_chain(&headers, ViewerCertificateFormat::Rfc9440).is_err());
+    }
+
+    #[test]
+    fn rejects_duplicate_certificate_in_ordered_chain() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::HeaderName::from_static(CLIENT_CERT),
+            HeaderValue::from_static(":MAA=:"),
+        );
+        headers.append(
+            header::HeaderName::from_static(CLIENT_CERT_CHAIN),
+            HeaderValue::from_static(":MAA=:"),
+        );
+        assert!(certificate_chain(&headers, ViewerCertificateFormat::Rfc9440).is_err());
     }
 
     #[test]
@@ -422,7 +503,14 @@ mod tests {
             header::HeaderName::from_static(CLIENT_CERT_CHAIN),
             HeaderValue::try_from(oversized).unwrap(),
         );
-        assert!(certificate_chain(&headers).is_err());
+        assert!(certificate_chain(&headers, ViewerCertificateFormat::Rfc9440).is_err());
+    }
+
+    #[test]
+    fn decoded_der_limit_is_aggregate() {
+        let mut total = MAX_DECODED_CERTIFICATE_BYTES - 1;
+        assert!(add_decoded_bytes(&mut total, 1).is_ok());
+        assert!(add_decoded_bytes(&mut total, 1).is_err());
     }
 
     #[test]

@@ -68,6 +68,18 @@ certificate profile. The [AWS compatibility brief](docs/aws-pqc-compatibility.md
 records what each connection supports, including the limits of public HTTPS,
 ElastiCache and current P-256 hardware providers.
 
+For a reverse proxy, service credentials, delegated users or a sharded
+catalog, start with [Deploying behind a gateway](docs/deployment-extensions.md).
+It shows which profiles work together and how to try them locally.
+An exit can [present a separate client certificate](docs/gateway-credentials.md#separate-viewer-certificate)
+to a gateway that accepts P-256 and still prove its ML-DSA-65 device key
+to the relay without a service or staff token.
+
+For a viewer TLS terminator followed by a trusted gateway or sidecar, see the
+[protected proxy ingress guide](docs/protected-proxy.md). It documents the
+opt-in pinned final-hop profile and a local acceptance fixture that needs no
+private CDN account.
+
 **Testers:** to connect your computer to a relay someone already runs, start
 with [Join an existing relay](docs/join-relay.md): download a release, get a
 device certificate from the operator, `connect`, and call the echo. To run your
@@ -150,6 +162,7 @@ restoration of arbitrary backups.
 | [Cloud machines](docs/cloud-machines.md) | Start and pause machines at a provider for the people of a tenant. First step, with Docker |
 | [Join an existing relay](docs/join-relay.md) | Testers: download a release, get a device certificate from an operator, connect, and call the echo |
 | [Operator guide](docs/operator.md) | Download, verify, credentials, deployment, readiness and diagnostics, executed by a docs check; what the alpha cannot do yet |
+| [Caller verification](docs/caller-verification.md) | Configure a local service verifier, delegated user context, staff policies and pinned gateway handoff |
 | [Production deployment goal](docs/production-readiness.md) | Current readiness review, release-blocking work, candidate checks and deployment completion criteria |
 | [CloudFront device connections](docs/cloudfront.md) | Authenticate a device over WebSockets through a pinned CloudFront origin |
 | [Guided AWS demo](deploy/aws/README.md#try-the-guided-demo) | Try the hosted group, enroll your own computer and test a fixed HTTP service |
@@ -167,7 +180,9 @@ restoration of arbitrary backups.
 | [Embedding in Node and Electron](docs/embedding.md) | The relay as a native addon inside a Node web server behind a TLS-terminating load balancer, the client inside an Electron app, key proof in protocol |
 | [Publishing the embedding libraries to npm](docs/npm-publishing.md) | The two npm packages, the one-time npm and GitHub setup, cutting a release, dry runs, taking a version back |
 | [Relay cluster](docs/cluster.md) | HTTP/3 peers, mTLS, Redis key distribution, ownership, recovery |
+| [Caller authentication](docs/caller-auth.md) | OIDC default, public provider adapter API, route policy, delegation boundaries and remote-owner checks |
 | [Shared mesh release recovery](docs/mesh-release-recovery.md) | Read-only predecessor planning, version withdrawal markers, and rollback safety gates |
+| [Redis Cluster catalog partitions](docs/redis-cluster.md) | Explicit one-partition profiles, key placement, provisioning, migration, recovery and rollback |
 | [Filesystem API](docs/filesystem-api.md) | Endpoint, authentication, capabilities, paths, byte/operation semantics |
 | [SDK adapter contracts](docs/filesystem-adapters.md) | Files SDK, Mastra, AI SDK, just-bash, compatibility gaps and implementation slices |
 | [ACP over HTTP](docs/acp.md) | Host-to-CLI-agent sessions, streaming, callbacks, permissions, cancellation |

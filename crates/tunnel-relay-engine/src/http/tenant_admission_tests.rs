@@ -381,7 +381,7 @@ impl Stage {
         let state = HttpState::from(HttpStateFields {
             handle: Arc::new(handle.clone()),
             catalog: Some(catalog.clone()),
-            oidc: Some(oidc),
+            caller_auth: Arc::new(tunnel_catalog::CallerAuth::oidc(oidc).expect("OIDC policy")),
             limits: limits.clone(),
             admission: Arc::clone(&admission),
             scoped_admission: Arc::clone(&scoped),

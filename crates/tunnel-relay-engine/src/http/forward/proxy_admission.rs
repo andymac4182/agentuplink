@@ -12,9 +12,23 @@ pub(super) fn gateway_error(
 /// `http-forward/1` routes carry the device and service in the path; the
 /// HTTP-only proxy profile carries a service and either an exact device or an
 /// active-active client-group identifier in headers.
+#[derive(Clone)]
 pub(super) enum PublicForwardTarget {
-    ServicePath { device: String, service: String },
+    ServicePath {
+        device: String,
+        service: String,
+    },
     HttpProxy,
+    FixedHttpProxy {
+        mount: HttpProxyMount,
+        path_and_query: String,
+    },
+}
+
+impl PublicForwardTarget {
+    pub(super) fn is_http_proxy(&self) -> bool {
+        matches!(self, Self::HttpProxy | Self::FixedHttpProxy { .. })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -94,14 +108,16 @@ pub(super) fn validate_proxy_credentials(
     headers: &http::HeaderMap,
 ) -> Result<bool, HttpProxyTargetError> {
     use tunnel_http_forward::proxy::{WORKLOAD_AUTHORIZATION, valid_workload_authorization};
-    singleton_proxy_header(headers, "authorization")?;
+    let caller = singleton_proxy_header(headers, "authorization")?;
+    let delegated = singleton_proxy_header(headers, "user-context")?;
     let Some(value) = singleton_proxy_header(headers, WORKLOAD_AUTHORIZATION)? else {
         return Ok(false);
     };
     if !valid_workload_authorization(value)
-        || value
-            .split_once(' ')
-            .is_some_and(|(_, token)| token == forwarded_bearer_token(headers))
+        || [caller, delegated]
+            .into_iter()
+            .flatten()
+            .any(|proof| credential_value(value) == credential_value(proof))
     {
         return Err(HttpProxyTargetError::MalformedHeader);
     }
@@ -278,6 +294,19 @@ pub(crate) async fn http_proxy_health_gate(
     next.run(request).await
 }
 
+/// Health routes are reserved while fixed mounts are enabled. Target and
+/// workload-credential headers are refused here instead of entering the
+/// dedicated proxy's selector path.
+pub(crate) async fn http_proxy_mount_health_gate(
+    request: Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if has_http_proxy_headers(request.headers()) {
+        return proxy_target_error();
+    }
+    next.run(request).await
+}
+
 /// `ANY /v1/devices/{device}/services/{service}/http/{*path}`.
 pub(crate) async fn http_forward_route(
     State(state): State<HttpState>,
@@ -304,6 +333,138 @@ pub(crate) async fn http_proxy_route(State(state): State<HttpState>, request: Re
     http_forward_route_inner(state, request, PublicForwardTarget::HttpProxy).await
 }
 
+/// One operator-selected path mount. The route's extension is installed at
+/// router construction, and the target never comes from request headers.
+pub(crate) async fn http_proxy_mount_route(
+    State(state): State<HttpState>,
+    Extension(mount): Extension<HttpProxyMount>,
+    request: Request,
+) -> Response {
+    let path_and_query = match fixed_mount_path(&mount, &request) {
+        Ok(path_and_query) => path_and_query,
+        Err(()) => return proxy_target_error(),
+    };
+    let state = mount.caller_auth().map_or(state.clone(), |auth| {
+        state.with_caller_auth(Arc::clone(auth))
+    });
+    http_forward_route_inner(
+        state,
+        request,
+        PublicForwardTarget::FixedHttpProxy {
+            mount,
+            path_and_query,
+        },
+    )
+    .await
+}
+
+pub(super) fn fixed_mount_path(mount: &HttpProxyMount, request: &Request) -> Result<String, ()> {
+    let headers = request.headers();
+    if *request.method() == http::Method::CONNECT
+        || request.extensions().get::<Addressed>().is_some()
+        || headers.contains_key(http::header::UPGRADE)
+        || headers.contains_key("sec-websocket-key")
+        || headers
+            .get_all(http::header::CONNECTION)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .flat_map(|value| value.split(','))
+            .any(|token| token.trim().eq_ignore_ascii_case("upgrade"))
+        || [
+            tunnel_http_forward::proxy::EXIT_NODE_ID,
+            tunnel_http_forward::proxy::EXIT_NODE_GROUP_ID,
+            tunnel_http_forward::proxy::SERVICE_ID,
+            tunnel_http_forward::proxy::WORKLOAD_AUTHORIZATION,
+            "x-destination-host",
+            "x-destination-scheme",
+            "x-client-id",
+            "x-client-group-id",
+            "proxy-authorization",
+        ]
+        .into_iter()
+        .any(|name| headers.contains_key(name))
+    {
+        return Err(());
+    }
+    let path_and_query = origin_path_and_query(request.version(), request.uri()).map_err(|_| ())?;
+    let path = path_and_query
+        .split_once('?')
+        .map_or(path_and_query.as_str(), |(path, _)| path);
+    let suffix = if path == mount.path_prefix().trim_end_matches('/') {
+        ""
+    } else {
+        path.strip_prefix(mount.path_prefix()).ok_or(())?
+    };
+    if !safe_mount_suffix(suffix) {
+        return Err(());
+    }
+    let mut upstream = if suffix.is_empty() {
+        "/".to_owned()
+    } else {
+        format!("/{suffix}")
+    };
+    if let Some((_, query)) = path_and_query.split_once('?') {
+        upstream.push('?');
+        upstream.push_str(query);
+    }
+    Ok(upstream)
+}
+
+/// Reject path spellings that commonly change meaning after a proxy or
+/// origin decodes or normalizes them. The accepted bytes are left untouched
+/// so ordinary encoded path and query data still arrive exactly as requested.
+fn safe_mount_suffix(suffix: &str) -> bool {
+    if suffix.contains('\\') {
+        return false;
+    }
+    let segments = suffix.strip_suffix('/').unwrap_or(suffix);
+    if segments.is_empty() {
+        return true;
+    }
+    segments.split('/').all(|segment| {
+        if segment.is_empty() {
+            return false;
+        }
+        let Some(decoded) = decode_mount_segment(segment.as_bytes()) else {
+            return false;
+        };
+        decoded != b"."
+            && decoded != b".."
+            // Encoded percent can turn into another escape at an origin that
+            // decodes twice, so reject it before later decoders see the path.
+            && !decoded.contains(&b'%')
+            && !decoded.iter().any(|byte| {
+                *byte == b'/' || *byte == b'\\' || *byte < b' ' || *byte == 0x7f
+            })
+    })
+}
+
+fn decode_mount_segment(segment: &[u8]) -> Option<Vec<u8>> {
+    let mut decoded = Vec::with_capacity(segment.len());
+    let mut index = 0;
+    while index < segment.len() {
+        if segment[index] != b'%' {
+            decoded.push(segment[index]);
+            index += 1;
+            continue;
+        }
+        let high = *segment.get(index + 1)?;
+        let low = *segment.get(index + 2)?;
+        decoded.push(hex_nibble(high)? << 4 | hex_nibble(low)?);
+        index += 3;
+    }
+    Some(decoded)
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
 /// Whether an answer says that its exit, or the service behind it, had better
 /// not get the next call.
 pub(super) fn failed(status: u16) -> bool {
@@ -326,6 +487,9 @@ pub(super) struct ForwardTarget<'a> {
     pub(super) group: Option<Uuid>,
     pub(super) ask: Ask,
     pub(super) websocket: WebsocketAsk,
+    /// Fixed mounts use the strict non-credential proxy policy even when the
+    /// catalog service opts into wider dedicated-proxy behavior.
+    pub(super) fixed_mount: bool,
     /// This process named the service itself: see [`Addressed`].
     pub(super) addressed: bool,
 }
@@ -362,6 +526,7 @@ pub(super) async fn authorize_forward(
         group,
         ask,
         websocket,
+        fixed_mount,
         addressed: _,
     } = target;
     let not_found = || {
@@ -385,6 +550,13 @@ pub(super) async fn authorize_forward(
         return Err(not_found());
     }
     let now = Utc::now();
+    // A live caller can expire during the catalog read or an OPEN retry.
+    // This is a credential refusal even when the export grant is unchanged.
+    if validated.expires_at <= now {
+        return Err(refused_consumer_token_response(
+            "consumer token expired before dispatch",
+        ));
+    }
     if !grant.permits(
         &validated.consumer,
         device_id,
@@ -392,7 +564,6 @@ pub(super) async fn authorize_forward(
         ask.operation(),
         now,
     ) || !ask.is_served(&capabilities)
-        || validated.expires_at <= now
     {
         crate::http::log_consumer_grant_refusal(
             "http-forward",
@@ -411,7 +582,9 @@ pub(super) async fn authorize_forward(
     // Gate 5: the authorized service's catalog record selects the profile.
     // A service naming no profile this relay serves is not an HTTP export
     // here; nothing is normalized, routed or opened for it.
-    let export = if ask == Ask::Connect {
+    let export = if fixed_mount {
+        exports.select_fixed_proxy(&capabilities)
+    } else if ask == Ask::Connect {
         exports.select_connect(&capabilities)
     } else {
         exports.select(&capabilities)
@@ -713,11 +886,19 @@ pub(super) fn prepare_forward(
     parts.uri = uri;
     if addressed {
         // Its credentials are for the service, and it named no selector.
+        parts.headers.remove("user-context");
         join_cookies(&mut parts.headers);
     } else {
         strip_public_credentials(&mut parts.headers, &export.profile.request.headers);
-        if export.profile.request.headers.passes_through() {
-            strip_client_claims(&mut parts.headers);
+    }
+    if target.fixed_mount || export.profile.request.headers.passes_through() {
+        strip_client_claims(&mut parts.headers);
+        if addressed
+            && let Some(origin) = parts
+                .extensions
+                .get::<tunnel_http_bridge::ForwardedOrigin>()
+        {
+            origin.write_headers(&mut parts.headers);
         }
     }
     if is_http_proxy && !addressed {
@@ -793,18 +974,17 @@ pub(super) fn prepare_forward(
         match limits.with_deadline(token_remaining) {
             Ok(config) => config,
             Err(_) => {
-                let refused =
-                    refused_consumer_token_response("consumer token expired before dispatch");
-                let Some(oidc) = state.oidc.as_ref() else {
-                    return Err(refused);
-                };
-                return Err(authorization::with_bearer_challenge(
-                    refused,
+                return Err(super::refused_credential(
+                    &tunnel_catalog::CallerAuthError::Expired,
                     exports,
+                    &state.caller_auth,
+                    if target.group.is_some() {
+                        CallerRoute::ExitGroup
+                    } else {
+                        CallerRoute::HttpForward
+                    },
                     &parts.headers,
                     &parts.uri,
-                    &OidcError::ClaimsRejected,
-                    &authorization::scopes_supported(oidc),
                 ));
             }
         }

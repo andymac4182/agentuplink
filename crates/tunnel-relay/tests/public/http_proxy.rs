@@ -100,6 +100,12 @@ async fn a_service_behind_the_proxy_gets_what_a_client_sent() {
         .header("x-authorization", "whatever it says")
         .header("x-exit-node-id", "not one of ours")
         .header("x-forwarded-for", "192.0.2.1")
+        .header("x-forwarded-user", "untrusted")
+        .header("x-auth-request-user", "untrusted")
+        .header("user-context", "synthetic-context")
+        .header("client-cert", "synthetic-viewer")
+        .header("client-cert-chain", "synthetic-chain")
+        .header("x-agent-uplink-gateway-credential", "synthetic-gateway")
         .header("agent-uplink-anything", "1")
         .header("x-t3-relay-request", "mine")
         .header(
@@ -144,6 +150,17 @@ async fn a_service_behind_the_proxy_gets_what_a_client_sent() {
         ("x-many-59", b"v"),
     ] {
         assert_eq!(all(name), [value], "{name}");
+    }
+    for name in [
+        "agent-uplink-anything",
+        "x-forwarded-user",
+        "x-auth-request-user",
+        "user-context",
+        "client-cert",
+        "client-cert-chain",
+        "x-agent-uplink-gateway-credential",
+    ] {
+        assert!(all(name).is_empty(), "{name}");
     }
     assert_eq!(all("cookie").join(&b"; "[..]), b"one=1; two=2");
     assert_eq!(all("x-t3-relay-request"), all("x-agent-uplink-request"));

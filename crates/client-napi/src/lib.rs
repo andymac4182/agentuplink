@@ -82,6 +82,7 @@ pub struct ClientOptions {
     /// The client profile, in the TOML the `tunnel-exit-node` executable reads
     /// (`device_id`, `relay_url`, `[connection]`, `[exports.*]`, ...).  Its
     /// `[credentials]` paths are required by the format and are not read.
+    /// The file-based gateway credential and viewer key options are refused.
     pub profile_toml: String,
     /// The device certificate chain, PEM.
     pub certificate_pem: String,
@@ -398,6 +399,15 @@ fn pinned_config(
     server_ca: &str,
 ) -> std::result::Result<ConnectConfig, ClientError> {
     let mut config = ConnectConfig::parse(profile)?;
+    // Keep both startup and preflight in memory. Profile text cannot
+    // instruct the host to open a broker file or a second private key.
+    if config.viewer_mtls.is_some() || config.gateway_credential_file.is_some() {
+        return Err(ClientError::Config(
+            tunnel_exit_node::RuntimeConfigError::Invalid(
+                "viewer_mtls and gateway_credential_file are unavailable in the in-memory Node client",
+            ),
+        ));
+    }
     config.credentials.pinned = Some(
         // The key's buffer is handed over, not copied: it becomes the
         // pinned copy, which is wiped when the client is done with it.
@@ -556,17 +566,19 @@ impl Client {
         // CloudFront exception and the embedded key-proof transport.
         let auth = config.connection.device_auth;
         match auth {
-            DeviceAuth::Mtls => credentials::load_client_config_for_profile(&config),
+            DeviceAuth::Mtls | DeviceAuth::MtlsAndKeyProof => {
+                credentials::load_client_config_for_profile(&config)
+            }
             DeviceAuth::KeyProof => credentials::load_key_proof_client_config_for_profile(&config),
         }
         .map(|_| ())
         .map_err(|_| {
-            let roots = if auth == DeviceAuth::Mtls && !config.is_cloudfront_compatibility_profile()
-            {
-                tunnel_identity::require_ml_dsa_65_root_certificates(ca)
-            } else {
-                tunnel_identity::require_root_certificates(ca)
-            };
+            let roots =
+                if auth != DeviceAuth::KeyProof && !config.is_cloudfront_compatibility_profile() {
+                    tunnel_identity::require_ml_dsa_65_root_certificates(ca)
+                } else {
+                    tunnel_identity::require_root_certificates(ca)
+                };
             if roots.is_err() {
                 preflight_error("SERVER_CA_INVALID")
             } else {

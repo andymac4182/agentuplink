@@ -11,8 +11,8 @@
 //!   `http-forward` export exactly as the echo routes do, then removes
 //!   `authorization` and `cookie` before the head is normalized.  Every
 //!   other credential, forwarded-identity or `x-agent-tunnel-*` field still
-//!   fails closed in the codec.  The raw token reaches only the owner, inside
-//!   the authenticated peer envelope, for independent verification.
+//!   fails closed in the codec. The authenticated peer envelope carries only
+//!   verified caller context. The owner reapplies its route and catalog policy.
 //! * An owner-local ingress drives the owner actor stream directly
 //!   ([`ActorWriter`] / [`ActorReader`]).  A non-owner ingress opens the
 //!   existing `/internal/v1/streams` peer route with the HTTP grant scope and
@@ -38,7 +38,6 @@
 //!   the ingress in the peer RESET record, so the ingress gateway status and
 //!   execution knowledge match the device's authoritative record.
 
-use std::borrow::Cow;
 use std::future::Future;
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
@@ -105,7 +104,8 @@ pub(crate) use actor_carrier::{
     ActorReader, ActorWriter, actor_carriers, actor_carriers_without_refusal_reset,
 };
 pub use exports::{
-    HTTP_FORWARD_PROFILE_CAPABILITY, HttpForwardExport, HttpForwardExports, MAX_PROFILE_ID_LEN,
+    HTTP_FORWARD_PROFILE_CAPABILITY, HttpForwardExport, HttpForwardExports, HttpProxyMount,
+    MAX_HTTP_PROXY_MOUNTS, MAX_PROFILE_ID_LEN,
 };
 #[cfg(test)]
 pub(crate) use peer_hop::unshared_aggregate;
@@ -120,8 +120,8 @@ use proxy_admission::*;
 pub(super) use proxy_admission::{connects, forwards_workload, proxy_group_capability_matches};
 #[allow(unused_imports)]
 pub(crate) use proxy_admission::{
-    has_http_proxy_headers, http_forward_route, http_proxy_health_gate, http_proxy_route,
-    is_http_proxy_only,
+    has_http_proxy_headers, http_forward_route, http_proxy_health_gate,
+    http_proxy_mount_health_gate, http_proxy_mount_route, http_proxy_route, is_http_proxy_only,
 };
 #[allow(unused_imports)]
 use remote::*;
@@ -233,6 +233,7 @@ fn strip_public_credentials(
     policy: &tunnel_http_forward::HeaderPolicy,
 ) {
     headers.remove(header::AUTHORIZATION);
+    headers.remove("user-context");
     if !policy.allows("cookie") {
         headers.remove(header::COOKIE);
         return;
@@ -245,20 +246,7 @@ fn strip_public_credentials(
 fn strip_client_claims(headers: &mut http::HeaderMap) {
     let claims: Vec<http::HeaderName> = headers
         .keys()
-        .filter(|name| {
-            let name = name.as_str();
-            name.starts_with("x-forwarded-")
-                || name.starts_with("agent-uplink-")
-                || matches!(
-                    name,
-                    "forwarded"
-                        | "x-real-ip"
-                        | "x-client-ip"
-                        | "true-client-ip"
-                        | "cf-connecting-ip"
-                        | "cf-connecting-ipv6"
-                )
-        })
+        .filter(|name| tunnel_http_forward::validate::is_forwarded_identity_header(name.as_str()))
         .cloned()
         .collect();
     for name in claims {
@@ -568,6 +556,125 @@ pub(crate) fn principal_binding(
 /// Which relay owns the exit. `None` on a relay without peers.
 type ForwardRoute = Option<(Arc<PeerRuntime>, OwnerRoute)>;
 
+/// A trusted in-process host supplies the relay bearer for an addressed
+/// service. Any public Authorization then belongs to the application. It
+/// cannot select a caller policy or supplement that internal bearer.
+fn forward_credentials<'a>(
+    headers: &'a HeaderMap,
+    addressed_bearer: Option<&'a str>,
+) -> Result<CallerCredentials<'a>, CallerAuthError> {
+    let Some(bearer) = addressed_bearer else {
+        return caller_credentials(headers);
+    };
+    for name in [
+        "authorization",
+        tunnel_http_forward::proxy::WORKLOAD_AUTHORIZATION,
+    ] {
+        let value = singleton_proxy_header(headers, name)
+            .map_err(|_| CallerAuthError::AmbiguousCredential)?;
+        if value.is_some_and(|value| credential_value(value) == credential_value(bearer)) {
+            return Err(CallerAuthError::AmbiguousCredential);
+        }
+    }
+    if headers.get_all("user-context").iter().nth(1).is_some() {
+        return Err(CallerAuthError::AmbiguousCredential);
+    }
+    Ok(CallerCredentials {
+        authorization: Some(bearer),
+        user_context: None,
+    })
+}
+
+fn credential_value(value: &str) -> &str {
+    let value = value.trim();
+    value
+        .split_once(' ')
+        .map_or(value, |(_, token)| token.trim())
+}
+
+fn request_is_upgrade(headers: &HeaderMap) -> bool {
+    headers.contains_key(header::SEC_WEBSOCKET_KEY)
+        || headers
+            .get(header::UPGRADE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.eq_ignore_ascii_case("websocket"))
+}
+
+fn caller_route_for(target: &PublicForwardTarget, headers: &HeaderMap) -> CallerRoute {
+    if matches!(target, PublicForwardTarget::HttpProxy)
+        && headers.contains_key(tunnel_http_forward::proxy::EXIT_NODE_GROUP_ID)
+    {
+        CallerRoute::ExitGroup
+    } else {
+        CallerRoute::HttpForward
+    }
+}
+
+/// A wait can never change the principal whose grants and capacity the
+/// request holds. A reusable proof must still establish the same identity
+/// and permissions. Retain the original deadline even on a longer renewal.
+struct WaitingCaller<'a> {
+    verified: &'a VerifiedCaller,
+    validated: &'a tunnel_catalog::ValidatedAccessToken,
+    route: CallerRoute,
+    operation: &'a str,
+    original_path: Option<&'a str>,
+}
+
+impl WaitingCaller<'_> {
+    async fn recheck(
+        &self,
+        state: &HttpState,
+        catalog: &dyn tunnel_catalog::Catalog,
+        headers: &HeaderMap,
+        extensions: &Extensions,
+        addressed: Option<&Addressed>,
+    ) -> Result<(), CallerAuthError> {
+        let route = self.route;
+        let operation = self.operation;
+        let original = self.verified;
+        if !original.is_live_at(Utc::now()) {
+            return Err(CallerAuthError::Expired);
+        }
+        if !state.caller_auth.policy_for(route).single_use_credentials() {
+            let bearer = addressed.map(|target| format!("Bearer {}", target.bearer));
+            let credentials = forward_credentials(headers, bearer.as_deref())?;
+            let extensions = caller_request_extensions(extensions);
+            let fresh = state
+                .caller_auth
+                .verify(
+                    credentials,
+                    CallerRequestContext {
+                        route,
+                        operation,
+                        is_upgrade: request_is_upgrade(headers),
+                        original_path: self.original_path,
+                        transport_identity: extensions.transport_identity,
+                    },
+                    extensions.trusted_context.as_ref(),
+                )
+                .await?;
+            if fresh.actor != original.actor
+                || fresh.delegated_user != original.delegated_user
+                || fresh.expires_at < original.expires_at
+                || !original
+                    .effective_permissions
+                    .is_subset(&fresh.effective_permissions)
+            {
+                return Err(CallerAuthError::InvalidContext);
+            }
+        }
+        let access = state
+            .caller_auth
+            .resolve_for_scope(catalog, original.clone(), None, route, operation)
+            .await?;
+        if access.consumer != self.validated.consumer {
+            return Err(CallerAuthError::UnknownConsumer);
+        }
+        Ok(())
+    }
+}
+
 /// `read` is the owner that came with the caller's grant, where it did.
 async fn owner_route(
     state: &HttpState,
@@ -585,24 +692,31 @@ async fn owner_route(
 /// standard MCP client can discover how to authenticate. The refusal itself is
 /// the one every route gives.
 fn refused_credential(
-    error: &OidcError,
+    error: &tunnel_catalog::CallerAuthError,
     exports: &HttpForwardExports,
-    oidc: &tunnel_catalog::OidcVerifier,
+    caller_auth: &tunnel_catalog::CallerAuth,
+    route: CallerRoute,
     headers: &HeaderMap,
     uri: &axum::http::Uri,
 ) -> Response {
-    let mut response = consumer_authentication_response(error, "http-forward");
-    if let Some(challenge) = authorization::bearer_challenge(
-        authorization::resource_origin(exports, headers, uri).as_deref(),
-        &authorization::resource_path(exports, uri),
-        error,
-        &authorization::scopes_supported(oidc),
-    ) {
-        response
-            .headers_mut()
-            .insert(header::WWW_AUTHENTICATE, challenge);
+    let route_label = match route {
+        CallerRoute::ExitGroup => "exit-group",
+        _ => "http-forward",
+    };
+    let response = caller_authentication_response(error, route_label);
+    // Advertise a protected-resource URL only for a provider that actually
+    // publishes it. A local handoff has no OAuth authorization server.
+    if caller_auth.metadata_for(route).is_none() {
+        return response;
     }
-    response
+    authorization::with_bearer_challenge(
+        response,
+        exports,
+        headers,
+        uri,
+        error,
+        &authorization::scopes_supported_for_caller_auth(caller_auth, route),
+    )
 }
 
 /// On the answer of a call that the exit refused because its offer had ended.
@@ -630,12 +744,12 @@ fn http_forward_route_inner(
     target: PublicForwardTarget,
 ) -> impl Future<Output = Response> {
     let read = matches!(*request.method(), http::Method::GET | http::Method::HEAD)
-        && matches!(target, PublicForwardTarget::HttpProxy)
+        && target.is_http_proxy()
         && state.limits.http_open_reservations
         && http_body::Body::is_end_stream(request.body());
     let (request, again) = if read {
         let (parts, body) = request.into_parts();
-        let mut again = Box::new((state.clone(), parts.clone()));
+        let mut again = Box::new((state.clone(), parts.clone(), target.clone()));
         again.1.extensions.insert(WithoutOffer);
         (Request::from_parts(parts, body), Some(again))
     } else {
@@ -646,9 +760,8 @@ fn http_forward_route_inner(
             return Either::Right(std::future::ready(response));
         };
         tracing::debug!(phase = "http_forward_offer_expired_reopen");
-        let (state, parts) = *again;
+        let (state, parts, target) = *again;
         let request = Request::from_parts(parts, axum::body::Body::empty());
-        let target = PublicForwardTarget::HttpProxy;
         Either::Left(Box::pin(forward_once(
             state,
             request,
@@ -664,7 +777,7 @@ async fn forward_once(
     target: PublicForwardTarget,
     mut first_wait: Option<tokio::time::Instant>,
 ) -> Response {
-    let stage_start = matches!(&target, PublicForwardTarget::HttpProxy).then(Instant::now);
+    let stage_start = target.is_http_proxy().then(Instant::now);
     if !crate::relay_beacon::ROLLING_UPDATE
         && let Some(response) = cluster_unready_response(&state)
     {
@@ -679,7 +792,7 @@ async fn forward_once(
         );
     };
     let proxy_only = is_http_proxy_only(&exports);
-    if proxy_only != matches!(&target, PublicForwardTarget::HttpProxy) {
+    if proxy_only != target.is_http_proxy() {
         return error_response(
             StatusCode::NOT_FOUND,
             "NOT_FOUND",
@@ -687,28 +800,88 @@ async fn forward_once(
             "not_dispatched",
         );
     }
-    let (Some(_), Some(oidc)) = (state.catalog.as_ref(), state.oidc.as_ref()) else {
+    let Some(_) = state.catalog.as_ref() else {
         return gateway_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "AUTHORIZATION_UNAVAILABLE",
             "not_dispatched",
         );
     };
+    // Axum's nested router strips its mount from `Request::uri()` before this
+    // handler runs. Keep the original public path for provider policy; the
+    // fixed mount separately rewrites only its configured prefixes for the
+    // device request.
+    let original_public_path = request
+        .extensions()
+        .get::<axum::extract::OriginalUri>()
+        .map_or_else(
+            || request.uri().path().to_owned(),
+            |original| original.0.path().to_owned(),
+        );
+    let fixed_mount_request = matches!(&target, PublicForwardTarget::FixedHttpProxy { .. });
     // Only this process can have attached one: see `Addressed`.
     let addressed = request.extensions_mut().remove::<Addressed>();
     // Nor can a CONNECT come here from outside: `connect::serve` makes it.
     let connects = request.method() == http::Method::CONNECT
         && (addressed.is_some() || request.extensions().get::<connect::Opening>().is_some());
     let headers = request.headers();
-    let authorization = match &addressed {
-        Some(addressed) => Cow::Owned(format!("Bearer {}", addressed.bearer)),
-        None => Cow::Borrowed(bearer(headers)),
+    // A selector on an ordinary request chooses its policy even if it
+    // is malformed. An addressed request's service is already fixed.
+    let caller_route = if addressed.is_some() {
+        CallerRoute::HttpForward
+    } else {
+        caller_route_for(&target, headers)
+    };
+    let bearer = addressed
+        .as_ref()
+        .map(|target| format!("Bearer {}", target.bearer));
+    let credentials = match forward_credentials(headers, bearer.as_deref()) {
+        Ok(credentials) => credentials,
+        Err(error) => {
+            return refused_credential(
+                &error,
+                &exports,
+                &state.caller_auth,
+                caller_route,
+                headers,
+                request.uri(),
+            );
+        }
+    };
+    let extensions = caller_request_extensions(request.extensions());
+    let context = CallerRequestContext {
+        route: caller_route,
+        operation: if connects {
+            crate::HTTP_CONNECT_OPERATION
+        } else {
+            crate::HTTP_FORWARD_OPERATION
+        },
+        is_upgrade: request_is_upgrade(headers),
+        original_path: fixed_mount_request.then_some(original_public_path.as_str()),
+        transport_identity: extensions.transport_identity,
     };
     // Check the token before taking a bounded place for a broken route.
-    // enter() authenticates it again after the wait, including key changes.
+    // Reusable credentials are authenticated again after the wait.
+    let mut retained = None;
     if crate::relay_beacon::ROLLING_UPDATE && !cluster_is_ready(&state) {
-        if let Err(error) = oidc.identify(&authorization) {
-            return refused_credential(&error, &exports, oidc, headers, request.uri());
+        match state
+            .caller_auth
+            .verify(credentials, context, extensions.trusted_context.as_ref())
+            .await
+        {
+            Ok(caller) => {
+                retained = super::RetainedCaller::for_wait(&state.caller_auth, caller_route, caller)
+            }
+            Err(error) => {
+                return refused_credential(
+                    &error,
+                    &exports,
+                    &state.caller_auth,
+                    caller_route,
+                    headers,
+                    request.uri(),
+                );
+            }
         }
         let began = *first_wait.get_or_insert_with(tokio::time::Instant::now);
         if let Some(response) = open_retry::still_unready(&state, began).await {
@@ -718,24 +891,37 @@ async fn forward_once(
     // The caller is known before the call takes a place here, so a request
     // without a valid token never holds one.
     let (claims, permit) = match state
-        .enter(oidc, &authorization, request.extensions().get())
+        .enter_after_precheck(
+            credentials,
+            context,
+            extensions.trusted_context.as_ref(),
+            request.extensions().get(),
+            retained,
+        )
         .await
     {
         Ok(entered) => entered,
         Err(NotEntered::Full) => return admission_limit_response(ADMISSION_LIMIT_RETRY_AFTER_MS),
         Err(NotEntered::Unready) => return cluster_unready_error(),
         Err(NotEntered::Refused(error)) => {
-            return refused_credential(&error, &exports, oidc, headers, request.uri());
+            return refused_credential(
+                &error,
+                &exports,
+                &state.caller_auth,
+                caller_route,
+                headers,
+                request.uri(),
+            );
         }
     };
-    drop(authorization);
     // What a running call needs is large, and a waiting one does without it.
     let known = KnownCall {
         exports,
         target,
         addressed,
         connects,
-        claims,
+        caller_route,
+        caller: claims,
         permit,
         stage_start,
         first_wait,
@@ -749,7 +935,8 @@ struct KnownCall {
     target: PublicForwardTarget,
     addressed: Option<Addressed>,
     connects: bool,
-    claims: tunnel_catalog::ValidatedClaims,
+    caller_route: CallerRoute,
+    caller: VerifiedCaller,
     permit: OwnedSemaphorePermit,
     stage_start: Option<Instant>,
     first_wait: Option<tokio::time::Instant>,
@@ -789,14 +976,22 @@ async fn forward_known_call(
         target,
         addressed,
         connects,
-        claims,
+        caller_route,
+        caller,
         mut permit,
         mut stage_start,
         first_wait,
     } = known;
-    let (Some(catalog), Some(oidc)) = (state.catalog.as_ref(), state.oidc.as_ref()) else {
+    let Some(catalog) = state.catalog.as_ref() else {
         return failure_outcome("AUTHORIZATION_UNAVAILABLE", "not_dispatched");
     };
+    let original_public_path = request
+        .extensions()
+        .get::<axum::extract::OriginalUri>()
+        .map_or_else(
+            || request.uri().path().to_owned(),
+            |original| original.0.path().to_owned(),
+        );
     let proxy_only = is_http_proxy_only(&exports);
     let headers = request.headers();
     // Parse the selector once. Keep malformed-target errors behind the
@@ -810,6 +1005,19 @@ async fn forward_known_call(
         selected_target(request.version(), request.uri(), headers)
             .ok()
             .map(|target| (target, Ask::Connect))
+    } else if let PublicForwardTarget::FixedHttpProxy {
+        mount,
+        path_and_query,
+    } = &target
+    {
+        Some((
+            HttpProxyTarget {
+                selector: HttpProxySelector::ExitNode(mount.device_id()),
+                service_id: mount.service_id(),
+                path_and_query: path_and_query.clone(),
+            },
+            Ask::Http,
+        ))
     } else if proxy_only {
         validate_proxy_credentials(headers)
             .ok()
@@ -835,7 +1043,7 @@ async fn forward_known_call(
                 _ => None,
             }
         }
-        (None, PublicForwardTarget::HttpProxy) => None,
+        (None, PublicForwardTarget::HttpProxy | PublicForwardTarget::FixedHttpProxy { .. }) => None,
     };
     let asked = match &proxy {
         Some((_, ask)) => *ask,
@@ -846,6 +1054,7 @@ async fn forward_known_call(
     // read brings no group. An exit from a kept list is chosen before it.
     let (mut prefetched, mut chosen) = (None, None);
     let mut read_start = crate::routing::AuthorityReadStart::here();
+    let verified_caller = caller.clone();
     let authentication = match (&proxy, pinned_target) {
         (_, Some((device_id, service_id))) => {
             let query = tunnel_catalog::ServiceQuery::Device {
@@ -854,7 +1063,9 @@ async fn forward_known_call(
                 operation: asked.operation(),
                 owner: state.peer.is_some(),
             };
-            oidc.resolve_for_service(&**catalog, claims, None, query)
+            state
+                .caller_auth
+                .resolve_for_service(&**catalog, caller.clone(), None, caller_route, query)
                 .await
         }
         (
@@ -875,7 +1086,13 @@ async fn forward_known_call(
                 service: *service_id,
                 ask: *ask,
             };
-            let identify = identify(&state, oidc, &**catalog, claims, named);
+            let identify = identify(
+                &state,
+                &state.caller_auth,
+                &**catalog,
+                caller.clone(),
+                named,
+            );
             match budget.run(identify).await {
                 Ok(admitted) => admitted.map(|it| {
                     read_start = it.since;
@@ -892,14 +1109,30 @@ async fn forward_known_call(
                 Err(response) => return response,
             }
         }
-        _ => oidc
-            .resolve_for_scope(&**catalog, claims, None, asked.operation())
+        _ => state
+            .caller_auth
+            .resolve_for_scope(
+                &**catalog,
+                caller.clone(),
+                None,
+                caller_route,
+                asked.operation(),
+            )
             .await
             .map(|v| (v, None)),
     };
     let (validated, read) = match authentication {
         Ok(value) => value,
-        Err(error) => return refused_credential(&error, &exports, oidc, headers, request.uri()),
+        Err(error) => {
+            return refused_credential(
+                &error,
+                &exports,
+                &state.caller_auth,
+                caller_route,
+                headers,
+                request.uri(),
+            );
+        }
     };
     let mut pinned = match read {
         None => None,
@@ -909,12 +1142,9 @@ async fn forward_known_call(
         Some(_) => return failure_outcome("AUTHORIZATION_UNAVAILABLE", "not_dispatched"),
     };
     let identity_us = proxy_stage_us(&mut stage_start);
-    let bearer_token = match &addressed {
-        Some(addressed) => addressed.bearer.to_string(),
-        None => forwarded_bearer_token(headers).to_owned(),
-    };
     // Set for a call that waited. It ends once the owner answers the OPEN.
     let mut wait: Option<ExitWait> = None;
+    let fixed_mount = matches!(&target, PublicForwardTarget::FixedHttpProxy { .. });
     let (device_id, service, proxy_path, group, ask) = match target {
         PublicForwardTarget::ServicePath { device, service } => {
             let Ok(id) = parse_uuid(&device) else {
@@ -978,6 +1208,16 @@ async fn forward_known_call(
                 ask,
             )
         }
+        PublicForwardTarget::FixedHttpProxy {
+            mount,
+            path_and_query,
+        } => (
+            mount.device_id(),
+            mount.service_id().to_string(),
+            Some(path_and_query),
+            None,
+            Ask::Http,
+        ),
     };
     let selection_us = proxy_stage_us(&mut stage_start);
     // A WebSocket is asked for with `upgrade`, and only where it is allowed.
@@ -998,13 +1238,45 @@ async fn forward_known_call(
         ask,
         websocket,
         addressed: addressed.is_some(),
+        fixed_mount,
     };
     // Read with the grant and used only once that grant is judged.
     let mut owner_read = pinned
         .as_mut()
         .and_then(|read| read.owner.take())
         .map(|owner| (owner, read_start));
-    let grant = authorize_forward(&state, &target, pinned);
+    let waiting_caller = WaitingCaller {
+        verified: &verified_caller,
+        validated: &validated,
+        route: caller_route,
+        operation: ask.operation(),
+        original_path: fixed_mount.then_some(original_public_path.as_str()),
+    };
+    let headers = request.headers();
+    let extensions = request.extensions();
+    let uri = request.uri();
+    // Both exit-group selection and an individual exit can make a call
+    // wait. Recheck the caller before judging the grant, inside the same
+    // dispatch deadline. A one-use identity is never redeemed again.
+    let authorize = async |read, waited: bool| {
+        if waited {
+            waiting_caller
+                .recheck(&state, &**catalog, headers, extensions, addressed.as_ref())
+                .await
+                .map_err(|error| {
+                    refused_credential(
+                        &error,
+                        &exports,
+                        &state.caller_auth,
+                        caller_route,
+                        headers,
+                        uri,
+                    )
+                })?;
+        }
+        authorize_forward(&state, &target, read).await
+    };
+    let grant = authorize(pinned, wait.is_some());
     let mut authorized =
         match open_retry::before_dispatch(open_retry::slot_deadline(wait.as_ref()), grant).await {
             Some(Ok(value)) => value,
@@ -1073,7 +1345,7 @@ async fn forward_known_call(
                     permit = relay;
                     // The grant above is as old as the wait. Read it again.
                     let deadline = open_retry::slot_deadline(Some(&waited));
-                    let grant = authorize_forward(&state, &target, None);
+                    let grant = authorize(None, true);
                     authorized = match open_retry::before_dispatch(deadline, grant).await {
                         Some(Ok(value)) => value,
                         Some(Err(response)) => {
@@ -1091,16 +1363,6 @@ async fn forward_known_call(
             }
         }
     };
-    // The grant was read after the wait, and the token's key can have been
-    // withdrawn during it.
-    if let Some(wait) = &mut wait
-        && let Err(error) = oidc.identify(&format!("Bearer {bearer_token}"))
-    {
-        let headers = request.headers();
-        let response = refused_credential(&error, &exports, oidc, headers, request.uri());
-        wait.refused(response.status());
-        return response;
-    }
     let (mut parts, mut body) = request.into_parts();
     let request_version = parts.version;
     let declared_body_length = parts
@@ -1210,7 +1472,8 @@ async fn forward_known_call(
                     grant,
                     prepared.opening(is_http_proxy, &body),
                     &validated,
-                    &bearer_token,
+                    &verified_caller,
+                    caller_route,
                     // A call that waited may move to another exit when its
                     // owner refuses, so its body stays here until the owner
                     // has answered.
@@ -1274,9 +1537,24 @@ async fn forward_known_call(
             Ok(next) => {
                 permit = next.permit;
                 if crate::relay_beacon::ROLLING_UPDATE
-                    && let Err(error) = oidc.identify(&format!("Bearer {bearer_token}"))
+                    && let Err(error) = waiting_caller
+                        .recheck(
+                            &state,
+                            &**catalog,
+                            &spare.headers,
+                            &spare.extensions,
+                            addressed.as_ref(),
+                        )
+                        .await
                 {
-                    return refused_credential(&error, &exports, oidc, &spare.headers, &spare.uri);
+                    return refused_credential(
+                        &error,
+                        &exports,
+                        &state.caller_auth,
+                        caller_route,
+                        &spare.headers,
+                        &spare.uri,
+                    );
                 }
                 // A group's call can go on at another exit.
                 if target.device_id != scope.device_id {

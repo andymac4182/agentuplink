@@ -858,6 +858,15 @@ impl fmt::Debug for CallerKey {
     }
 }
 
+impl CallerKey {
+    /// Build the bounded scheduler key from an already verified provider
+    /// identity. The bytes remain opaque in diagnostics.
+    #[must_use]
+    pub const fn from_bytes(bytes: [u8; 16]) -> Self {
+        Self(bytes)
+    }
+}
+
 /// Only a verifier makes these.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -1062,7 +1071,7 @@ fn der_positive_integer(contents: &[u8]) -> Result<&[u8], OidcError> {
 }
 
 #[cfg(test)]
-pub(crate) use tests::service_verifier;
+pub(crate) use tests::{service_verifier, timed_service_verifier};
 
 #[cfg(test)]
 mod tests {
@@ -1569,12 +1578,19 @@ MCowBQYDK2VwAyEA+0dizco+FMBvifqw1ZUJzKYN5gspRlxsvm+MudOfijQ=
     }
 
     pub(crate) fn service_verifier() -> (OidcVerifier, impl Fn(&str) -> String) {
+        let (verifier, issue) = timed_service_verifier();
+        (verifier, move |scope| issue(scope, now() + 300))
+    }
+
+    pub(crate) fn timed_service_verifier() -> (OidcVerifier, impl Fn(&str, u64) -> String) {
         let key = EdKey::generate();
         let config = config(vec![key.approved(ED_KID)])
             .with_required_scopes(["devices:read".to_owned()])
             .unwrap();
-        let token = move |scope: &str| {
+        let token = move |scope: &str, expiry: u64| {
             let mut c = claims();
+            c["exp"] = json!(expiry);
+            c["iat"] = json!(expiry.saturating_sub(300));
             c["scope"] = json!(scope);
             format!("Bearer {}", key.sign(&header(Algorithm::EdDSA, ED_KID), &c))
         };

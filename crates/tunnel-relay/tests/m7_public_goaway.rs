@@ -42,13 +42,13 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 use tunnel_catalog::{
-    Catalog, CatalogFixture, FixtureDevice, GrantSpec, MembershipRecord, MembershipRole,
-    MemoryCatalog, OidcConfig, OidcVerifier, PermissionSet, PrincipalIdentity, ServiceSpec,
-    TenantRecord, UserRecord,
+    CallerKind, CallerPrincipal, Catalog, CatalogFixture, FixtureDevice, GrantSpec,
+    MembershipRecord, MembershipRole, MemoryCatalog, OidcConfig, OidcVerifier, PermissionSet,
+    PrincipalIdentity, ServiceSpec, TenantRecord, UserRecord, VerifiedCallerContext as VerifiedCaller,
 };
 use tunnel_cluster::{
     envelope::{
-        ConsumerStreamsRequest, Destination, ForwardedConsumerBearer, InternalRequest,
+        ConsumerStreamsRequest, Destination, ForwardedCallerContext, InternalRequest,
         InternalRoute, RequestEnvelope, decode_envelope,
     },
     membership::{
@@ -388,8 +388,8 @@ fn validate_forwarded_request_records(records: &[PeerRecord]) -> TestResult<()> 
             if request.stream_id == envelope.request_id
                 && request.required_scope == tunnel_relay::ECHO_OPERATION
                 && request.bytes.is_empty()
-                && request.bearer.destination_owner == *owner
-                && !request.bearer.token().is_empty() => {}
+                && request.caller.destination_owner == *owner
+                && request.caller.verified_caller.actor.subject == SUBJECT => {}
         _ => return Err("public owner received an invalid consumer envelope".into()),
     }
 
@@ -758,12 +758,12 @@ fn public_request(token: &str, body: &'static [u8]) -> Request<Body> {
 fn direct_probe_envelope(
     runtime: &PeerRuntime,
     route: &tunnel_relay::routing::OwnerRoute,
-    token: &str,
+    caller: &VerifiedCaller,
     attempt: usize,
 ) -> RequestEnvelope {
     let owner = route.owner_token().clone();
-    let bearer = ForwardedConsumerBearer::new(token.to_owned(), owner.clone())
-        .expect("public direct probe bearer");
+    let forwarded = ForwardedCallerContext::new(caller.clone(), owner.clone())
+        .expect("public direct probe caller context");
     let request_id = format!("public-goaway-probe-{attempt}");
     RequestEnvelope::new(
         InternalRoute::ConsumerStreams,
@@ -775,13 +775,15 @@ fn direct_probe_envelope(
         InternalRequest::ConsumerStreams(ConsumerStreamsRequest {
             stream_id: request_id,
             required_scope: tunnel_relay::ECHO_OPERATION.to_owned(),
-            bearer,
+            public_route: tunnel_catalog::CallerRoute::Unary,
+            is_upgrade: false,
+            caller: forwarded,
             bytes: Vec::new(),
         }),
     )
 }
 
-async fn wait_for_typed_goaway(runtime: &PeerRuntime, token: &str) -> TestResult<()> {
+async fn wait_for_typed_goaway(runtime: &PeerRuntime, caller: &VerifiedCaller) -> TestResult<()> {
     let deadline = Instant::now() + CASE_TIMEOUT;
     let route = runtime
         .resolve(OwnerScope::new(TENANT_ID, DEVICE_ID), Utc::now())
@@ -791,7 +793,7 @@ async fn wait_for_typed_goaway(runtime: &PeerRuntime, token: &str) -> TestResult
             deadline,
             runtime.open(
                 &route,
-                direct_probe_envelope(runtime, &route, token, attempt),
+                direct_probe_envelope(runtime, &route, caller, attempt),
             ),
         )
         .await
@@ -833,6 +835,15 @@ async fn public_echo_maps_authenticated_h3_goaway_before_dispatch_without_replay
         })
         .await?;
     let (oidc, token) = oidc_fixture();
+    let claims = oidc.identify(&format!("Bearer {token}"))?;
+    let caller = VerifiedCaller::new(
+        CallerPrincipal::new(CallerKind::User, claims.issuer, claims.subject)
+            .expect("verified OIDC principal is valid"),
+        None,
+        claims.scopes,
+        claims.expires_at,
+    )
+    .expect("verified OIDC caller is valid");
     let runtime = make_runtime(&pki, &source, &owner, &server, Arc::clone(&catalog))?;
     let mut options = RelayOptions::new(Arc::clone(&oidc));
     options.node_id = SOURCE_NODE.to_owned();
@@ -861,7 +872,7 @@ async fn public_echo_maps_authenticated_h3_goaway_before_dispatch_without_replay
             .await
             .map_err(|_| "public H3 GOAWAY was not sent")?;
 
-        wait_for_typed_goaway(&runtime, &token).await?;
+        wait_for_typed_goaway(&runtime, &caller).await?;
         let second = timeout(
             CASE_TIMEOUT,
             app.clone()

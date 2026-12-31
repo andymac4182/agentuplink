@@ -305,6 +305,15 @@ stop before dispatch. The relay could not finish an authoritative
 lookup. On a single relay, this may include reading exit candidates
 or the pinned service and its grant with the caller's identity.
 The `identity` refusal counts unknown callers separately.
+A configured caller provider can also report `verifier_unavailable`.
+Check its health and local socket permissions. A rise in
+`verification_capacity` means the in-flight limit or verification deadline
+was reached. Check provider latency before raising either limit.
+`trusted_context_missing` means a host handoff was required but absent.
+`identity_kind` means a route policy rejected the caller or upgrade.
+The standard OIDC stages remain `bearer`, `token`, `algorithm`, `kid`,
+`claims`, `identity` and `scope`. Never add credentials or caller claims
+to metric labels.
 A later grant failure can also return `AUTHORIZATION_UNAVAILABLE`.
 Compare [the timed Redis interruption](production-readiness.md#when-authorization-stalls)
 with the corresponding [local load counters](http-load.md#read-the-evidence).

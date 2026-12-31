@@ -274,7 +274,11 @@ async fn e1_92_embedded_cli_deployment_order_and_credential_preflight() {
     let redis_ca_path = work.join("redis-ca.pem");
     fs::write(&redis_ca_path, &redis_pki.ca_pem).expect("write Redis TLS CA");
     let redis_tls = redis_tls_forwarder(upstream, &redis_pki, None).await;
-    let redis_config_url = format!("rediss://localhost:{}/{}", redis_tls.port(), database);
+    let redis_config_url = format!(
+        "rediss://localhost:{}/{}",
+        redis_tls.address.port(),
+        database
+    );
     let device = Uuid::new_v4();
     let tenant = Uuid::new_v4();
     let user = Uuid::new_v4();

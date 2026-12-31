@@ -24,14 +24,18 @@
 //! credential file.
 
 use std::{
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::SystemTime,
 };
 
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    ClientError, ConnectConfig, ConnectOptions, TRANSPORT_FAILURE_POLICY,
+    ClientError, ConnectConfig, ConnectOptions, GatewayCredentialProvider,
+    TRANSPORT_FAILURE_POLICY,
     renewal::{self, RenewalError},
     supervisor_ipc::SupervisorStatus,
 };
@@ -74,6 +78,51 @@ where
     S: StopSource,
     O: Observer,
 {
+    run_inner(options, None, stop, observer).await
+}
+
+/// Run the same reconnect loop as [`run`] with a host credential broker.
+///
+/// Each socket handshake asks the broker for a new origin-scoped credential.
+/// Only the broker is retained across sessions. The profile must omit
+/// `gateway_credential_file`.
+///
+/// # Errors
+///
+/// Returns the errors of [`run`] and rejects conflicting credential sources
+/// before starting the supervisor.
+pub async fn run_with_gateway_credential_provider<S: StopSource, O: Observer>(
+    options: SupervisorOptions,
+    provider: Arc<dyn GatewayCredentialProvider>,
+    stop: &mut S,
+    observer: &mut O,
+) -> Result<(), SupervisorError> {
+    if options.config.gateway_credential_file.is_some() {
+        return Err(SupervisorError {
+            cause: Cause::ConfigError,
+            message: "configure one gateway credential source: callback or gateway_credential_file"
+                .to_owned(),
+            retryable: false,
+        });
+    }
+    run_inner(options, Some(provider), stop, observer).await
+}
+
+struct SessionInputs {
+    // Host opt-in, including the CLI's AGENT_TUNNEL_CUA_LANE_B setting.
+    cua_opt_in: bool,
+    gateway: Option<Arc<dyn GatewayCredentialProvider>>,
+    // Just like the device pair, a viewer pair changes only on restart.
+    // Reconnects use the same validated TLS identity and origin constraint.
+    viewer_transport: Option<tunnel_exit_core::DeviceTransport>,
+}
+
+async fn run_inner<S: StopSource, O: Observer>(
+    options: SupervisorOptions,
+    gateway: Option<Arc<dyn GatewayCredentialProvider>>,
+    stop: &mut S,
+    observer: &mut O,
+) -> Result<(), SupervisorError> {
     let SupervisorOptions {
         mut config,
         reconnect,
@@ -90,8 +139,27 @@ where
         disconnect: publisher.disconnect.take(),
     };
     // M0-07: after the profile lock, before the first attempt.
-    let result = match pin_credentials(&mut config, observer) {
-        Ok(()) => {
+    let pinned = pin_credentials(&mut config, observer).and_then(|()| {
+        config
+            .viewer_mtls
+            .as_ref()
+            .map(|_| ())
+            .or_else(|| {
+                (config.connection.tls_client_certificate.is_some()
+                    || config.connection.tls_client_key.is_some())
+                .then_some(())
+            })
+            .map(|_| {
+                config
+                    .validate()
+                    .map_err(|error| SupervisorError::from_client(ClientError::Config(error)))?;
+                crate::build_device_transport(&config, &config.to_session_config())
+                    .map_err(SupervisorError::from_client)
+            })
+            .transpose()
+    });
+    let result = match pinned {
+        Ok(viewer_transport) => {
             run_supervised(
                 &config,
                 &mut stop,
@@ -102,7 +170,11 @@ where
                     owner_busy_startup_grace,
                     resilience,
                 },
-                cua_opt_in,
+                &SessionInputs {
+                    cua_opt_in,
+                    gateway,
+                    viewer_transport,
+                },
             )
             .await
         }
@@ -308,6 +380,7 @@ impl Cause {
             | ClientError::RetryAfter { .. } => Self::TransportError,
             ClientError::OwnerBusy => Self::OwnerBusy,
             ClientError::TlsRefused(_) => Self::CredentialError,
+            ClientError::GatewayCredentialDenied => Self::CredentialError,
             ClientError::RelayUntrusted(_) => Self::RelayUntrusted,
             ClientError::TlsVersionUnsupported => Self::TlsVersionUnsupported,
             ClientError::HandshakeTimeout => Self::DeadlineExceeded,
@@ -1547,7 +1620,7 @@ async fn run_supervised<S: StopSource, O: Observer>(
     observer: &mut O,
     (no_reconnect, offline_stop, reconnect_now): (bool, OfflineStop, &ReconnectNow),
     tolerance: Tolerance,
-    cua_opt_in: bool,
+    inputs: &SessionInputs,
 ) -> Result<(), SupervisorError> {
     let config = config.clone();
     let stop_bound = stop_join_bound(&config);
@@ -1566,7 +1639,7 @@ async fn run_supervised<S: StopSource, O: Observer>(
             &config,
             stop,
             stop_bound,
-            cua_opt_in,
+            inputs,
             (policy.failure_policy(), offline_stop),
             (retry, &state),
             publisher,
@@ -1707,9 +1780,7 @@ async fn run_one_session<S: StopSource, O: Observer>(
     config: &ConnectConfig,
     stop: &mut Stops<'_, S>,
     stop_bound: std::time::Duration,
-    // Whether this device opted in to serving CUA exports; the host's
-    // decision (the CLI reads `AGENT_TUNNEL_CUA_LANE_B`), never read here.
-    cua_opt_in: bool,
+    inputs: &SessionInputs,
     (failure_policy, offline_stop): (&'static str, OfflineStop),
     // The retry in progress, if this attempt follows a failure, and the
     // loop's state.
@@ -1743,7 +1814,7 @@ async fn run_one_session<S: StopSource, O: Observer>(
         })?
         // M5 Lane B: refused unless this build has the `cua` feature and the
         // device opted in (through the environment, for the CLI).
-        .with_cua_exports(config, cua_opt_in)
+        .with_cua_exports(config, inputs.cua_opt_in)
         .map_err(|error| SupervisorError {
             cause: Cause::ConfigError,
             message: error.to_string(),
@@ -1756,9 +1827,15 @@ async fn run_one_session<S: StopSource, O: Observer>(
     let options = ConnectOptions {
         config: config.clone(),
         cancellation: cancellation.clone(),
+        gateway_credential_provider: inputs.gateway.clone(),
     };
     let hello_sent = AtomicBool::new(false);
-    let connect = crate::connect_and_note_hello(options, handlers, &hello_sent);
+    let connect = crate::connect_and_note_hello(
+        options,
+        handlers,
+        &hello_sent,
+        inputs.viewer_transport.as_ref(),
+    );
     tokio::pin!(connect);
     // `biased`, connect first: when the attempt completes in the same poll
     // as a stop request, the session **is** ready (`connect_m2` published

@@ -1,0 +1,24 @@
+# A gateway requests a separate P-256 client certificate. The relay
+# challenges the device after each WebSocket upgrade. Replace the synthetic
+# IDs, public gateway name and file paths before connecting.
+device_id = "33333333-3333-4333-8333-333333333333"
+relay_url = "wss://relay.example.test/v1/tunnel/control"
+
+[connection]
+transport = "websocket"
+device_auth = "key-proof"
+
+[credentials]
+# The device's ML-DSA-65 proof identity and the CA for the public WSS server.
+client_certificate = "credentials/device-cert-chain.pem"
+client_key = "credentials/device-key.pem"
+server_ca = "credentials/gateway-server-ca.pem"
+
+[viewer_mtls]
+# Separate gateway identity. The private key must belong to the exit user
+# and have mode 0400 or 0600. Both paths resolve from this file.
+client_certificate = "credentials/viewer-cert-chain.pem"
+client_key = "credentials/viewer-key.pem"
+
+[exports."44444444-4444-4444-8444-444444444444"]
+type = "echo"

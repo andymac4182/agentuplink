@@ -22,13 +22,14 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 use tunnel_catalog::{
-    AuthenticatedConsumer, Catalog, CatalogError, OwnerClaim, OwnerClaimRequest, OwnerToken,
-    RedisCatalog, SharedCatalog, ValidatedAccessToken,
+    AuthenticatedConsumer, CallerKind, CallerPrincipal, Catalog, CatalogError, OwnerClaim,
+    OwnerClaimRequest, OwnerToken, RedisCatalog, SharedCatalog, ValidatedAccessToken,
+    VerifiedCallerContext as VerifiedCaller,
 };
 use tunnel_cluster::{
     envelope::{
         Destination, DeviceAuthenticationContext, DeviceControlRequest, DeviceDataRequest,
-        ForwardedConsumerBearer, IngressRequestBinding, InternalRequest, InternalRoute,
+        ForwardedCallerContext, IngressRequestBinding, InternalRequest, InternalRoute,
         PeerIdentity, RequestEnvelope, VerifiedDeviceCertificate, VerifiedPeerIdentity,
     },
     membership::{
@@ -54,7 +55,6 @@ use crate::{
 
 const REDIS_DEPLOYMENT_INCARNATION: &str = "m7-cluster-harness";
 const REDIS_NAMESPACE_PREFIX: &str = "m7-cluster";
-const SYNTHETIC_BEARER: &str = "m7-synthetic-consumer-bearer";
 const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(8);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -79,7 +79,7 @@ pub struct ClusterAcceptanceEvidence {
     pub replacement_generations: usize,
     /// Whether every accepted route consumed exactly one peer hop.
     pub direct_hops_only: bool,
-    /// Whether a duplicate request ID was rejected before response headers.
+    /// Whether the owner explicitly refused the duplicate ID without a second admission.
     pub replay_rejected: bool,
     /// Whether a live owner refused a competing claim and stale cleanup was fenced.
     pub owner_fencing_rejected: bool,
@@ -121,7 +121,7 @@ pub struct ClusterRouteEvidence {
     pub consumer_routes: usize,
     /// Number of replacement data generations accepted in order.
     pub replacement_generations: usize,
-    /// Whether a duplicate request ID was rejected before response headers.
+    /// Whether the owner explicitly refused the duplicate ID without a second admission.
     pub replay_rejected: bool,
     /// Whether a live owner refused a competing claim and stale cleanup was fenced.
     pub owner_fencing_rejected: bool,
@@ -396,11 +396,15 @@ struct Admission {
     route: RouteObservation,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AdmissionOutcome {
+    Accepted,
+    Replay,
+    StaleData,
+}
+
 enum ObservationCommand {
-    Admit(
-        Admission,
-        oneshot::Sender<std::result::Result<(), &'static str>>,
-    ),
+    Admit(Admission, oneshot::Sender<AdmissionOutcome>),
     Routes(oneshot::Sender<Vec<RouteObservation>>),
 }
 
@@ -438,16 +442,16 @@ impl ObservationLog {
         Self { commands }
     }
 
-    async fn admit(&self, admission: Admission) -> std::result::Result<(), PeerRuntimeError> {
+    async fn admit(
+        &self,
+        admission: Admission,
+    ) -> std::result::Result<AdmissionOutcome, PeerRuntimeError> {
         let (reply, outcome) = oneshot::channel();
         self.commands
             .send(ObservationCommand::Admit(admission, reply))
             .await
             .map_err(|_| observation_owner_stopped())?;
-        outcome
-            .await
-            .map_err(|_| observation_owner_stopped())?
-            .map_err(|reason| PeerRuntimeError::Membership(reason.into()))
+        outcome.await.map_err(|_| observation_owner_stopped())
     }
 
     async fn routes(&self) -> Result<Vec<RouteObservation>> {
@@ -467,20 +471,45 @@ fn observation_owner_stopped() -> PeerRuntimeError {
 }
 
 impl Observation {
-    fn admit(&mut self, admission: Admission) -> std::result::Result<(), &'static str> {
+    fn admit(&mut self, admission: Admission) -> AdmissionOutcome {
         if !self.request_ids.insert(admission.request_id) {
-            return Err("replayed request ID");
+            return AdmissionOutcome::Replay;
         }
         if let Some((device_id, sequence)) = admission.data_sequence {
             let entries = self.data_sequences.entry(device_id).or_default();
             if entries.last().is_some_and(|last| sequence <= *last) {
-                return Err("stale data fence");
+                return AdmissionOutcome::StaleData;
             }
             entries.push(sequence);
         }
         self.routes.push(admission.route);
-        Ok(())
+        AdmissionOutcome::Accepted
     }
+}
+
+#[test]
+fn replay_does_not_record_another_route_or_advance_the_data_fence() {
+    let mut state = Observation::default();
+    let device = Uuid::nil();
+    let request = |id: &str, sequence| Admission {
+        request_id: id.to_owned(),
+        data_sequence: Some((device, sequence)),
+        route: RouteObservation {
+            route: InternalRoute::DeviceData,
+            source_node: "relay-a".to_owned(),
+            owner_node: "relay-b".to_owned(),
+        },
+    };
+    assert_eq!(state.admit(request("first", 1)), AdmissionOutcome::Accepted);
+    assert_eq!(state.admit(request("first", 2)), AdmissionOutcome::Replay);
+    assert_eq!(
+        state.admit(request("stale", 1)),
+        AdmissionOutcome::StaleData
+    );
+    assert_eq!(state.routes.len(), 1);
+    assert_eq!(state.admit(request("next", 2)), AdmissionOutcome::Accepted);
+    assert_eq!(state.routes.len(), 2);
+    assert_eq!(state.data_sequences[&device], [1, 2]);
 }
 
 struct RunningPeer {
@@ -565,6 +594,16 @@ async fn verify_with_redis(redis: &RedisLease) -> Result<ClusterAcceptanceEviden
         .consumers_b
         .first()
         .ok_or_else(|| HarnessError::InvalidInput("M7 fixture has no tenant-B consumer".into()))?;
+    let verified_caller = VerifiedCaller::new(
+        CallerPrincipal::new(CallerKind::User, oidc.issuer.clone(), consumer.name.clone())
+            .map_err(|error| {
+                HarnessError::InvalidInput(format!("M7 caller identity: {error:?}"))
+            })?,
+        None,
+        BTreeSet::from(["echo:invoke".to_owned()]),
+        Utc::now() + chrono::Duration::seconds(20),
+    )
+    .map_err(|error| HarnessError::InvalidInput(format!("M7 caller context: {error:?}")))?;
     let consumer_auth = Arc::new(ConsumerAuth {
         consumer: AuthenticatedConsumer {
             tenant_id: consumer.tenant_id,
@@ -572,6 +611,7 @@ async fn verify_with_redis(redis: &RedisLease) -> Result<ClusterAcceptanceEviden
         },
         issuer: oidc.issuer.clone(),
         subject: consumer.name.clone(),
+        verified_caller: verified_caller.clone(),
     });
 
     let owners = claim_three_owners(&catalog, &cluster, &topology).await?;
@@ -586,43 +626,33 @@ async fn verify_with_redis(redis: &RedisLease) -> Result<ClusterAcceptanceEviden
     let mut peers = start_peers(&cluster, peer_sockets, shared_catalog, bindings, callback).await?;
     sleep(Duration::from_millis(50)).await;
 
-    let scenario = run_route_scenarios(&topology, &owners, &peers).await;
-    let scenario = match scenario {
-        Ok(value) => value,
-        Err(error) => {
-            for peer in peers.drain(..) {
-                let _ = peer.shutdown().await;
-            }
-            return Err(error);
-        }
-    };
-
-    let replay_rejected = replay_case(&topology, &owners, &peers).await?;
-    let owner_fencing_rejected = owner_fencing_case(&catalog, &cluster, &owners, &topology).await?;
-    let key_revocation_rejected = key_revocation_case(&topology, &owners, &peers).await?;
-    let owner_death_interrupted =
-        owner_death_case(&catalog, &cluster, &owners, &topology, &mut peers).await?;
-
-    let route_evidence = ClusterRouteEvidence {
-        control_routes: scenario.control_routes,
-        data_routes: scenario.data_routes,
-        consumer_routes: scenario.consumer_routes,
-        replacement_generations: scenario.replacement_generations,
-        replay_rejected,
-        owner_fencing_rejected,
-        key_revocation_rejected,
-        owner_death_interrupted,
-    };
-    if let Err(error) = validate_cluster_route_evidence(&route_evidence) {
-        for peer in peers.drain(..) {
-            let _ = peer.shutdown().await;
-        }
-        return Err(error);
+    let route_evidence: Result<_> = async {
+        let scenario = run_route_scenarios(&topology, &owners, &peers, &verified_caller).await?;
+        let evidence = ClusterRouteEvidence {
+            control_routes: scenario.control_routes,
+            data_routes: scenario.data_routes,
+            consumer_routes: scenario.consumer_routes,
+            replacement_generations: scenario.replacement_generations,
+            replay_rejected: replay_case(&topology, &owners, &peers, &observations).await?,
+            owner_fencing_rejected: owner_fencing_case(&catalog, &cluster, &owners, &topology)
+                .await?,
+            key_revocation_rejected: key_revocation_case(&topology, &owners, &peers).await?,
+            owner_death_interrupted: owner_death_case(
+                &catalog, &cluster, &owners, &topology, &mut peers,
+            )
+            .await?,
+        };
+        validate_cluster_route_evidence(&evidence)?;
+        Ok(evidence)
     }
-
-    for peer in peers.drain(..) {
-        peer.shutdown().await?;
+    .await;
+    // Even an unexpected refusal or timeout must release every remaining listener.
+    let mut shutdown = Ok(());
+    for peer in peers {
+        shutdown = shutdown.and(peer.shutdown().await);
     }
+    let route_evidence = route_evidence?;
+    shutdown?;
 
     let routes = observations.routes().await?;
     let owner_count = routes
@@ -659,6 +689,7 @@ struct ConsumerAuth {
     consumer: AuthenticatedConsumer,
     issuer: String,
     subject: String,
+    verified_caller: VerifiedCaller,
 }
 
 fn owner_callback(
@@ -740,9 +771,9 @@ async fn handle_peer_request(
         .map_err(|error| PeerRuntimeError::Membership(error.to_string()))?;
 
     if let InternalRequest::ConsumerStreams(request_body) = &envelope.request {
-        if request_body.bearer.token() != SYNTHETIC_BEARER {
+        if request_body.caller.verified_caller != consumer.verified_caller {
             return Err(PeerRuntimeError::Membership(
-                "consumer bearer rejected".into(),
+                "verified caller context rejected".into(),
             ));
         }
         let grant = catalog
@@ -781,13 +812,12 @@ async fn handle_peer_request(
         }
     }
 
-    let (mut send, mut recv) = request.split();
     let route = envelope.route;
     let sequence = match &envelope.request {
         InternalRequest::DeviceData(request) => Some(request.sequence),
         _ => None,
     };
-    observations
+    let outcome = observations
         .admit(Admission {
             request_id: envelope.request_id.clone(),
             data_sequence: sequence.map(|sequence| (envelope.destination.device_id, sequence)),
@@ -798,6 +828,14 @@ async fn handle_peer_request(
             },
         })
         .await?;
+    match outcome {
+        AdmissionOutcome::Accepted => {}
+        AdmissionOutcome::Replay => return request.reject_refused(StatusCode::CONFLICT).await,
+        AdmissionOutcome::StaleData => {
+            return Err(PeerRuntimeError::Membership("stale data fence".into()));
+        }
+    }
+    let (mut send, mut recv) = request.split();
     send.respond(StatusCode::OK).await?;
     while let Some(record) = recv.recv_message().await? {
         send.send_message(record.kind(), record.body()).await?;
@@ -1003,6 +1041,7 @@ async fn run_route_scenarios(
     topology: &FixtureTopology,
     owners: &HashMap<Uuid, OwnerClaim>,
     peers: &[RunningPeer],
+    caller: &VerifiedCaller,
 ) -> Result<ScenarioEvidence> {
     let control_device = &topology.devices_a[0];
     let data_device = &topology.devices_a[1];
@@ -1075,6 +1114,7 @@ async fn run_route_scenarios(
         consumer_owner.token.clone(),
         consumer_service,
         "m7-consumer-1",
+        caller,
     )?;
     let consumer = exchange(
         consumer_runtime,
@@ -1150,6 +1190,7 @@ async fn replay_case(
     topology: &FixtureTopology,
     owners: &HashMap<Uuid, OwnerClaim>,
     peers: &[RunningPeer],
+    observations: &ObservationLog,
 ) -> Result<bool> {
     let device = &topology.devices_a[0];
     let ingress = peer(peers, "relay-a")?;
@@ -1162,13 +1203,17 @@ async fn replay_case(
         "m7-replayed-request",
         Utc::now(),
     );
-    let _ = exchange(
+    let before = observations.routes().await?.len();
+    let first = exchange(
         ingress,
         envelope.clone(),
         PeerRecordKind::CompleteControlText,
         b"replay-first",
     )
     .await?;
+    if first.kind() != PeerRecordKind::CompleteControlText || first.body() != b"replay-first" {
+        return Err(HarnessError::Http("M7 replay baseline mismatch".into()));
+    }
     let route = ingress
         .runtime
         .resolve(OwnerScope::new(device.tenant_id, device.id), Utc::now())
@@ -1180,17 +1225,19 @@ async fn replay_case(
         .await
         .map_err(|error| HarnessError::Http(format!("M7 replay open: {error}")))?;
     let (mut send, mut recv) = exchange.split();
-    send.send_message(PeerRecordKind::CompleteControlText, b"replay-second")
-        .await
-        .map_err(|error| HarnessError::Http(format!("M7 replay send: {error}")))?;
-    send.finish()
-        .await
-        .map_err(|error| HarnessError::Http(format!("M7 replay finish: {error}")))?;
-    let result = timeout(EXCHANGE_TIMEOUT, recv.recv_message()).await;
-    Ok(match result {
-        Err(_) | Ok(Err(_)) => true,
-        Ok(Ok(_)) => false,
-    })
+    // The envelope alone identifies the replay. Sending a second body would
+    // race the owner's STOP_SENDING and turn a valid refusal into a send error.
+    let response = timeout(EXCHANGE_TIMEOUT, recv.accept_response()).await;
+    send.cancel();
+    recv.cancel();
+    match response {
+        Ok(Err(PeerRuntimeError::RemoteStatus(StatusCode::CONFLICT))) => {
+            Ok(observations.routes().await?.len() == before + 1)
+        }
+        Ok(Ok(_)) => Ok(false),
+        Ok(Err(error)) => Err(HarnessError::Http(format!("M7 replay response: {error}"))),
+        Err(_) => Err(HarnessError::Timeout("M7 replay response timed out".into())),
+    }
 }
 
 async fn owner_fencing_case(
@@ -1433,10 +1480,11 @@ fn consumer_envelope(
     owner: OwnerToken,
     service_id: Uuid,
     request_id: &str,
+    verified_caller: &VerifiedCaller,
 ) -> Result<RequestEnvelope> {
     let destination = Destination::new(owner.clone(), service_id);
-    let bearer = ForwardedConsumerBearer::new(SYNTHETIC_BEARER, owner)
-        .map_err(|error| HarnessError::InvalidInput(format!("M7 consumer bearer: {error}")))?;
+    let caller = ForwardedCallerContext::new(verified_caller.clone(), owner)
+        .map_err(|error| HarnessError::InvalidInput(format!("M7 caller context: {error}")))?;
     Ok(RequestEnvelope::new(
         InternalRoute::ConsumerStreams,
         request_id,
@@ -1447,7 +1495,9 @@ fn consumer_envelope(
         InternalRequest::ConsumerStreams(tunnel_cluster::envelope::ConsumerStreamsRequest {
             stream_id: request_id.to_owned(),
             required_scope: "echo:invoke".to_owned(),
-            bearer,
+            public_route: tunnel_catalog::CallerRoute::Unary,
+            is_upgrade: false,
+            caller,
             bytes: Vec::new(),
         }),
     ))

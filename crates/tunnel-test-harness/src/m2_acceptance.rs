@@ -248,6 +248,7 @@ async fn run_scenario(harness: &mut RunningHarness, plan: RunPlan) -> Result<()>
         tunnel_exit_node::connect(ConnectOptions {
             config: profile.config.clone(),
             cancellation: cancellation.clone(),
+            gateway_credential_provider: None,
         }),
     )
     .await
@@ -1627,6 +1628,7 @@ async fn run_fault_sequence(context: FaultScenario<'_>) -> Result<M2FaultEvidenc
         tunnel_exit_node::connect(ConnectOptions {
             config: config.clone(),
             cancellation: cancel_token.clone(),
+            gateway_credential_provider: None,
         }),
     )
     .await
@@ -1718,6 +1720,7 @@ async fn run_fault_sequence(context: FaultScenario<'_>) -> Result<M2FaultEvidenc
         tunnel_exit_node::connect(ConnectOptions {
             config: config.clone(),
             cancellation: CancellationToken::new(),
+            gateway_credential_provider: None,
         }),
     )
     .await

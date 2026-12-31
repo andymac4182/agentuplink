@@ -26,8 +26,8 @@
 //!
 //! **What this module decides, and what it deliberately does not.**  It reads
 //! the relay's own `ServeConfig` for the Redis authority, namespace,
-//! incarnation and OIDC issuer, so the records land exactly where `serve` will
-//! look and the identity binds to the issuer `serve` will verify.  It derives
+//! incarnation and caller policies, so the records land where `serve` will
+//! look and the identity binds to the provider `serve` will verify. It derives
 //! the credential's SPKI pin, serial and validity from the device certificate
 //! with `tunnel_transport::leaf_identity_from_der`, the parser the device
 //! listener applies after the handshake, and it requires that certificate's
@@ -163,9 +163,54 @@ pub struct UserSection {
     pub id: Uuid,
     pub display_name: String,
     /// The `sub` claim the relay's `oidc_issuer` puts in this user's tokens.
-    pub oidc_subject: String,
+    pub oidc_subject: Option<String>,
+    /// A pre-provisioned binding for an explicitly configured external policy.
+    pub external_identity: Option<ExternalIdentity>,
     #[serde(default)]
     pub role: UserRole,
+}
+
+/// Stable provider identity. This is operator input, never token material.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalIdentity {
+    pub issuer: String,
+    pub subject: String,
+}
+
+pub(crate) fn principal_identity(
+    user_id: Uuid,
+    oidc_issuer: &str,
+    oidc_subject: Option<String>,
+    external: Option<ExternalIdentity>,
+    verifier: Option<&crate::caller_verification::VerifierConfig>,
+) -> Result<PrincipalIdentity, ProvisioningError> {
+    let (issuer, subject) = match (oidc_subject, external) {
+        (Some(subject), None) if verifier.is_none_or(|v| v.uses_oidc()) => {
+            (oidc_issuer.to_owned(), subject)
+        }
+        (None, Some(ExternalIdentity { issuer, subject })) => {
+            let namespace = verifier
+                .and_then(|v| v.principal_namespace(&issuer, &subject))
+                .ok_or_else(|| {
+                    ProvisioningError::Records(
+                        "external_identity must match a configured caller policy".into(),
+                    )
+                })?;
+            (namespace, subject)
+        }
+        _ => {
+            return Err(ProvisioningError::Records(
+                "user requires exactly one of oidc_subject or a configured external_identity"
+                    .into(),
+            ));
+        }
+    };
+    Ok(PrincipalIdentity {
+        issuer,
+        subject,
+        user_id,
+    })
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -867,7 +912,7 @@ fn timestamp(seconds: i64, field: &str) -> Result<DateTime<Utc>, ProvisioningErr
 ///
 /// This compatibility planner parses the certificate identity but does not
 /// have a trust bundle.  The shipped operator command uses
-/// [`plan_provisioning_with_ca`], which crosses the configured device-CA
+/// [`plan_provisioning_for_config`], which crosses the configured device-CA
 /// boundary before deriving the credential.  Keeping this pure planner lets
 /// fixture callers construct synthetic plans without opening credential files.
 pub fn plan_provisioning(
@@ -876,14 +921,11 @@ pub fn plan_provisioning(
     served_profiles: &[String],
     now: DateTime<Utc>,
 ) -> Result<ProvisioningPlan, ProvisioningError> {
-    plan_provisioning_inner(records_path, issuer, served_profiles, None, now)
+    plan_provisioning_inner(records_path, issuer, served_profiles, None, None, now)
 }
 
 /// Build a catalog seed after verifying the device certificate chain against
-/// the configured device client CA.  This is the path used by
-/// `provision-catalog`, including `--dry-run`, so a syntactically valid but
-/// untrusted or server-auth-only certificate is never accepted as an initial
-/// enrollment.
+/// the configured device client CA for an OIDC identity.
 pub fn plan_provisioning_with_ca(
     records_path: &Path,
     issuer: &str,
@@ -896,6 +938,33 @@ pub fn plan_provisioning_with_ca(
         issuer,
         served_profiles,
         Some(device_ca_pem),
+        None,
+        now,
+    )
+}
+
+/// The same offline planner as `provision-catalog --dry-run`. Select the
+/// identity namespace, enabled profiles and device trust from one deployment.
+/// The device certificate is read relative to the records document.
+pub fn plan_provisioning_for_config(
+    records_path: &Path,
+    config: &ServeConfig,
+    device_ca_pem: &[u8],
+    now: DateTime<Utc>,
+) -> Result<ProvisioningPlan, ProvisioningError> {
+    config
+        .validate()
+        .map_err(|e| ProvisioningError::Records(e.to_string()))?;
+    let served_profiles = config
+        .http_forward
+        .as_ref()
+        .map_or(&[][..], |http_forward| http_forward.profiles.as_slice());
+    plan_provisioning_inner(
+        records_path,
+        &config.oidc_issuer,
+        served_profiles,
+        Some(device_ca_pem),
+        config.caller_verification.as_ref(),
         now,
     )
 }
@@ -905,15 +974,24 @@ fn plan_provisioning_inner(
     issuer: &str,
     served_profiles: &[String],
     device_ca_pem: Option<&[u8]>,
+    verifier: Option<&crate::caller_verification::VerifierConfig>,
     now: DateTime<Utc>,
 ) -> Result<ProvisioningPlan, ProvisioningError> {
     let text =
         read_bounded(records_path, "the records document").map_err(ProvisioningError::Records)?;
     let text = String::from_utf8(text)
         .map_err(|_| ProvisioningError::Records("the records document is not UTF-8".into()))?;
-    let document: ProvisioningRecords =
-        toml::from_str(&text).map_err(|error| ProvisioningError::Records(error.to_string()))?;
+    let document: ProvisioningRecords = toml::from_str(&text).map_err(|error| {
+        ProvisioningError::Records(crate::config::toml_error_summary(&error, &text).to_string())
+    })?;
 
+    let identity = principal_identity(
+        document.user.id,
+        issuer,
+        document.user.oidc_subject,
+        document.user.external_identity,
+        verifier,
+    )?;
     let service_operations = operation_set("service.operations", &document.service.operations)?;
     let grant_operations = operation_set("grant.operations", &document.grant.operations)?;
     if !grant_operations.is_subset(&service_operations) {
@@ -968,11 +1046,7 @@ fn plan_provisioning_inner(
             user_id,
             display_name: document.user.display_name,
         }],
-        identities: vec![PrincipalIdentity {
-            issuer: issuer.to_owned(),
-            subject: document.user.oidc_subject,
-            user_id,
-        }],
+        identities: vec![identity],
         memberships: vec![MembershipRecord {
             tenant_id,
             user_id,
@@ -1051,15 +1125,26 @@ pub(crate) fn tls_material(config: &ServeConfig) -> RedisTlsMaterialPaths {
     }
 }
 
+fn catalog_scope(config: &ServeConfig) -> String {
+    match &config.redis_cluster {
+        Some(cluster) => format!(
+            "namespace {} partition {}",
+            config.redis_namespace, cluster.partition
+        ),
+        None => format!("namespace {}", config.redis_namespace),
+    }
+}
+
 /// `tunnel-relay activate-first-incarnation --config PATH`.  Returns the line
 /// to print.
 pub async fn activate_first_incarnation(config_path: &Path) -> Result<String, Box<dyn Error>> {
     let config = load_config(config_path)?;
-    let catalog: RedisCatalog = redis_connection::connect_for_first_activation(
+    let catalog: RedisCatalog = redis_connection::connect_for_first_activation_profile(
         &config.redis_endpoint().map_err(ProvisioningError::from)?,
         &config.redis_namespace,
         &config.deployment_incarnation,
         &tls_material(&config),
+        config.redis_cluster.as_ref(),
     )
     .await
     .map_err(ProvisioningError::from)?;
@@ -1069,8 +1154,9 @@ pub async fn activate_first_incarnation(config_path: &Path) -> Result<String, Bo
         .map_err(ProvisioningError::from)?;
     crate::startup::end_restart_witness(&config);
     Ok(format!(
-        "Activated deployment incarnation {} as the first incarnation of namespace {}.",
-        config.deployment_incarnation, config.redis_namespace
+        "Activated deployment incarnation {} as the first incarnation of {}.",
+        config.deployment_incarnation,
+        catalog_scope(&config)
     ))
 }
 
@@ -1124,6 +1210,12 @@ pub async fn rebind_redis_run(args: &[OsString]) -> Result<String, Box<dyn Error
     if config.cluster.is_some() {
         return Err(ProvisioningError::Usage(
             "rebind-redis-run is for a single relay; a [cluster] deployment recovers Redis with the recovery workflow",
+        )
+        .into());
+    }
+    if config.redis_cluster.is_some() {
+        return Err(ProvisioningError::Usage(
+            "rebind-redis-run is unavailable with [redis_cluster]; use the explicit recovery workflow",
         )
         .into());
     }
@@ -1210,32 +1302,25 @@ pub async fn provision_catalog(args: &[OsString]) -> Result<String, Box<dyn Erro
     let config = load_config(&arguments.config)?;
     let device_ca_pem = read_bounded(&config.device_tls_client_ca, "configured device CA")
         .map_err(ProvisioningError::Certificate)?;
-    let served_profiles = config
-        .http_forward
-        .as_ref()
-        .map_or(&[][..], |http_forward| http_forward.profiles.as_slice());
-    let plan = plan_provisioning_with_ca(
-        &arguments.records,
-        &config.oidc_issuer,
-        served_profiles,
-        &device_ca_pem,
-        Utc::now(),
-    )?;
+    let plan =
+        plan_provisioning_for_config(&arguments.records, &config, &device_ca_pem, Utc::now())?;
     if arguments.dry_run {
         return Ok(format!(
-            "Provisioning records are valid for namespace {}: {}. \
+            "Provisioning records are valid for {}: {}. \
              This dry run contacted no Redis authority and wrote nothing.",
-            config.redis_namespace,
+            catalog_scope(&config),
             plan.summary()
         ));
     }
     // The same connection `serve` makes, including its active-incarnation
     // and Redis-run fence: records are only written where a relay can start.
-    let catalog = redis_connection::connect(
-        &config.redis_endpoint().map_err(ProvisioningError::from)?,
+    let endpoint = config.redis_endpoint().map_err(ProvisioningError::from)?;
+    let catalog = redis_connection::connect_profile(
+        &endpoint,
         &config.redis_namespace,
         &config.deployment_incarnation,
         &tls_material(&config),
+        config.redis_cluster.as_ref(),
     )
     .await
     .map_err(ProvisioningError::from)?;
@@ -1245,8 +1330,8 @@ pub async fn provision_catalog(args: &[OsString]) -> Result<String, Box<dyn Erro
         .map_err(ProvisioningError::from)?;
     crate::startup::end_restart_witness(&config);
     Ok(format!(
-        "Provisioned namespace {} for deployment incarnation {}: {}.",
-        config.redis_namespace,
+        "Provisioned {} for deployment incarnation {}: {}.",
+        catalog_scope(&config),
         config.deployment_incarnation,
         plan.summary()
     ))
@@ -1404,6 +1489,69 @@ mod tests {
             )
             .expect("device certificate");
         (leaf.pem(), ca.pem())
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn caller_examples_seed_and_add_only_configured_identities() {
+        use crate::catalog_changes::{plan_add_user, plan_add_user_for_config};
+        let config =
+            ServeConfig::parse(include_str!("../../../examples/caller-relay.toml")).unwrap();
+        let dir = scratch();
+        let (leaf, ca) = trusted_device_certificate(
+            Uuid::parse_str("33333333-3333-4333-8333-333333333333").unwrap(),
+        );
+        fs::write(dir.0.join("device-cert.pem"), leaf).unwrap();
+        let path = dir.0.join("records.toml");
+        fs::write(&path, include_str!("../../../examples/caller-catalog.toml")).unwrap();
+        let seed = plan_provisioning_for_config(&path, &config, ca.as_bytes(), Utc::now()).unwrap();
+        assert_eq!(seed.records.identities.len(), 1);
+        let principal = &seed.records.identities[0];
+        assert_eq!(
+            principal.issuer,
+            "urn:agentuplink:caller:v1:service:asap:workload.example"
+        );
+        assert_eq!(principal.subject, "workload.example");
+        assert!(!seed.summary().contains("workload.example"));
+        assert!(plan_provisioning_with_ca(&path, ISSUER, &[], ca.as_bytes(), Utc::now()).is_err());
+        assert!(plan_provisioning_for_config(&path, &config, b"invalid", Utc::now()).is_err());
+
+        let header =
+            format!("[user]\ntenant = '{TENANT}'\nid = '{USER}'\ndisplay_name = 'New user'\n");
+        for (issuer, subject, expected) in [
+            (
+                "workload.example",
+                "workload.example",
+                "service:asap:workload.example",
+            ),
+            ("people.example", "user-1", "user:asap:people.example"),
+            ("staff.example", "user-1", "staff:staff:staff.example"),
+        ] {
+            let body = format!(
+                "{header}external_identity = {{ issuer = '{issuer}', subject = '{subject}' }}"
+            );
+            fs::write(&path, body).unwrap();
+            let plan = plan_add_user_for_config(&path, &config).unwrap();
+            assert_eq!(
+                plan.identity.issuer,
+                format!("urn:agentuplink:caller:v1:{expected}")
+            );
+            assert_eq!(plan.identity.subject, subject);
+            assert_eq!(plan.membership.tenant_id.to_string(), TENANT);
+            assert!(plan_add_user(&path, ISSUER).is_err());
+        }
+        for body in [
+            "",
+            "oidc_subject = 'secret-value'",
+            "external_identity = { issuer = 'workload.example', subject = 'secret-value' }",
+            "external_identity = { issuer = 'other', subject = 'secret-value' }",
+            "external_identity = { issuer = 'people.example', subject = 'secret-value' }\noidc_subject = 'subject'",
+            "external_identity = { issuer = 'people.example', subject = 'secret-value', token = 'secret-value' }",
+        ] {
+            fs::write(&path, format!("{header}{body}")).unwrap();
+            let error = plan_add_user_for_config(&path, &config).unwrap_err();
+            assert!(!error.to_string().contains("secret-value"));
+        }
     }
 
     #[test]

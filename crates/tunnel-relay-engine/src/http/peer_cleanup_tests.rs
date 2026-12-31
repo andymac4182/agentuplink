@@ -28,13 +28,14 @@ use rcgen::{
 use tokio::{sync::mpsc, time::timeout};
 use tokio_util::sync::CancellationToken;
 use tunnel_catalog::{
-    Catalog, CatalogFixture, CredentialRecord, FixtureDevice, GrantSpec,
-    MembershipRecord as CatalogMembershipRecord, MemoryCatalog, OidcConfig, OidcVerifier,
-    PermissionSet, PrincipalIdentity, ServiceSpec, TenantRecord, UserRecord,
+    CallerKind, CallerPrincipal, Catalog, CatalogFixture, CredentialRecord, FixtureDevice,
+    GrantSpec, MembershipRecord as CatalogMembershipRecord, MemoryCatalog, OidcConfig,
+    OidcVerifier, PermissionSet, PrincipalIdentity, ServiceSpec, TenantRecord, UserRecord,
+    VerifiedCallerContext as VerifiedCaller,
 };
 use tunnel_cluster::{
     envelope::{
-        ConsumerStreamsRequest, Destination, ForwardedConsumerBearer, InternalRequest,
+        ConsumerStreamsRequest, Destination, ForwardedCallerContext, InternalRequest,
         InternalRoute, PeerIdentity, RequestEnvelope,
     },
     membership::{
@@ -199,6 +200,20 @@ fn mint_consumer_token_expiring_at(signer: &EncodingKey, exp_secs: i64) -> Strin
         scope: crate::ECHO_OPERATION.to_owned(),
     };
     encode(&header, &claims, signer).expect("OIDC token")
+}
+
+fn verified_caller(oidc: &OidcVerifier, token: &str) -> VerifiedCaller {
+    let claims = oidc
+        .identify(&format!("Bearer {token}"))
+        .expect("test OIDC caller is valid");
+    VerifiedCaller::new(
+        CallerPrincipal::new(CallerKind::User, claims.issuer, claims.subject)
+            .expect("test OIDC principal is valid"),
+        None,
+        claims.scopes,
+        claims.expires_at,
+    )
+    .expect("test verified caller is valid")
 }
 
 fn catalog_fixture(now: chrono::DateTime<Utc>) -> CatalogFixture {
@@ -477,6 +492,7 @@ async fn peer_consumer_error_reclaims_scoped_stream_and_queue_charge() {
         .await
         .expect("seed cleanup catalog");
     let (oidc, token) = oidc_fixture();
+    let verified = verified_caller(&oidc, &token);
     let mut options = RelayOptions::new(oidc.clone());
     options.node_id = DESTINATION_NODE.to_owned();
     options.boot_id = DESTINATION_BOOT.to_owned();
@@ -619,7 +635,8 @@ async fn peer_consumer_error_reclaims_scoped_stream_and_queue_charge() {
     };
     let source = PeerIdentity::new(SOURCE_NODE, SOURCE_BOOT);
     let destination = Destination::new(owner.token.clone(), service_id());
-    let bearer = ForwardedConsumerBearer::new(token.clone(), owner.token.clone()).expect("bearer");
+    let caller = ForwardedCallerContext::new(verified.clone(), owner.token.clone())
+        .expect("verified caller context");
     let envelope = RequestEnvelope::new(
         InternalRoute::ConsumerStreams,
         "peer-cleanup-request",
@@ -630,7 +647,9 @@ async fn peer_consumer_error_reclaims_scoped_stream_and_queue_charge() {
         InternalRequest::ConsumerStreams(ConsumerStreamsRequest {
             stream_id: "peer-cleanup-stream".to_owned(),
             required_scope: crate::ECHO_OPERATION.to_owned(),
-            bearer,
+            public_route: tunnel_catalog::CallerRoute::Unary,
+            is_upgrade: false,
+            caller,
             bytes: Vec::new(),
         }),
     );
@@ -694,7 +713,8 @@ async fn peer_consumer_error_reclaims_scoped_stream_and_queue_charge() {
     // must return the decoder error and its returned-error cleanup guard must
     // terminalize this stream while the first stream still holds its queued
     // consumer body.
-    let raw_bearer = ForwardedConsumerBearer::new(token, owner.token.clone()).expect("raw bearer");
+    let raw_caller = ForwardedCallerContext::new(verified, owner.token.clone())
+        .expect("second verified caller context");
     let raw_envelope = RequestEnvelope::new(
         InternalRoute::ConsumerStreams,
         "peer-cleanup-raw-request",
@@ -705,7 +725,9 @@ async fn peer_consumer_error_reclaims_scoped_stream_and_queue_charge() {
         InternalRequest::ConsumerStreams(ConsumerStreamsRequest {
             stream_id: "peer-cleanup-raw-stream".to_owned(),
             required_scope: crate::ECHO_OPERATION.to_owned(),
-            bearer: raw_bearer,
+            public_route: tunnel_catalog::CallerRoute::Unary,
+            is_upgrade: false,
+            caller: raw_caller,
             bytes: Vec::new(),
         }),
     );

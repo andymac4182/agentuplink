@@ -23,6 +23,18 @@ Two native addons, built with napi-rs, carry the existing Rust code into a host 
 | `relay-napi` | `crates/relay-napi` | A cluster relay with no public listener, served by your Node web server |
 | `client-napi` | `crates/client-napi` | The supervised client (reconnect, backoff, rotation), dialling out by itself |
 
+Rust exit owners that need a short-lived gateway or staff credential can use
+the opt-in callback or owner-only broker file described in
+[gateway-credentials.md](gateway-credentials.md). The gateway credential is
+scoped to the device WSS routes and is independent of the device mTLS or
+key-proof identity and the relay's data attachment ticket.
+
+For a gateway that requests its own client certificate, the CLI and Rust
+exit can use [a separate viewer pair](gateway-credentials.md#separate-viewer-certificate).
+The Node client takes its device key in memory and rejects both file-based
+options, `[viewer_mtls]` and `gateway_credential_file`. The embedded Node
+relay needs no viewer key or chain.
+
 ## The deployment this is for
 
 - Your Node server owns the public HTTP server and its routes. The relay opens **no** public listener; Node forwards tunnel traffic into it.
@@ -68,6 +80,14 @@ drop_request_headers = ["x-forwarded-for", "x-forwarded-proto", "x-request-id", 
 ```
 
 `[embedded]` requires `[cluster]`, refuses `device_tls_cert_chain`, `device_tls_private_key`, the `consumer_tls_*` paths and `metrics_bind` (an embedded relay opens no listener; see [Metrics](#metrics)), and `tunnel-relay serve` refuses a file that has it. `tunnel-relay check-serve-config` and `tunnel-relay initialize` accept it. `relay_hostnames` comes from configuration and never from a request's `Host` header.
+
+An optional `[redis_cluster]` selects the same fixed catalog partition as
+`serve` (see [Redis Cluster catalog partitions](redis-cluster.md)). The stock
+`startup::start_embedded_with_credentials` path opens that profile from the
+configuration. An embedder that supplies its own `SharedCatalog` to
+`ServeConfig::start_embedded_with_peer` must open that catalog with
+`startup::open_catalog` using the same configuration; the lower-level start
+method does not choose or verify a Redis connection for the caller.
 
 ### Headers your infrastructure adds
 
@@ -181,7 +201,15 @@ process.on('SIGHUP', async () => {
 
 ### Consumer authentication
 
-The relay is not changed. Your server authenticates the user however it already does, then signs a short-lived (about 60 s) **RS256** token the relay's ordinary OIDC verifier accepts, and replaces the caller's credentials with it before forwarding:
+An embedded host can configure [external caller verification](caller-verification.md)
+for services, delegated users and staff. Pass the bearer and any required
+`User-Context` through the same policy on requests and upgrades. A Rust host
+can install a [caller provider](caller-auth.md) directly. The pinned gateway profile requires
+the relay's own consumer TLS listener.
+
+With the default OIDC provider, your server authenticates the user, then signs
+a short-lived (about 60 s) **RS256** token that the relay accepts. Replace the
+caller's credentials with it before forwarding.
 
 - claims: `iss`, `aud`, `sub`, `iat`, `exp`, the `scope` for what this user may do (`echo:invoke`, for example; a token without the route's scope is refused `403`), matching the relay's `oidc_issuer` / `oidc_audience` and the catalog's user binding. The relay requires `iss`, `aud`, `sub` and `exp`, honours `nbf` and `scope`, and reads no other claim: `iat` is ignored, and so is a `tenant_id` claim, because the tenant comes from the catalog user found by (`iss`, `sub`);
 - `oidc_jwks_path` may name one local JWKS file or one to eight distinct HTTPS
@@ -189,6 +217,8 @@ The relay is not changed. Your server authenticates the user however it already 
   the last complete set for at most 15 minutes after a failed refresh. The
   private signing key stays in your server;
 - never forward the user's own cookie or bearer token to the relay.
+
+Rust embedders can instead configure `RelayOptions::new_with_caller_auth` with the public `tunnel_catalog::CallerIdentityProvider` API. A provider returns a bounded `VerifiedCaller`; tenant membership and grants still come from the Redis catalog. A host that already verified a caller may attach `TrustedCallerContext` to request extensions. Arbitrary identity headers are never a fallback. See [provider-neutral caller authentication](caller-auth.md) for the public types, synthetic example and remote-owner behavior. This Rust API does not change the Node addon's configuration surface.
 
 The [Node sample](../examples/node-server/README.md#consumer-login-and-refresh) provides a login callback for HTTP and upgrades, a signer that caps expiry at the verified login deadline, and a separate public metadata route. The host refreshes its own login and issues a new relay token on each admission. An open socket keeps its original deadline. Reconnect for a fresh admission and reconcile ambiguous operations before retrying.
 

@@ -1,0 +1,25 @@
+# Stock single-node tunnel-relay behind an HTTPS-terminating proxy.
+# Mount these inputs at runtime; the image contains only this template.
+
+oidc_issuer = "https://issuer.example.test/"
+oidc_audience = ["agent-tunnel"]
+oidc_jwks_path = "/run/agent-tunnel/oidc-jwks.json"
+
+# The mounted owner-only file contains one rediss:// URL, including the
+# current Redis primary hostname and port. The deployment supplies that file
+# at runtime, so Redis endpoints and credentials are not baked into the image.
+redis_url_path = "/run/secrets/redis-url"
+redis_namespace = "agent-tunnel-production"
+deployment_incarnation = "production-incarnation-1"
+node_id = "relay-a"
+
+# Device key proofs are checked against this operator-provisioned CA. No
+# consumer/device server certificate or device listener key is used here.
+device_tls_client_ca = "/run/secrets/device-ca.pem"
+
+[proxy_terminated]
+# Plain HTTP/1.1 between the trusted proxy and this relay. Configure the
+# network firewall/security group to admit the same proxy CIDRs below only.
+bind = "0.0.0.0:8080"
+relay_hostnames = ["relay.example.test"]
+trusted_proxy_cidrs = ["10.20.0.0/24"]

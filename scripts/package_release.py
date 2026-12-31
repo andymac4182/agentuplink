@@ -326,7 +326,15 @@ def unresolved_links(bundle):
 # device-side examples the documents name -- client profiles -- because the
 # relay, its records documents and the systemd/launchd units do not run there.
 # --------------------------------------------------------------------------
-EXAMPLE_RE = re.compile(r"examples/[A-Za-z0-9_./-]*[A-Za-z0-9_/]")
+# A guide can also link to a crate's example source or run its compiled
+# binary. Recognize those paths before extracting the bundle-relative name,
+# including after staging has turned a source link into a commit URL.
+_CARGO_TARGET = r"(?:target|\$CARGO_TARGET_DIR|\$\{CARGO_TARGET_DIR(?::-[^}\s]+)?\})"
+EXAMPLE_RE = re.compile(
+    r"(?<![\w.-])"
+    rf"(?P<cargo>crates/[\w.-]+/|{_CARGO_TARGET}/(?:[\w.-]+/)?(?:debug|release)/)?"
+    r"(?P<path>examples/[A-Za-z0-9_./-]*[A-Za-z0-9_/])"
+)
 
 
 def device_side_example(path):
@@ -337,7 +345,8 @@ def device_side_example(path):
 
 def named_examples(texts):
     """Every `examples/...` path the given document texts name, as written."""
-    return sorted({match for text in texts for match in EXAMPLE_RE.findall(text)})
+    return sorted({match["path"] for text in texts for match in EXAMPLE_RE.finditer(text)
+                   if not match["cargo"]})
 
 
 def release_examples(root, target):

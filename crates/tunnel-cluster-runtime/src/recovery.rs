@@ -34,7 +34,7 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use tunnel_catalog::{
     CatalogConnectionError, CatalogConnectionStage, CatalogError, DurableCatalogObservation,
-    RecoveryApprovalVerifier, RecoveryPolicy, RedisCatalog, TrustedRecoveryKey,
+    RecoveryApprovalVerifier, RecoveryPolicy, RedisCatalog, RedisClusterConfig, TrustedRecoveryKey,
 };
 
 use crate::redis_connection::{
@@ -899,7 +899,7 @@ impl RecoveryObservation {
         Self {
             schema_version: RECOVERY_FENCE_SCHEMA_VERSION,
             deployment_id: config.deployment_id.clone(),
-            redis_namespace: config.redis_namespace.clone(),
+            redis_namespace: config.recovery_scope(),
             deployment_incarnation: config.deployment_incarnation.clone(),
             redis_run_id: observation.redis_run_id().to_owned(),
             catalog_digest: observation.catalog_digest().to_owned(),
@@ -960,6 +960,9 @@ pub struct RecoveryWorkflowConfig {
     pub deployment_id: String,
     pub redis_namespace: String,
     pub deployment_incarnation: String,
+    /// The same operator-selected partition used by relay serving. Recovery
+    /// must observe and activate the identical catalog realm.
+    pub redis_cluster: Option<RedisClusterConfig>,
     pub fence_path: PathBuf,
     pub trusted_keys_path: PathBuf,
     pub redis_tls_material: RedisTlsMaterialPaths,
@@ -973,6 +976,20 @@ impl fmt::Debug for RecoveryWorkflowConfig {
             .field("deployment_id", &self.deployment_id)
             .field("redis_namespace", &self.redis_namespace)
             .field("deployment_incarnation", &self.deployment_incarnation)
+            .field(
+                "redis_cluster_partition",
+                &self
+                    .redis_cluster
+                    .as_ref()
+                    .map(|cluster| &cluster.partition),
+            )
+            .field(
+                "redis_cluster_allowed_host_count",
+                &self
+                    .redis_cluster
+                    .as_ref()
+                    .map(|cluster| cluster.allowed_hosts.len()),
+            )
             .field("fence_path", &"<redacted>")
             .field("trusted_keys_path", &"<redacted>")
             .field("redis_tls_material", &self.redis_tls_material)
@@ -996,12 +1013,25 @@ impl RecoveryWorkflowConfig {
             deployment_id: deployment_id.into(),
             redis_namespace: redis_namespace.into(),
             deployment_incarnation: deployment_incarnation.into(),
+            redis_cluster: None,
             fence_path: fence_path.into(),
             trusted_keys_path: trusted_keys_path.into(),
             redis_tls_material,
         };
         config.validate()?;
         Ok(config)
+    }
+
+    /// Select the fixed Redis Cluster partition used by this recovery
+    /// workflow. This is the same one-partition profile configured by the
+    /// relay; recovery never accepts a caller-selected route.
+    pub fn with_redis_cluster(
+        mut self,
+        redis_cluster: Option<RedisClusterConfig>,
+    ) -> Result<Self, RecoveryWorkflowError> {
+        self.redis_cluster = redis_cluster;
+        self.validate()?;
+        Ok(self)
     }
 
     fn validate(&self) -> Result<(), RecoveryWorkflowError> {
@@ -1026,11 +1056,32 @@ impl RecoveryWorkflowConfig {
         validate_workflow_path(&self.trusted_keys_path)?;
         self.redis_tls_material
             .validate_shape()
-            .map_err(RecoveryWorkflowError::InvalidInput)
+            .map_err(RecoveryWorkflowError::InvalidInput)?;
+        if let Some(cluster) = &self.redis_cluster {
+            cluster
+                .validate()
+                .map_err(|_| RecoveryWorkflowError::InvalidInput("Redis Cluster profile"))?;
+            tunnel_catalog::validate_redis_namespace(&self.redis_namespace)
+                .map_err(|_| RecoveryWorkflowError::InvalidInput("Redis Cluster namespace"))?;
+            validate_workflow_identifier(&self.recovery_scope())?;
+            crate::redis_connection::validate_redis_cluster_endpoint(&self.redis_url, cluster)
+                .map_err(|_| RecoveryWorkflowError::InvalidInput("Redis Cluster endpoint"))?;
+        }
+        Ok(())
+    }
+
+    /// Match the selected catalog's signed approval scope, including the
+    /// partition when enabled. Connections still use the base namespace.
+    #[must_use]
+    pub fn recovery_scope(&self) -> String {
+        self.redis_cluster.as_ref().map_or_else(
+            || self.redis_namespace.clone(),
+            |cluster| cluster.recovery_scope(&self.redis_namespace),
+        )
     }
 
     fn identity(&self) -> Result<RecoveryFenceIdentity, RecoveryWorkflowError> {
-        RecoveryFenceIdentity::new(&self.deployment_id, &self.redis_namespace)
+        RecoveryFenceIdentity::new(&self.deployment_id, self.recovery_scope())
             .map_err(RecoveryWorkflowError::Fence)
     }
 }
@@ -1343,7 +1394,7 @@ pub async fn recover_with_profile(
 
     let policy = RecoveryPolicy::new(
         &config.deployment_id,
-        &config.redis_namespace,
+        catalog.recovery_scope(),
         observation.redis_run_id(),
         &config.deployment_incarnation,
     )
@@ -1385,6 +1436,17 @@ pub async fn recover_with_profile(
 async fn connect_for_recovery(
     config: &RecoveryWorkflowConfig,
 ) -> Result<RedisCatalog, RecoveryWorkflowError> {
+    if let Some(cluster) = &config.redis_cluster {
+        return crate::redis_connection::connect_for_recovery_profile(
+            &config.redis_url,
+            &config.redis_namespace,
+            &config.deployment_incarnation,
+            &config.redis_tls_material,
+            Some(cluster),
+        )
+        .await
+        .map_err(map_runtime_connection_error);
+    }
     if config.redis_tls_material.is_configured() {
         if !config.redis_url.starts_with("rediss://") {
             return Err(RecoveryWorkflowError::InsecureTransport);
@@ -1410,6 +1472,14 @@ async fn connect_for_recovery(
         )
         .await
         .map_err(map_connection_error)
+    }
+}
+
+fn map_runtime_connection_error(error: RedisConnectionError) -> RecoveryWorkflowError {
+    if error.stage_detail().is_some() {
+        RecoveryWorkflowError::RedisConnectionStaged(error)
+    } else {
+        RecoveryWorkflowError::RedisConnection
     }
 }
 
@@ -1821,6 +1891,7 @@ mod tests {
             deployment_id: "deployment-a".to_owned(),
             redis_namespace: "cluster-a".to_owned(),
             deployment_incarnation: "incarnation-b".to_owned(),
+            redis_cluster: None,
             fence_path: PathBuf::from("/owner/private/recovery-fence.json"),
             trusted_keys_path: PathBuf::from("/owner/private/trusted-keys.json"),
             redis_tls_material: RedisTlsMaterialPaths {
@@ -1848,6 +1919,7 @@ mod tests {
             rendered,
             "RecoveryWorkflowConfig { has_redis_url: true, deployment_id: \"deployment-a\", \
              redis_namespace: \"cluster-a\", deployment_incarnation: \"incarnation-b\", \
+             redis_cluster_partition: None, redis_cluster_allowed_host_count: None, \
              fence_path: \"<redacted>\", trusted_keys_path: \"<redacted>\", \
              redis_tls_material: RedisTlsMaterialPaths { has_root_ca_path: true, \
              has_client_cert_path: false, has_client_key_path: false } }",
@@ -1881,6 +1953,63 @@ mod tests {
              \"operator-declaration-1\", old_primary_fenced: true, old_relays_fenced: true } }",
             "the redacted request must keep its declaration identity and redaction markers"
         );
+    }
+
+    #[test]
+    fn recovery_config_keeps_the_selected_redis_cluster_realm() {
+        let cluster = RedisClusterConfig {
+            partition: "east".to_owned(),
+            allowed_hosts: vec!["redis.example.test".to_owned()],
+        };
+        let config = RecoveryWorkflowConfig::new(
+            "rediss://redis.example.test:6379/0",
+            "deployment-east",
+            "catalog",
+            "incarnation-a",
+            "/owner/private/recovery-fence.json",
+            "/owner/private/trusted-keys.json",
+            RedisTlsMaterialPaths::default(),
+        )
+        .expect("base recovery config")
+        .with_redis_cluster(Some(cluster.clone()))
+        .expect("cluster recovery config");
+        assert_eq!(config.redis_namespace, "catalog");
+        assert_eq!(config.recovery_scope(), "catalog:east");
+        assert_eq!(config.identity().unwrap().redis_namespace, "catalog:east");
+        let mut sibling = config.clone();
+        sibling.redis_cluster.as_mut().unwrap().partition = "west".into();
+        assert_ne!(config.identity().unwrap(), sibling.identity().unwrap());
+        let mut standalone = config.clone();
+        standalone.redis_cluster = None;
+        assert_eq!(standalone.recovery_scope(), "catalog");
+        assert_eq!(
+            config
+                .redis_cluster
+                .as_ref()
+                .map(|profile| &profile.partition),
+            Some(&cluster.partition)
+        );
+        let debug = format!("{config:?}");
+        assert!(!debug.contains("redis.example.test"));
+        assert!(debug.contains("redis_cluster_partition: Some(\"east\")"));
+
+        let bad_endpoint = RecoveryWorkflowConfig::new(
+            "rediss://redis.example.test:6379/1",
+            "deployment-east",
+            "catalog",
+            "incarnation-a",
+            "/owner/private/recovery-fence.json",
+            "/owner/private/trusted-keys.json",
+            RedisTlsMaterialPaths::default(),
+        )
+        .expect("standalone recovery config")
+        .with_redis_cluster(Some(cluster));
+        assert!(matches!(
+            bad_endpoint,
+            Err(RecoveryWorkflowError::InvalidInput(
+                "Redis Cluster endpoint"
+            ))
+        ));
     }
 
     fn write_private_control_file(path: &Path, bytes: &[u8]) {

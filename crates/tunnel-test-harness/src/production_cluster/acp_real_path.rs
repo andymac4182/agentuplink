@@ -2258,6 +2258,7 @@ pub async fn verify() -> Result<AcpRealPathEvidence> {
         response_body_bytes: None,
         deadline_seconds: None,
         public_url: None,
+        mounts: Vec::new(),
     };
     let exports = match serve.exports() {
         Ok(exports) => exports,

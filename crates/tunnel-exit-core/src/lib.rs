@@ -20,6 +20,7 @@ pub mod device_liveness;
 pub mod device_transport;
 #[cfg(feature = "fleet-loopback")]
 pub mod fleet_loopback;
+pub mod gateway_credential;
 pub mod http_forward;
 mod m2_runtime;
 mod stream_cursors;
@@ -55,7 +56,7 @@ use tokio_tungstenite::{
     tungstenite::{
         Message,
         client::IntoClientRequest,
-        http::HeaderValue,
+        http::{HeaderMap, HeaderValue},
         protocol::frame::{CloseFrame, coding::CloseCode},
     },
 };
@@ -84,6 +85,11 @@ pub use device_liveness::DEVICE_SOCKET_RECEIVE_TIMEOUT;
 pub use device_transport::{
     DeviceTransport, GatewayCredentialCallback, GatewayHandshakeRole, KeyProofMaterial,
     ViewerTlsIdentity,
+};
+pub use gateway_credential::{
+    GATEWAY_CREDENTIAL_DENIAL_HEADER, GATEWAY_CREDENTIAL_DENIAL_VALUE, GATEWAY_CREDENTIAL_HEADER,
+    GatewayCredential, GatewayCredentialError, GatewayCredentialFuture, GatewayCredentialProvider,
+    GatewayHandshakeRequest, GatewaySocketRole,
 };
 pub use http_forward::{
     DefaultStatusProjection, DeviceHttpDiagnostics, DeviceHttpExchangeRecord, HttpBody, HttpExport,
@@ -1073,13 +1079,15 @@ fn map_masque_error(error: tunnel_masque::Error) -> CoreError {
     }
 }
 
-fn handshake_credentials(
+async fn handshake_credentials(
     headers: &mut http::HeaderMap,
     transport: &DeviceTransport,
     url: &Url,
     ticket: Option<&str>,
     base_subprotocol: &str,
-) -> Result<(), CoreError> {
+    deadline: tokio::time::Instant,
+    cancellation: &CancellationToken,
+) -> Result<bool, CoreError> {
     if let Some(ticket) = ticket {
         let value = format!("Bearer {ticket}");
         let mut header = HeaderValue::from_str(&value).map_err(|_| {
@@ -1088,25 +1096,19 @@ fn handshake_credentials(
         header.set_sensitive(true);
         headers.insert(transport.attachment_ticket_header().clone(), header);
     }
-    if let Some((name, value)) = transport.gateway_credential(url, base_subprotocol) {
-        let name = config::validated_attachment_ticket_header(&name).map_err(CoreError::Config)?;
-        if headers.contains_key(&name) || name == transport.attachment_ticket_header() {
-            return Err(CoreError::Invalid(
-                "gateway credential header conflicts with another handshake credential",
-            ));
-        }
-        if value.is_empty() || value.len() > 8192 {
-            return Err(CoreError::Invalid(
-                "gateway credential must contain 1 to 8192 bytes",
-            ));
-        }
-        let mut value = HeaderValue::from_str(&value).map_err(|_| {
-            CoreError::Invalid("gateway credential callback returned an invalid header value")
-        })?;
-        value.set_sensitive(true);
-        headers.insert(name, value);
+    let Some(credential) = transport
+        .gateway_credential(url, base_subprotocol, deadline, cancellation)
+        .await?
+    else {
+        return Ok(false);
+    };
+    if credential.name == *transport.attachment_ticket_header() {
+        return Err(CoreError::Invalid(
+            "gateway credential header conflicts with another handshake credential",
+        ));
     }
-    Ok(())
+    insert_gateway_credential(headers, &credential.name, credential.value)?;
+    Ok(true)
 }
 
 async fn open_socket_noting_refusal(
@@ -1121,11 +1123,12 @@ async fn open_socket_noting_refusal(
     let transport = transport.into();
     let auto_deadline = (transport.transport() == ConnectionTransport::Auto)
         .then(|| tokio::time::Instant::now() + HANDSHAKE_TIMEOUT);
+    let handshake_deadline =
+        auto_deadline.unwrap_or_else(|| tokio::time::Instant::now() + HANDSHAKE_TIMEOUT);
     if !matches!(transport.transport(), ConnectionTransport::WebSocket) {
         #[cfg(feature = "masque")]
         {
-            let deadline =
-                auto_deadline.unwrap_or_else(|| tokio::time::Instant::now() + HANDSHAKE_TIMEOUT);
+            let deadline = handshake_deadline;
             let attempt = try_open_masque_socket(
                 url,
                 &transport,
@@ -1159,13 +1162,16 @@ async fn open_socket_noting_refusal(
             scope: "websocket request",
             detail: sanitize_error(&error.to_string()),
         })?;
-    handshake_credentials(
+    let gateway_credential_sent = handshake_credentials(
         request.headers_mut(),
         &transport,
         url,
         ticket,
         base_subprotocol,
-    )?;
+        handshake_deadline,
+        cancellation,
+    )
+    .await?;
     let subprotocol_header = HeaderValue::from_static(subprotocol);
     request
         .headers_mut()
@@ -1177,8 +1183,6 @@ async fn open_socket_noting_refusal(
     config.max_message_size = Some(max_message_size);
     config.max_frame_size = Some(max_message_size + 16);
     config.accept_unmasked_frames = false;
-    let handshake_deadline =
-        auto_deadline.unwrap_or_else(|| tokio::time::Instant::now() + HANDSHAKE_TIMEOUT);
     let handshake = tokio::time::timeout_at(handshake_deadline, async {
         let stream = match reach::reach(url, &transport, dial).await? {
             Ok(stream) => stream,
@@ -1196,6 +1200,11 @@ async fn open_socket_noting_refusal(
             .or_else(|| upgrade_refusal(error).map(Into::into));
     }
     let (socket, response) = outcome.map_err(|error| match tls_refusal(&error) {
+        None if gateway_credential_sent
+            && gateway_credential_denied(&error) =>
+        {
+            CoreError::GatewayCredentialDenied
+        }
         None if connection_limit_retry_after_ms(&error).is_some() => CoreError::ConnectionLimit {
             retry_after_ms: connection_limit_retry_after_ms(&error)
                 .unwrap_or(DEFAULT_CONNECTION_LIMIT_RETRY_AFTER_MS),
@@ -1205,6 +1214,12 @@ async fn open_socket_noting_refusal(
             CoreError::RetryAfter {
                 status,
                 retry_after_ms,
+            }
+        }
+        None if matches!(error, tokio_tungstenite::tungstenite::Error::Http(_)) => {
+            CoreError::Transport {
+                scope: "websocket handshake",
+                detail: "HTTP upgrade rejected".to_owned(),
             }
         }
         Some(TlsFailure::Refused(reason)) => CoreError::TlsRefused(reason),
@@ -1238,6 +1253,32 @@ async fn open_socket_noting_refusal(
     #[cfg(feature = "masque")]
     transport.pin_auto_transport(ConnectionTransport::WebSocket);
     Ok(socket)
+}
+
+fn insert_gateway_credential(
+    headers: &mut HeaderMap,
+    name: &http::HeaderName,
+    value: HeaderValue,
+) -> Result<(), CoreError> {
+    if headers.contains_key(name) {
+        return Err(CoreError::Invalid(
+            "gateway credential would replace a reserved handshake header",
+        ));
+    }
+    headers.insert(name.clone(), value);
+    Ok(())
+}
+
+fn gateway_credential_denied(error: &tokio_tungstenite::tungstenite::Error) -> bool {
+    matches!(
+        error,
+        tokio_tungstenite::tungstenite::Error::Http(response)
+            if matches!(
+                response.status(),
+                http::StatusCode::UNAUTHORIZED | http::StatusCode::FORBIDDEN
+            ) && response.headers().get(GATEWAY_CREDENTIAL_DENIAL_HEADER)
+                .is_some_and(|value| value.as_bytes() == GATEWAY_CREDENTIAL_DENIAL_VALUE.as_bytes())
+    )
 }
 
 type TcpPath = (std::net::SocketAddr, std::net::IpAddr);
@@ -1503,7 +1544,7 @@ async fn receive_data_ready(
     }
 }
 
-fn data_url_for(control: &Url) -> Url {
+pub(crate) fn data_url_for(control: &Url) -> Url {
     let mut url = control.clone();
     let path = control.path();
     let replacement = if let Some(prefix) = path.strip_suffix("/control") {
@@ -2320,13 +2361,23 @@ pub enum CoreError {
     Invalid(&'static str),
     Protocol(String),
     ProtocolUnsupported(String),
-    Transport { scope: &'static str, detail: String },
+    Transport {
+        scope: &'static str,
+        detail: String,
+    },
     OwnerBusy,
     TlsRefused(&'static str),
     RelayUntrusted(&'static str),
     TlsVersionUnsupported,
-    ConnectionLimit { retry_after_ms: u64 },
-    RetryAfter { status: u16, retry_after_ms: u64 },
+    /// A configured gateway explicitly rejected its credential with 401/403.
+    GatewayCredentialDenied,
+    ConnectionLimit {
+        retry_after_ms: u64,
+    },
+    RetryAfter {
+        status: u16,
+        retry_after_ms: u64,
+    },
     HandshakeTimeout,
     AuthorizationExpired,
     QueueLimit,
@@ -2343,7 +2394,8 @@ impl CoreError {
             Self::RelayRefusedIdentity
             | Self::RelayRefusedKeyProof
             | Self::KeyProofSigning(_)
-            | Self::TlsRefused(_) => "CREDENTIAL_ERROR",
+            | Self::TlsRefused(_)
+            | Self::GatewayCredentialDenied => "CREDENTIAL_ERROR",
             Self::Invalid(_) => "INVALID_INVOCATION",
             Self::Protocol(_) | Self::ProtocolUnsupported(_) => "PROTOCOL_ERROR",
             Self::Transport { .. } | Self::ConnectionLimit { .. } | Self::RetryAfter { .. } => {
@@ -2426,6 +2478,9 @@ impl CoreError {
             }
             Self::TlsRefused(reason) | Self::RelayUntrusted(reason) => (*reason).to_owned(),
             Self::TlsVersionUnsupported => KEY_PROOF_REQUIRES_TLS_1_3.to_owned(),
+            Self::GatewayCredentialDenied => {
+                "the configured gateway rejected its credential (HTTP 401 or 403)".to_owned()
+            }
             Self::ConnectionLimit { retry_after_ms } => {
                 format!("relay listener connection limit reached; retry after {retry_after_ms} ms")
             }
@@ -3072,6 +3127,89 @@ mod tests {
     }
 
     #[test]
+    fn gateway_credential_uses_one_reserved_header_and_preserves_data_ticket() {
+        let credential = GatewayCredential::new(
+            "Bearer synthetic-gateway-value",
+            SystemTime::now() + Duration::from_secs(30),
+        )
+        .expect("safe synthetic credential");
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "authorization",
+            HeaderValue::from_static("Bearer synthetic-attachment-ticket"),
+        );
+        insert_gateway_credential(
+            &mut headers,
+            &http::HeaderName::from_static(GATEWAY_CREDENTIAL_HEADER),
+            credential.header_value(),
+        )
+        .expect("distinct header");
+        assert_eq!(
+            headers
+                .get("authorization")
+                .and_then(|value| value.to_str().ok()),
+            Some("Bearer synthetic-attachment-ticket")
+        );
+        assert_eq!(headers.get_all(GATEWAY_CREDENTIAL_HEADER).iter().count(), 1);
+        assert!(!format!("{headers:?}").contains("synthetic-gateway-value"));
+
+        assert!(matches!(
+            insert_gateway_credential(
+                &mut headers,
+                &http::HeaderName::from_static(GATEWAY_CREDENTIAL_HEADER),
+                credential.header_value(),
+            ),
+            Err(CoreError::Invalid(_))
+        ));
+        headers.append(
+            GATEWAY_CREDENTIAL_HEADER,
+            HeaderValue::from_static("ambiguous-second-value"),
+        );
+        assert_eq!(headers.get_all(GATEWAY_CREDENTIAL_HEADER).iter().count(), 2);
+        assert!(matches!(
+            insert_gateway_credential(
+                &mut headers,
+                &http::HeaderName::from_static(GATEWAY_CREDENTIAL_HEADER),
+                credential.header_value(),
+            ),
+            Err(CoreError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn explicit_gateway_denial_is_terminal_and_redacted() {
+        let error = CoreError::GatewayCredentialDenied;
+        assert_eq!(error.code(), "CREDENTIAL_ERROR");
+        assert!(!error.retryable());
+        assert_eq!(
+            error.to_string(),
+            "the configured gateway rejected its credential (HTTP 401 or 403)"
+        );
+    }
+
+    #[test]
+    fn gateway_denial_requires_the_gateway_marker_not_only_http_status() {
+        fn response(status: u16, marked: bool) -> tokio_tungstenite::tungstenite::Error {
+            let mut builder = http::Response::builder().status(status);
+            if marked {
+                builder = builder.header(
+                    GATEWAY_CREDENTIAL_DENIAL_HEADER,
+                    GATEWAY_CREDENTIAL_DENIAL_VALUE,
+                );
+            }
+            tokio_tungstenite::tungstenite::Error::Http(Box::new(
+                builder.body(None::<Vec<u8>>).expect("HTTP response"),
+            ))
+        }
+
+        assert!(gateway_credential_denied(&response(401, true)));
+        assert!(gateway_credential_denied(&response(403, true)));
+        assert!(!gateway_credential_denied(&response(401, false)));
+        assert!(!gateway_credential_denied(&response(403, false)));
+        assert!(!gateway_credential_denied(&response(503, true)));
+    }
+
+    #[test]
     fn configured_echo_advertisement_is_bounded_and_named() {
         let config = SessionConfig::default();
         let services = configured_services(&config);
@@ -3560,8 +3698,10 @@ mod ticket_header_tests {
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
+    use std::time::Duration;
+    use tokio_util::sync::CancellationToken;
 
-    fn ticket_headers(custom: Option<&str>) -> http::HeaderMap {
+    async fn ticket_headers(custom: Option<&str>) -> http::HeaderMap {
         let tls = Arc::new(
             rustls::ClientConfig::builder_with_provider(Arc::new(
                 rustls::crypto::aws_lc_rs::default_provider(),
@@ -3577,20 +3717,24 @@ mod ticket_header_tests {
             .expect("valid device transport");
         let url = url::Url::parse("wss://relay.example.invalid/v1/tunnel/data").unwrap();
         let mut headers = http::HeaderMap::new();
+        let cancellation = CancellationToken::new();
         handshake_credentials(
             &mut headers,
             &transport,
             &url,
             Some("synthetic-ticket"),
             DATA_SUBPROTOCOL,
+            tokio::time::Instant::now() + Duration::from_secs(1),
+            &cancellation,
         )
+        .await
         .unwrap();
         headers
     }
 
-    #[test]
-    fn default_ticket_header_remains_sensitive_authorization() {
-        let headers = ticket_headers(None);
+    #[tokio::test]
+    async fn default_ticket_header_remains_sensitive_authorization() {
+        let headers = ticket_headers(None).await;
         let value = headers
             .get(http::header::AUTHORIZATION)
             .expect("authorization ticket");
@@ -3598,9 +3742,9 @@ mod ticket_header_tests {
         assert!(value.is_sensitive());
     }
 
-    #[test]
-    fn configured_ticket_header_replaces_authorization_for_data_upgrades() {
-        let headers = ticket_headers(Some("x-session-ticket"));
+    #[tokio::test]
+    async fn configured_ticket_header_replaces_authorization_for_data_upgrades() {
+        let headers = ticket_headers(Some("x-session-ticket")).await;
         let value = headers
             .get("x-session-ticket")
             .expect("custom ticket header");
@@ -3609,8 +3753,8 @@ mod ticket_header_tests {
         assert!(!headers.contains_key(http::header::AUTHORIZATION));
     }
 
-    #[test]
-    fn gateway_credential_callback_runs_per_handshake_only_on_the_configured_origin() {
+    #[tokio::test]
+    async fn gateway_credential_callback_runs_per_handshake_only_on_the_configured_origin() {
         let tls = Arc::new(
             rustls::ClientConfig::builder_with_provider(Arc::new(
                 rustls::crypto::aws_lc_rs::default_provider(),
@@ -3631,14 +3775,32 @@ mod ticket_header_tests {
                 Some(("x-gateway-token".to_owned(), "short-lived".to_owned()))
             }));
         let data = url::Url::parse("wss://relay.example.invalid/v1/tunnel/data").expect("data");
+        let cancellation = CancellationToken::new();
         for _ in 0..2 {
-            assert_eq!(
-                transport.gateway_credential(&data, DATA_SUBPROTOCOL),
-                Some(("x-gateway-token".to_owned(), "short-lived".to_owned()))
-            );
+            let credential = transport
+                .gateway_credential(
+                    &data,
+                    DATA_SUBPROTOCOL,
+                    tokio::time::Instant::now() + Duration::from_secs(1),
+                    &cancellation,
+                )
+                .await
+                .expect("callback credential")
+                .expect("credential for configured origin");
+            assert_eq!(credential.name, "x-gateway-token");
+            assert_eq!(credential.value, "short-lived");
         }
         let other = url::Url::parse("wss://other.example.invalid/v1/tunnel/data").expect("other");
-        assert_eq!(transport.gateway_credential(&other, DATA_SUBPROTOCOL), None);
+        assert!(transport
+            .gateway_credential(
+                &other,
+                DATA_SUBPROTOCOL,
+                tokio::time::Instant::now() + Duration::from_secs(1),
+                &cancellation,
+            )
+            .await
+            .expect("out-of-scope origin is ignored")
+            .is_none());
         assert_eq!(calls.load(Ordering::Relaxed), 2);
     }
 }

@@ -33,9 +33,7 @@ use crate::quiet_tls::{TlsAcceptor, TlsStream};
 #[cfg(any(target_os = "macos", all(unix, test)))]
 mod loopback;
 
-use crate::tls::{
-    SpkiSha256, TlsIdentity, TlsIdentityError, parse_leaf_identity, spki_sha256_from_der,
-};
+use crate::tls::{SpkiSha256, TlsIdentity, TlsIdentityError, parse_leaf_identity};
 
 const H2_CONNECTION_WINDOW: u32 = 1024 * 1024;
 
@@ -222,19 +220,65 @@ type H2Callback<IO> = Arc<
         + Sync,
 >;
 
-/// A request extension proving that the listener authenticated a generic
-/// CloudFront/origin client certificate against its configured SPKI pin set.
+/// A request extension proving that the listener authenticated its final
+/// trusted proxy client certificate against its configured SPKI pin set.
 ///
 /// The field and constructor are private so callers can only receive this
-/// marker from [`serve_with_pinned_origin`].
+/// marker from [`serve_with_pinned_origin`]. The observed peer pin is carried
+/// into each HTTP request so downstream middleware can bind forwarded viewer
+/// evidence to the actual TLS hop.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct VerifiedOrigin {
-    private: (),
+    peer_spki_sha256: SpkiSha256,
+    not_before: i64,
+    expires_at: i64,
 }
 
 impl VerifiedOrigin {
-    fn new() -> Self {
-        Self { private: () }
+    /// Recheck the authenticated final hop on every request, including a
+    /// delayed upgrade on a connection established before certificate expiry.
+    #[must_use]
+    pub fn is_current_at(&self, now: std::time::SystemTime) -> bool {
+        now.duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|time| i64::try_from(time.as_secs()).ok())
+            .is_some_and(|now| self.not_before <= now && now < self.expires_at)
+    }
+
+    /// Return the SPKI pin of the client certificate authenticated on this
+    /// request's TLS connection.
+    #[must_use]
+    pub fn peer_spki_sha256(&self) -> SpkiSha256 {
+        self.peer_spki_sha256
+    }
+}
+
+/// A pinned client of the consumer listener. Only the dedicated TLS path can
+/// create this extension. It conveys no device identity or user authority.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct VerifiedConsumerProxy {
+    pin: SpkiSha256,
+    not_before: i64,
+    expires_at: i64,
+}
+
+impl VerifiedConsumerProxy {
+    /// Public-key digest of the authenticated proxy.
+    #[must_use]
+    pub fn spki_sha256(&self) -> SpkiSha256 {
+        self.pin
+    }
+
+    /// Start of the client certificate's validity window in Unix seconds.
+    #[must_use]
+    pub fn certificate_not_before(&self) -> i64 {
+        self.not_before
+    }
+
+    /// Upper bound for request and stream lifetimes in Unix seconds.
+    #[must_use]
+    pub fn certificate_expires_at(&self) -> i64 {
+        self.expires_at
     }
 }
 
@@ -358,6 +402,32 @@ pub async fn serve_with_authenticated_h2(
     .await
 }
 
+/// Serve a consumer listener requiring a pinned TLS proxy. Use a TLS 1.3
+/// server configuration with a dedicated client CA and mandatory mTLS.
+/// After the handshake both HTTP/1 and HTTP/2 receive [`VerifiedConsumerProxy`].
+/// Missing or unpinned client leaves never reach the router. Device and
+/// viewer certificate authentication use separate listeners and markers.
+pub async fn serve_with_pinned_consumer_proxy(
+    listener: TcpListener,
+    router: Router,
+    config: Arc<rustls::ServerConfig>,
+    cancel: CancellationToken,
+    socket_options: AcceptedSocketOptions,
+    request_window: Http2RequestWindow,
+    pins: Arc<[SpkiSha256]>,
+) -> Result<(), TransportError> {
+    serve_with_listener_options_and_mode(
+        listener,
+        router,
+        config.into(),
+        cancel,
+        socket_options,
+        ListenerTimeouts::default(),
+        ListenerRouteMode::ConsumerProxy(pins, request_window.into()),
+    )
+    .await
+}
+
 /// Serve a pinned CloudFront/origin mTLS listener over HTTP/1.1 only.
 ///
 /// The TLS handshake must verify a client certificate against the supplied
@@ -466,6 +536,7 @@ enum H2Handler {
 enum ListenerRouteMode {
     Direct(Option<H2Handler>, Http2Credit),
     PinnedOrigin(Arc<[SpkiSha256]>),
+    ConsumerProxy(Arc<[SpkiSha256]>, Http2Credit),
 }
 
 async fn serve_with_listener_options_and_mode(
@@ -479,7 +550,9 @@ async fn serve_with_listener_options_and_mode(
 ) -> Result<(), TransportError> {
     validate_send_buffer(socket_options.send_buffer_bytes)?;
     timeouts.validate()?;
-    if let ListenerRouteMode::PinnedOrigin(pins) = &route_mode {
+    if let ListenerRouteMode::PinnedOrigin(pins) | ListenerRouteMode::ConsumerProxy(pins, _) =
+        &route_mode
+    {
         validate_origin_pins(pins)?;
     }
     let capacity = socket_options.capacity;
@@ -1031,16 +1104,21 @@ fn validate_origin_pins(pins: &[SpkiSha256]) -> Result<(), TransportError> {
 fn verify_origin_peer_pin<S>(
     stream: &TlsStream<S>,
     pins: &[SpkiSha256],
-) -> Result<(), &'static str> {
+) -> Result<VerifiedOrigin, &'static str> {
     let Some(certificates) = stream.get_ref().1.peer_certificates() else {
         return Err("peer_certificate_missing");
     };
     let Some(leaf) = certificates.first() else {
         return Err("peer_certificate_missing");
     };
-    let presented = spki_sha256_from_der(leaf.as_ref()).map_err(|_| "peer_certificate_invalid")?;
-    if pins.contains(&presented) {
-        Ok(())
+    let (peer_spki_sha256, not_before, expires_at) =
+        crate::tls::leaf_pin_and_validity(leaf.as_ref()).map_err(|_| "peer_certificate_invalid")?;
+    if pins.contains(&peer_spki_sha256) {
+        Ok(VerifiedOrigin {
+            peer_spki_sha256,
+            not_before,
+            expires_at,
+        })
     } else {
         Err("peer_spki_pin_mismatch")
     }
@@ -1389,11 +1467,44 @@ async fn serve_connection(
     };
 
     match route_mode {
-        ListenerRouteMode::PinnedOrigin(pins) => {
-            if let Err(reason) = verify_origin_peer_pin(&tls_stream, &pins) {
-                tracing::debug!(reason, "origin TLS peer rejected before HTTP serving");
+        ListenerRouteMode::ConsumerProxy(pins, credit) => {
+            let session = tls_stream.get_ref().1;
+            let Some(leaf) = session.peer_certificates().and_then(|chain| chain.first()) else {
+                return Ok(());
+            };
+            let Ok((pin, not_before, expires_at)) =
+                crate::tls::leaf_pin_and_validity(leaf.as_ref())
+            else {
+                return Ok(());
+            };
+            if !pins.contains(&pin) || !shown() {
                 return Ok(());
             }
+            let proxy = VerifiedConsumerProxy {
+                pin,
+                not_before,
+                expires_at,
+            };
+            let credit = credit.connection(session.alpn_protocol());
+            serve_authenticated_io(
+                tls_stream,
+                router.layer(Extension(proxy)),
+                HttpPeer::Direct(None, credit),
+                cancel,
+                timeouts,
+                turnover,
+                ServeIoOptions::default(),
+            )
+            .await
+        }
+        ListenerRouteMode::PinnedOrigin(pins) => {
+            let origin = match verify_origin_peer_pin(&tls_stream, &pins) {
+                Ok(origin) => origin,
+                Err(reason) => {
+                    tracing::debug!(reason, "origin TLS peer rejected before HTTP serving");
+                    return Ok(());
+                }
+            };
             if !shown() {
                 return Ok(());
             }
@@ -1411,7 +1522,7 @@ async fn serve_connection(
             serve_authenticated_io(
                 tls_stream,
                 router,
-                HttpPeer::PinnedOrigin(VerifiedOrigin::new()),
+                HttpPeer::PinnedOrigin(origin),
                 cancel,
                 timeouts,
                 turnover,
@@ -2001,6 +2112,22 @@ mod tests {
     use super::*;
 
     const TEST_SEND_BUFFER_BYTES: u32 = 16 * 1024;
+
+    #[test]
+    fn origin_pin_cannot_extend_the_final_hop_certificate() {
+        let origin = VerifiedOrigin {
+            peer_spki_sha256: SpkiSha256::from_bytes([1; 32]),
+            not_before: 20,
+            expires_at: 45,
+        };
+        for (second, current) in [(19, false), (20, true), (44, true), (45, false)] {
+            assert_eq!(
+                origin
+                    .is_current_at(std::time::UNIX_EPOCH + std::time::Duration::from_secs(second)),
+                current
+            );
+        }
+    }
 
     #[tokio::test]
     async fn http2_windows_advertise_bounded_connection_credit() {

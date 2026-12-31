@@ -97,6 +97,20 @@ Verify cluster startup/readiness wiring, signed checkpoint refresh, configured R
 
 Configured-process tests: vary identity/trust/checkpoint, Redis TLS/authority, approved peer bind, reachability and capacity independently. Assert livez/readyz, no premature dispatch, bounded failure/cleanup, and a successful fresh route after restoration. Stage-specific Redis diagnostics, stale boot/records, and deadline policy each require their own fault evidence.
 
+### M7-C06-INT
+
+Verify that the dynamic certificate replacement probe can shut down before
+it receives a QUIC acknowledgement.
+
+**Edge cases to test:** [EC-019](m7-edge-cases.md#deployment-identity-extensions).
+
+Bind a loopback UDP socket and leave the probe's first packet unanswered.
+Check that the packet arrived, the probe reports a timeout and the endpoint
+drains within its existing two-second limit. Apply the same peer transport
+settings to the client pool and its Quinn endpoint as the stock relay.
+Run both configured replacement scenarios with Redis, including removal of
+the retired certificate and a fresh session on the replacement relay.
+
 ### M7-C07
 
 Verify peer returned-error cleanup and cancellation-drop cleanup through every exit path.
@@ -123,11 +137,11 @@ Pending-read contribution: cancel a read at the affected h3-quinn boundary, prov
 
 ### M7-C10
 
-Verify fresh NoLiveOwner control admission, raw bearer forwarding, and single length-prefix echo framing.
+Verify fresh NoLiveOwner control admission, owner admission of verified caller context, and single length-prefix echo framing.
 
-**Edge cases to test:** `FP-02`, `FP-06`, `EC-007`, `EC-021`, `EC-024`, `EC-031`, `EC-041`.
+**Edge cases to test:** `FP-02`, `FP-06`, `EC-007`, `EC-008`, `EC-021`, `EC-024`, `EC-031`, `EC-041`.
 
-Admission/framing contribution: exercise a genuinely absent owner, fresh authenticated control admission, preserved raw bearer for owner revalidation, and exactly one internal echo prefix. Separately test an existing but unready owner and a token change before upgrade; empty bodies must be distinguished from a failed or unpolled body.
+Exercise a genuinely absent owner, fresh authenticated control admission and exactly one internal echo prefix. Ingress verifies the bearer. The remote owner must admit the [verified caller context](cluster.md#internal-request-contract) before the owner token changes and refuse the raced upgrade before sending 101. Check credential exclusion separately on the peer and device paths. Distinguish an unready owner from an absent one, and empty bodies from failed or unpolled reads.
 
 ### M7-C11
 
@@ -184,6 +198,19 @@ Verify acceptance commands fail when required flags are false.
 **Edge cases to test:** `IN-11`, `OG-01`, `OG-08`.
 
 Acceptance-validator contribution: force every mandatory Boolean false and every required count below threshold; require nonzero exit and a bounded diagnostic. Re-run the actual commands against the rebuilt executable. Validator correctness does not supply any missing scenario or full-matrix evidence.
+
+### M7-C17-INT
+
+Require a typed refusal for a duplicate envelope in the three-relay cluster gate.
+
+**Edge cases to test:** [IN-11](m7-edge-cases.md#dated-incident-rows), [OG-08](m7-edge-cases.md#outstanding-incidentopen-gates).
+
+After one exact control echo, repeat the same envelope without sending another
+body. The synthetic owner must return HTTP 409 before dispatch. Require a
+single admission across both requests. A timeout, transport error, successful
+response or unrelated refusal must fail the gate. Check separately that a
+duplicate ID cannot advance the data fence. This covers the synthetic adapter
+in `verify-m7-cluster`. It does not establish application-level deduplication.
 
 ### M7-C18
 
@@ -342,6 +369,8 @@ Full-matrix reconciliation applies to all 98 rows; the listed IDs highlight cros
 Add the privileged-adapter RPC analogue required by the SQLite source rows without adding SQLite.
 
 **Edge cases to test:** `EC-016`, `EC-053`, `EC-059`, `EC-062`, `EC-063`, `EC-064`, `EC-065`, `EC-066`, `EC-067`, `IN-13`, `OG-06`.
+
+For EC-064, send only the customer request head through the shared H3 connection. Change the verified issuer and subject separately while keeping the owner’s catalog binding fixed. Require two refusals before body reads, zero customer or privileged workers, and zero manager effects. Exercise the positive cases with matching identities and colliding operation IDs.
 
 Privileged-RPC analogue contribution: use synthetic real-mTLS RPC, exact tenant/device/service/role/assignment/epoch, bounded bodies and shared-pool namespace isolation. Separate backend effect from consumer-confirmed success; test partial and late responses, frozen/poisoned/stopped states, worker deadlines and joined shutdown. Preserve no SQLite/direct-URL/token fallback. Existing analogue proof does not establish every real production-route or future adapter case.
 

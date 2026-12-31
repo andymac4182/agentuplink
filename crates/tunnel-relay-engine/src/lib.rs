@@ -36,6 +36,7 @@ pub mod http_forward_diagnostics;
 pub use tunnel_cluster_runtime::membership_runtime;
 pub use tunnel_cluster_runtime::membership_version_state;
 mod metrics;
+mod protected_proxy;
 pub use tunnel_cluster_runtime::node_fence;
 pub use tunnel_cluster_runtime::ownership_surrender;
 pub(crate) use tunnel_cluster_runtime::peer_consumer_transport_diagnostics;
@@ -84,6 +85,7 @@ pub mod composition {
     };
     pub use crate::health::ReadinessChecks;
     pub use crate::http::consumer_router_with_peer_and_barriers;
+    pub use crate::protected_proxy::PROTECTED_PROXY_PINS_REFUSAL;
 }
 
 pub use actor::{
@@ -105,18 +107,19 @@ pub use consumer_write_diagnostics::{
 pub use extension::{MetricsText, NoExtension, RelayExtension};
 pub use health::RelayReadiness;
 pub use http::forward::{
-    EmbeddedHttpMount, HOP_AGGREGATE_BYTES, HTTP_FORWARD_PROFILE_CAPABILITY, HttpForwardExport,
-    HttpForwardExports, HttpRelayHoldPoint, HttpRelayInterposer, MAX_PROFILE_ID_LEN,
-    PEER_HOP_WINDOW_BYTES, PEER_HOP_WINDOW_RECORDS,
+    EmbeddedHttpMount, HOP_AGGREGATE_BYTES, HTTP_FORWARD_PROFILE_CAPABILITY, HttpForwardExport, HttpForwardExports,
+    HttpProxyMount, HttpRelayHoldPoint, HttpRelayInterposer, MAX_HTTP_PROXY_MOUNTS,
+    MAX_PROFILE_ID_LEN, PEER_HOP_WINDOW_BYTES, PEER_HOP_WINDOW_RECORDS,
 };
 #[cfg(feature = "test-hooks")]
 pub use http::fs::FS_PUMP_LOG_TARGET;
 pub use http::{
     ConsumerUpgradeBarrier, ControlAttachBarrier, DeviceKeyProofConfig, DeviceKeyProofConfigError,
     MAX_KEY_PROOF_HOSTNAMES, MAX_PENDING_DEVICE_PROOFS, PeerAdmissionBarrier, PeerAdmissionScope,
-    consumer_router, device_router, device_router_with_key_proof,
+    consumer_router, consumer_router_with_caller_auth, device_router, device_router_with_key_proof,
     device_router_with_peer_and_barrier, peer_ingress_handler,
-    peer_ingress_handler_with_http_forward, router, router_with_peer,
+    peer_ingress_handler_with_caller_auth, peer_ingress_handler_with_http_forward, router,
+    router_with_caller_auth, router_with_peer,
 };
 pub use membership_runtime::{
     AdmissionDeadline, CheckpointAuthority, CheckpointAuthorityError, CheckpointRequest,
@@ -152,6 +155,7 @@ pub use peer_transport_diagnostics::{
     PeerTransportDiagnosticEventSnapshot, PeerTransportDiagnosticOutcome,
     PeerTransportDiagnosticRole, PeerTransportDiagnosticSnapshot,
 };
+pub use protected_proxy::{ProtectedProxyOptions, ViewerCertificateFormat};
 pub use recovery::{
     QuiescenceAcknowledgement, QuiescenceStatus, RecoverRequest, RecoveryObservation,
     RecoveryOutcome, RecoveryWorkflowConfig, RecoveryWorkflowError,

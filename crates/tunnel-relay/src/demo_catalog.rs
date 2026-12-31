@@ -297,14 +297,21 @@ async fn connect_catalog(config: &ServeConfig) -> Result<ChangingCatalog, &'stat
         client_cert_path: config.redis_tls_client_cert_path.clone(),
         client_key_path: config.redis_tls_client_key_path.clone(),
     };
-    let catalog = redis_connection::connect(
+    let catalog = redis_connection::connect_profile(
         &config.redis_endpoint().map_err(|_| AUTHORITY_ERROR)?,
         &config.redis_namespace,
         &config.deployment_incarnation,
         &material,
+        config.redis_cluster.as_ref(),
     )
     .await
     .map_err(|_| AUTHORITY_ERROR)?;
+    if config.redis_cluster.is_some() {
+        catalog
+            .ensure_provisioned()
+            .await
+            .map_err(|_| AUTHORITY_ERROR)?;
+    }
     ChangingCatalog::new(catalog, config).map_err(|_| WITNESS_ERROR)
 }
 

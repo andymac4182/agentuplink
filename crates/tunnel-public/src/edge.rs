@@ -340,23 +340,24 @@ impl Edge {
     ) -> Response {
         let upgrade = upgrade_protocol(request.headers());
         sanitize(request.headers_mut());
-        let headers = request.headers_mut();
-        if let Ok(address) = HeaderValue::try_from(client.to_canonical().to_string()) {
-            headers.insert("x-forwarded-for", address);
-        }
-        headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
-        // The name that was routed, not what the client wrote beside it: a
-        // service may check what a client signed against this.
+        // Only the routing table and the edge's transport supply metadata.
+        // Keep it separate from request headers for a proxy hop.
         if let Ok(host) = HeaderValue::try_from(public_host) {
-            headers.insert("x-forwarded-host", host.clone());
-            headers.insert(header::HOST, host);
+            let origin = tunnel_http_bridge::ForwardedOrigin {
+                client,
+                host: host.clone(),
+            };
+            request.headers_mut().insert(header::HOST, host);
+            origin.write_headers(request.headers_mut());
+            request.extensions_mut().insert(origin);
         }
-        mark_request(headers, trace_id);
+        mark_request(request.headers_mut(), trace_id);
         if let Some(target) = self.tunnels.http_proxy(tunnel_id).await {
             return self.forward_to_proxy(target, request, upgrade, held).await;
         }
         // From here on it is a byte stream: whoever asked again could be told
         // the proxy, which has no use for the upgrade that is taken here.
+        let headers = request.headers_mut();
         let downstream = match upgrade {
             Some(protocol) => {
                 headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
@@ -608,24 +609,13 @@ fn upgrade_protocol(headers: &HeaderMap) -> Option<HeaderValue> {
     asked.then(|| headers.get(header::UPGRADE).cloned())?
 }
 
-/// Headers in which some server in front of a service says who connects.
-/// Only this one says it here, so nobody else's claim may arrive.
-const CLIENT_ADDRESS_HEADERS: [&str; 5] = [
-    "forwarded",
-    "x-real-ip",
-    "true-client-ip",
-    "cf-connecting-ip",
-    "cf-connecting-ipv6",
-];
-
 /// Whether a header claims what only this relay may say.
 #[must_use]
 pub fn is_relays_own(name: &str) -> bool {
     name.starts_with("x-agent-uplink-")
         || REQUEST_ID.contains(&name)
         || ERROR.contains(&name)
-        || name.starts_with("x-forwarded-")
-        || CLIENT_ADDRESS_HEADERS.contains(&name)
+        || tunnel_http_forward::validate::is_forwarded_identity_header(name)
 }
 
 /// Remove what only a proxy may say.
@@ -910,6 +900,12 @@ mod tests {
         let mut headers = HeaderMap::new();
         for (name, value) in [
             ("x-forwarded-for", "100.64.0.1"),
+            ("user-context", "delegated"),
+            ("client-cert", "viewer"),
+            ("client-cert-chain", "intermediate"),
+            ("x-agent-uplink-gateway-credential", "gateway"),
+            ("x-auth-request-user", "user"),
+            ("agent-uplink-actor", "staff"),
             ("x-agent-uplink-request", "x"),
             ("x-t3-relay-request", "x"),
             ("x-t3-relay-error", "busy"),

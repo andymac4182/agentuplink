@@ -33,6 +33,8 @@ enum ExampleParser {
 /// relay walk keeps the same inventory, so an example added without
 /// classification fails both tests.
 const CLASSIFIED_EXAMPLES: &[(&str, ExampleParser)] = &[
+    ("caller-catalog.toml", ExampleParser::Relay),
+    ("caller-relay.toml", ExampleParser::Relay),
     ("cloudfront-relay.toml", ExampleParser::Relay),
     ("http-proxy-client.toml", ExampleParser::ClientRuntime),
     ("m1-client.toml", ExampleParser::ClientRuntime),
@@ -47,9 +49,12 @@ const CLASSIFIED_EXAMPLES: &[(&str, ExampleParser)] = &[
     ("m6-catalog-mcp.toml", ExampleParser::Relay),
     ("m6-catalog-proxy.toml", ExampleParser::Relay),
     ("m7-cluster-relay.toml", ExampleParser::Relay),
+    ("protected-proxy-relay.toml", ExampleParser::Relay),
+    ("proxy-terminated-relay.toml", ExampleParser::Relay),
     ("public-relay.toml", ExampleParser::Relay),
     ("public-t3-connect-tenant.toml", ExampleParser::Relay),
     ("public-tenant.toml", ExampleParser::Relay),
+    ("viewer-mtls-client.toml", ExampleParser::ClientRuntime),
 ];
 
 fn examples_dir() -> PathBuf {

@@ -768,17 +768,19 @@ impl RedisCatalog {
     /// authority script compares a caller's timestamp with.
     pub(super) async fn authority_time_op(&self) -> Result<Option<DateTime<Utc>>, CatalogError> {
         let reply: Vec<String> = self.connection.query(&redis::cmd("TIME")).await?;
-        let invalid = || CatalogError::Serialization("invalid Redis TIME reply".into());
-        let [seconds, micros] = reply.as_slice() else {
-            return Err(invalid());
-        };
-        let seconds: i64 = seconds.parse().map_err(|_| invalid())?;
-        let micros: u32 = micros.parse().map_err(|_| invalid())?;
-        if micros >= 1_000_000 {
-            return Err(invalid());
-        }
-        DateTime::<Utc>::from_timestamp(seconds, micros * 1_000)
-            .map(Some)
-            .ok_or_else(invalid)
+        parse_authority_time(&reply).map(Some)
     }
+}
+
+pub(super) fn parse_authority_time(reply: &[String]) -> Result<DateTime<Utc>, CatalogError> {
+    let invalid = || CatalogError::Serialization("invalid Redis TIME reply".into());
+    let [seconds, micros] = reply else {
+        return Err(invalid());
+    };
+    let seconds: i64 = seconds.parse().map_err(|_| invalid())?;
+    let micros: u32 = micros.parse().map_err(|_| invalid())?;
+    if micros >= 1_000_000 {
+        return Err(invalid());
+    }
+    DateTime::<Utc>::from_timestamp(seconds, micros * 1_000).ok_or_else(invalid)
 }

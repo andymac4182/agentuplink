@@ -884,7 +884,7 @@ async fn fallback_sockets() -> (TcpListener, UdpSocket) {
 }
 
 #[tokio::test]
-async fn local_caller_handle_never_enters_a_forwarded_bearer() {
+async fn local_caller_handle_never_enters_a_forwarded_context() {
     let owner = OwnerToken {
         deployment_incarnation: INCARNATION.to_owned(),
         tenant_id: uuid::Uuid::from_u128(1),
@@ -894,14 +894,23 @@ async fn local_caller_handle_never_enters_a_forwarded_bearer() {
         session_id: "local-caller-session".to_owned(),
         epoch: 7,
     };
-    assert!(super::forwarded_consumer_bearer("portable", owner.clone()).is_ok());
+    let portable = tunnel_catalog::VerifiedCallerContext::new(
+        tunnel_catalog::CallerPrincipal::new(tunnel_catalog::CallerKind::User, "host", "caller")
+            .unwrap(),
+        None,
+        Default::default(),
+        Utc::now() + ChronoDuration::seconds(30),
+    )
+    .unwrap();
+    assert!(super::forwarded_caller_context(portable.clone(), owner.clone()).is_ok());
     let (credentials, _) = tunnel_catalog::RequestCredentials::new("host", "relay").unwrap();
     let caller =
         tunnel_catalog::VerifiedCaller::new("caller", [], Utc::now() + ChronoDuration::seconds(30));
     credentials
         .dispatch(caller, |authorization| async move {
             let token = authorization.strip_prefix("Bearer ").unwrap();
-            assert!(super::forwarded_consumer_bearer(token, owner).is_err());
+            assert!(tunnel_catalog::is_request_credential(token));
+            assert!(super::forwarded_caller_context(portable, owner).is_err());
         })
         .await
         .unwrap();

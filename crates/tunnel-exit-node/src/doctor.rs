@@ -125,6 +125,9 @@ pub(crate) struct DoctorResult {
     /// check above already fails while it stands. Placed last so the fields
     /// before it keep their order. `doctor` changes nothing to find this.
     pub(crate) renewal: RenewalCheck,
+    /// The separate gateway pair is checked only when explicitly configured.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) viewer_mtls: Option<Check>,
 }
 
 /// `doctor`'s view of a renewal (M0-07): `none`, `pending` or
@@ -196,6 +199,8 @@ pub(crate) struct ExpiryCheck {
     pub(crate) status: &'static str,
     pub(crate) client_certificate: CertificateBundleCheck,
     pub(crate) server_ca: CertificateBundleCheck,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) viewer_certificate: Option<CertificateBundleCheck>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -234,6 +239,7 @@ pub(crate) fn inspect(
                 supervisor_ipc,
                 process_containment,
                 renewal: RenewalCheck::not_run(),
+                viewer_mtls: None,
             };
             return inspection(
                 result,
@@ -260,6 +266,20 @@ pub(crate) fn inspect(
         supervisor_ipc,
         process_containment,
         renewal: RenewalCheck::of(&config),
+        viewer_mtls: (config.viewer_mtls.is_some()
+            || config.connection.tls_client_certificate.is_some()
+            || config.connection.tls_client_key.is_some())
+        .then(|| {
+            match tunnel_exit_node::credentials::check_viewer_mtls(&config, now) {
+                Ok(()) => ok(),
+                Err(CredentialError::Io(error))
+                    if error.kind() == io::ErrorKind::PermissionDenied =>
+                {
+                    failed("CREDENTIAL_PERMISSIONS")
+                }
+                Err(refusal) => failed(credential_code(&refusal)),
+            }
+        }),
     };
 
     let failure = first_credential_failure(&result);
@@ -324,7 +344,13 @@ fn first_credential_failure(result: &DoctorResult) -> Option<&'static str> {
         .or(result.permissions.credential_directory.code)
         .or(result.expiry.client_certificate.code)
         .or(result.expiry.server_ca.code)
+        .or(result
+            .expiry
+            .viewer_certificate
+            .as_ref()
+            .and_then(|check| check.code))
         .or(result.device_identity.code)
+        .or(result.viewer_mtls.as_ref().and_then(|check| check.code))
 }
 
 fn check_key_match(config: &ConnectConfig) -> Check {
@@ -482,6 +508,10 @@ fn check_expiry(config: &ConnectConfig, now: SystemTime) -> ExpiryCheck {
         status: "pending",
         client_certificate: inspect_bundle(&config.credentials.client_certificate, now),
         server_ca: inspect_bundle(&config.credentials.server_ca, now),
+        viewer_certificate: config
+            .viewer_mtls
+            .as_ref()
+            .map(|viewer| inspect_bundle(&viewer.client_certificate, now)),
     }
     .with_status()
 }
@@ -536,7 +566,13 @@ fn inspect_bundle(path: &Path, now: i64) -> CertificateBundleCheck {
 
 impl ExpiryCheck {
     fn with_status(mut self) -> Self {
-        self.status = if self.client_certificate.status == "ok" && self.server_ca.status == "ok" {
+        self.status = if self.client_certificate.status == "ok"
+            && self.server_ca.status == "ok"
+            && self
+                .viewer_certificate
+                .as_ref()
+                .is_none_or(|check| check.status == "ok")
+        {
             "ok"
         } else {
             "failed"
@@ -549,6 +585,7 @@ impl ExpiryCheck {
             status: "not_run",
             client_certificate: CertificateBundleCheck::not_run(),
             server_ca: CertificateBundleCheck::not_run(),
+            viewer_certificate: None,
         }
     }
 }
@@ -758,6 +795,68 @@ mod tests {
                 code: "SUPERVISOR_ABSENT",
             },
         )
+    }
+
+    #[test]
+    fn viewer_mtls_doctor_checks_a_separate_pair_without_reporting_paths_or_keys() {
+        let fixture = fixture(false);
+        let now = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let profile = fs::read_to_string(&fixture.config).expect("read profile");
+        let original = inspect_without_supervisor(&fixture.config, now);
+        assert!(
+            !serde_json::to_string(&original.output)
+                .unwrap()
+                .contains("viewer_mtls")
+        );
+        fs::write(
+            &fixture.config,
+            format!(
+                "{profile}
+[connection]
+device_auth = \"key-proof\"
+[viewer_mtls]
+client_certificate = \"viewer.pem\"
+client_key = \"viewer-secret.pem\"
+"
+            ),
+        )
+        .expect("write profile");
+        let key = KeyPair::generate().expect("viewer key");
+        let key_path = fixture.directory.path().join("viewer-secret.pem");
+        let mut params = CertificateParams::default();
+        params.not_after = rcgen::date_time_ymd(2028, 1, 1);
+        let certificate = params.self_signed(&key).expect("viewer certificate");
+        fs::write(
+            fixture.directory.path().join("viewer.pem"),
+            certificate.pem(),
+        )
+        .unwrap();
+        fs::write(&key_path, key.serialize_pem()).unwrap();
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o400)).unwrap();
+        let valid = inspect_without_supervisor(&fixture.config, now);
+        assert_eq!(valid.exit_code, 0, "{:?}", valid.output.error);
+        assert_eq!(valid.output.result.viewer_mtls.unwrap().status, "ok");
+        let expiry = valid
+            .output
+            .result
+            .expiry
+            .viewer_certificate
+            .unwrap()
+            .expires_at_unix
+            .unwrap();
+        let expired = inspect_without_supervisor(
+            &fixture.config,
+            UNIX_EPOCH + Duration::from_secs(expiry.try_into().unwrap()),
+        );
+        assert_eq!(expired.exit_code, EXIT_CREDENTIAL_ERROR);
+        assert_eq!(expired.output.result.expiry.status, "failed");
+        assert_eq!(expired.output.error.unwrap().code, "CREDENTIAL_EXPIRED");
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o644)).unwrap();
+        let refusal = inspect_without_supervisor(&fixture.config, now);
+        assert_eq!(refusal.exit_code, EXIT_CREDENTIAL_ERROR);
+        let json = serde_json::to_string(&refusal.output).unwrap();
+        assert!(json.contains("CREDENTIAL_PERMISSIONS"));
+        assert!(!json.contains("viewer-secret") && !json.contains("PRIVATE KEY"));
     }
 
     #[test]

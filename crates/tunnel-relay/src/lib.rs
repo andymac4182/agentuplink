@@ -8,12 +8,16 @@
 //! and T3 Connect.
 
 #![deny(unsafe_code)]
+// Exercise the public adapter example as an external crate in workspace tests.
+#![cfg_attr(doctest, doc = include_str!("../../../docs/caller-auth.md"))]
 
+pub mod caller_verification;
 pub mod catalog_changes;
 mod cloudfront;
 mod config;
 pub mod device_credentials;
 mod extension;
+mod protected_proxy;
 pub mod provisioning;
 #[cfg(feature = "public")]
 pub mod public;
@@ -23,6 +27,8 @@ pub mod threads;
 
 pub use cloudfront::CloudFrontConfig;
 pub use config::{
-    EmbeddedConfig, HttpForwardServeConfig, OidcJwksSource, RecoveryConfig, ServeConfig, ServeFile,
+    EmbeddedConfig, HttpForwardServeConfig, HttpProxyMountServeConfig, OidcJwksSource,
+    ProxyTerminatedConfig, RecoveryConfig, ServeConfig, ServeFile, TrustedProxyCidr,
 };
+pub use protected_proxy::ProtectedProxyConfig;
 pub use tunnel_relay_engine::*;

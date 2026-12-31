@@ -14,8 +14,8 @@ instead of reproducing the source commit history. A source test name means that
 the repository contains a focused component test or harness path; it is not a
 claim that the current worktree, a three-relay run, or a production adapter
 gate passed. Each row remains Unverified until the listed
-revision-specific evidence is rerun and its scope matches the row. Current
-continuation evidence verifies 98/98 rows. EC-019 and EC-057 have been re-verified with ML-DSA-65.
+revision-specific evidence is rerun and its scope matches the row. The historical
+98-row gate passed. The current matrix verifies 96/98 rows with EC-008 and EC-064 reopened. EC-019 and EC-057 have been re-verified with ML-DSA-65.
 See Completion history for row IDs and dated evidence.
 
 The source contains 10 failure-policy summary rows, 67 numbered edge-case
@@ -117,7 +117,7 @@ clean artifact, or current-revision rerun.
 
 | Key | Current source references | Narrow evidence scope and remaining boundary |
 |---|---|---|
-| A | [`envelope.rs`](../crates/tunnel-cluster/src/envelope.rs): `source_must_match_verified_transport_identity`, `destination_owner_and_scope_are_exact`, `malformed_owner_token_is_rejected_before_route_admission`, `whitespace_and_control_identifiers_are_rejected`, `route_payload_mismatch_is_a_malformed_internal_request`, `hop_budget_must_be_exactly_one`, `admission_deadline_is_bounded_separately_from_stream_lifetime`, `oversized_and_duplicate_field_envelopes_are_rejected_before_use`, `consumer_requires_owner_jwt_validation_and_scope`, `forwarded_bearer_is_revalidated_after_deserialization`, `bearer_constructor_rejects_whitespace_and_invalid_owner_generation`, `device_context_binds_certificate_and_ingress_expiry`, and `bearer_debug_redacts_secret`. | Source identity, exact owner/scope, one-hop budget, bounded fields, owner JWT/scope, device binding, and bearer redaction are unit-covered. Public ingress, real owner selection, forged header handling, and cross-relay isolation remain open. |
+| A | [`envelope.rs`](../crates/tunnel-cluster/src/envelope.rs): `source_must_match_verified_transport_identity`, `destination_owner_and_scope_are_exact`, `malformed_owner_token_is_rejected_before_route_admission`, `whitespace_and_control_identifiers_are_rejected`, `route_payload_mismatch_is_a_malformed_internal_request`, `hop_budget_must_be_exactly_one`, `admission_deadline_is_bounded_separately_from_stream_lifetime`, `oversized_and_duplicate_field_envelopes_are_rejected_before_use`, `unsupported_or_missing_schema_version_is_refused_at_decode`, `consumer_requires_matching_owner_identity_and_scope`, `forwarded_caller_is_revalidated_after_deserialization`, `caller_context_rejects_invalid_owner_generation`, `device_context_binds_certificate_and_ingress_expiry`, and `forwarded_caller_debug_redacts_subject`. | The v2 checks cover source identity, exact owner and scope, one-hop budget, bounded fields, owner-side principal matching, device binding and caller redaction. Public ingress, real owner selection, forged header handling, and cross-relay isolation remain open. |
 | M | [`membership.rs`](../crates/tunnel-cluster/src/membership.rs): `signed_checkpoint_and_membership_verify`, `forged_and_noncanonical_records_fail`, `replay_rollback_and_equal_version_conflict_are_rejected`, `checkpoint_nonce_and_expiry_are_enforced`, `current_and_next_key_rotation_is_bounded_and_selectable`, `unknown_fields_are_rejected_before_signature_use`, and `key_and_node_bounds_are_fail_closed`. | Signed record/checkpoint, nonce, expiry, replay/version conflict, key overlap, unknown-field, and bounds behavior are unit-covered. Startup, refresh, Redis outage, process pause, and three-relay trust withdrawal remain open. |
 | F | [`peer_frame.rs`](../crates/tunnel-cluster/src/peer_frame.rs): `exact_boundaries_and_plus_one`, `every_prefix_split_and_body_split_preserves_bytes`, `fragmented_prefix_then_coalesced_records_preserves_order_and_charges`, `empty_chunk_fails_closed_without_allocating`, `empty_chunk_drops_partial_record_before_failing_closed`, `oversized_declared_length_is_rejected_before_reservation`, `truncated_record_finish_releases_pending_reservation`, `malformed_pending_body_releases_reservation_and_allows_reuse`, `dropping_decoder_releases_pending_reservation`, `malformed_prefix_does_not_reserve_or_allocate_body`, `invalid_utf8_and_close_reason_are_rejected`, `pending_body_uses_declared_length_not_allocator_capacity`, `stream_and_connection_data_record_limits_release_on_drop`, `tiny_records_hit_stream_and_connection_metadata_limits`, `control_queue_has_independent_record_and_byte_limits`, `stream_holds_three_maximum_data_records_and_connection_holds_127`, `copy_charge_is_separate_and_raii_releases_it`, `control_encoded_copy_uses_control_byte_budget`, `zero_copy_charge_does_not_pin_stream_slot`, and `bounded_push_output_rejects_many_zero_body_records`. | Prefix/body split, coalescing, malformed input, exact record limits, queue limits, copy charges, and RAII release are unit-covered. Real peer forwarding, saturated relay queues, and application side effects remain open. |
 | P | [`peer.rs`](../crates/tunnel-transport/src/peer.rs): `preferred_pool_retirement_wakes_queued_open_as_pre_dispatch_goaway`, `limits_are_explicit_and_bounded`, `body_budget_rejects_stream_and_connection_limits`, `body_budget_retained_chunks_saturate_and_connection_failure_rolls_back`, `body_budget_allows_repeated_transfers_after_each_write_releases`, `zero_length_receive_chunks_do_not_retain_budget_metadata`, `dynamic_pin_snapshots_are_bounded_and_fail_closed`, `dial_pool_retires_stale_markers_before_enforcing_saturation`, `checkout_deadline_is_absolute_and_cancellation_wakes_waiters`, `cancelled_dial_creator_releases_its_pool_marker`, and `peer_shutdown_uses_one_shared_drain_deadline`; [`cluster_transport.rs`](../crates/tunnel-test-harness/src/cluster_transport.rs): `verify`, `run_duplex_case`, `run_wrong_pin_case`, `run_wrong_role_case`, `run_oversized_chunk_case`, `run_response_truncation_cases`, `run_idle_blackhole_case`, `run_saturated_lane_cancellation_case`, `run_active_stream_pin_revocation_case`, `run_shared_stream_isolation_case`, and `run_body_budget_reclamation_case`. | The component command has real loopback QUIC/mTLS duplex, role/pin rejection, truncation, idle, cancellation, sibling-stream, revocation, and in-flight budget cases. It is not evidence for production relay routing, owner/Redis failure, adapter effects, or the full row scope. |
@@ -140,7 +140,7 @@ them as broad passes:
 |---|---|---|
 | Pending HTTP/3 read cancellation and sibling-stream isolation | [`m7-verification.md`](m7-verification.md#pending-read-cancellation-regression-2026-09-10) records the real `verify-m7-transport` repetitions; the source cases are in `cluster_transport.rs`. | Component transport evidence only. Rows requiring a relay route, process loss, or adapter effect remain `Unverified`. |
 | In-flight memory lifetime accounting | [`m7-verification.md`](m7-verification.md#in-flight-memory-regression-result) records safe RAII/unit coverage and the real transport command beyond cumulative byte totals; `peer.rs` names the budget tests above. | Component resource evidence only. Three-relay saturation and end-to-end queue rows remain `Unverified`. |
-| Fresh `NoLiveOwner` admission, raw bearer forwarding, and duplicate echo length prefix | `production_cluster.rs::ProductionCluster::run` now reaches the peer-forwarded echo path and carries the tenant-A/tenant-B canary flow. | Source path exists, but the current production command must pass after cleanup/checkpoint changes; no row is promoted. |
+| Fresh `NoLiveOwner` admission, verified caller forwarding, and duplicate echo length prefix | `production_cluster.rs::ProductionCluster::run` now reaches the peer-forwarded echo path and carries the tenant-A/tenant-B canary flow. | Source path exists, but the current production command must pass after cleanup/checkpoint changes; no row is promoted. |
 | Fixture checkpoint refresh and peer returned-error cleanup | The production source advances the fixture path and routing/transport source contains the returned-error policy. | Fresh production, strict checks, and cancellation-drop cleanup evidence are still required; rows remain `Unverified`. |
 
 ## Smallest missing test groups for M7 closure
@@ -216,7 +216,7 @@ payload-free, revision-specific evidence before the affected rows can leave
 | EC-005 | section 1 row 5: replacement authority leaks into reconnect | Required | Reconnect carries only prior session/fence proof; it cannot inherit takeover authority or replace a newer owner. | Reconnect carries only prior proof and cannot replace a newer owner: the composed production race proves exactly one atomic winner, the loser's terminal non-retryable owner-busy outcome with no reconnect storm, a successor on a distinct relay, session and boot at a strictly higher epoch above the 2^53 boundary, and a compare-release with the superseded token refused without disturbing the successor (93cc2fe); the owner-lease gate refuses the stale release again after a successor claims (3c5c35b); and a stale-generation or reused ticket cannot attach, with exactly one attachment winning under concurrent presentation (e971841). Recorded boundary: an old-versus-new boot-identifier reconnect race is not separately exercised. | Verified local | 2026-09-12T03:52:30+10:00 |
 | EC-006 | section 1 row 6: gateway-owned routes tunnel into the application | Required | Public control, health, membership, and diagnostics routes cannot be selected as device service exports; only allowlisted service IDs cross the tunnel. | Native1312 public admission rejects gateway/control/health/service-route substitutions before additional application dispatch; only registered service IDs cross the selected route. Logs `/tmp/agent-tunnel-continuation-native-1312-verify-m7-<gate>.log`; see current native checkpoint in m7-verification.md. | Verified local | 2026-09-10T13:30:17+10:00 |
 | EC-007 | section 1 row 7: forged or leaked platform identity headers | Required | Internal identity derives from authenticated mTLS/envelope/catalog facts; caller headers are ignored and are never forwarded to an adapter. | Native41 real three-relay admission passes22.76s at2026-09-11T00:14:56+10:00. Authenticated WSS and HTTPS forged-header probes cover both remote and owner-local paths, small/empty/maximum/repeated bodies, exact dispatch8, and cross-scope rejection before dispatch. Internal forwarding builds identity from verified mTLS/envelope/catalog fields rather than caller headers. Payload-free diagnostics and joined cleanup are asserted. Log `/tmp/agent-tunnel-continuation-native-integrated41-verify-m7-admission.log`. | Verified local | 2026-09-11T00:34:15+10:00 |
-| EC-008 | section 1 row 8: OAuth/session/refresh mismatch | Analogous | Consumer credentials are independently validated at ingress and owner; expiry/revocation cannot be extended by rotation or peer cache. | Analogous scope. Consumer credentials validated independently at ingress and owner: the ingress returns exact `401 UNAUTHORIZED`/`not_dispatched` at expiry while the owner marks the stream `AUTHORIZATION_EXPIRED` with zero dispatch delta (dd509cc), and raw bearer credentials are revalidated at the owner before the upgrade (M7-C10). Expiry not extended by rotation or peer cache: expiry lands inside an active rotation attempt and the rotation completes without extending it; JWT validation pins the approved algorithms and requires exp, iss, sub and aud with configuration-time key bounds (f87034f). Revocation: the M7-C14 reason codes are unit scope and the M1 acceptance exercises live revocation, but revocation is not exercised inside a rotation attempt; recorded boundary. | Verified local | 2026-09-12T03:52:30+10:00 |
+| EC-008 | section 1 row 8: OAuth/session/refresh mismatch | Analogous | Ingress verifies the credential. The owner independently checks the authenticated caller context against its route and catalog policy. Rotation and peer caches cannot extend authority. | Repeat [M7-C10](m7-task-tests.md#m7-c10), M7 credential expiry during rotation, live grant withdrawal and [remote-owner refusal and credential exclusion](tasks.md#deployment-identity-extensions). | Unverified | — |
 | EC-009 | section 1 row 9: same-origin browser CSP blocks connection | N/A with boundary | Browser CSP is outside the Rust core; the Agent Tunnel boundary still requires advertised WSS/service endpoints to be explicit and failure to be typed, never silently retried elsewhere. | Recorded as the excluded browser boundary with positive evidence rather than a claimed browser test: the fail-closed gate enumerates five advertised public routes and six typed-excluded routes with zero dispatch delta, so an unadvertised surface fails typed rather than silently retrying elsewhere, and unserved methods on known routes return `405 METHOD_NOT_ALLOWED`/`not_dispatched`. Integrated as efa38a1, bf4c98f. | Verified local | 2026-09-12T01:52:10+10:00 |
 
 ### Source section 2: startup, runtime readiness, and Redis failure
@@ -307,7 +307,7 @@ payload-free, revision-specific evidence before the affected rows can leave
 |---|---|---|---|---|---|---|
 | EC-062 | section 8 row 1: direct database URL/token fallback | Analogous | Any privileged adapter RPC must use the existing mTLS peer transport and complete owner/assignment/epoch binding; no direct URL, token, or second authority. No SQLite is added. | Current real-H3 synthetic boundary rejects DirectUrl, BearerToken and SecondAuthority. Actual relay unsupported-database-config test passes1/1; workspace/relay/harness manifests and lockfile contain no SQLite/SQLx dependency. Logs `/tmp/agent-tunnel-continuation-1052-{rpc,forbidden-config}.log`; synthetic analogue only. | Verified local | 2026-09-10T10:50:38+10:00 |
 | EC-063 | section 8 row 2: wrong peer role, source, assignment, or epoch | Analogous | Receiver validates allowlisted operation, authenticated source role, tenant/device/service, assignment, body bound, and complete owner epoch before manager dispatch. | Current real-H3 synthetic manager matrix rejects forged tenant, device, service, source/role, assignment, owner boot/epoch and route before an additional manager dispatch; bounded body rejection also passes. Valid baseline counters remain unchanged on every mismatch. Logs `/tmp/agent-tunnel-continuation-1052-{rpc,forbidden-config}.log`; synthetic analogue only. | Verified local | 2026-09-10T10:50:38+10:00 |
-| EC-064 | section 8 row 3: privileged RPC shares peer connection with customer relay | Analogous | Shared transport/pool may be reused only after independent route/lease/pin validation; customer stream IDs and privileged operation IDs cannot cross-contaminate. | Current real-H3 one-connection pool supports customer/privileged colliding IDs with independent namespaces; signed lease/owner/key-ID transitions reject stale dispatch while the admitted customer remains isolated. Same-SPKI key-ID transition proves metadata/binding behavior, not a new certificate handshake. Logs `/tmp/agent-tunnel-continuation-1052-{rpc,forbidden-config}.log`; synthetic analogue only. | Verified local | 2026-09-10T10:50:38+10:00 |
+| EC-064 | section 8 row 3: privileged RPC shares peer connection with customer relay | Analogous | Shared transport/pool may be reused only after independent route/lease/pin validation; customer stream IDs and privileged operation IDs cannot cross-contaminate. | Repeat the real H3 [M7-I11](m7-task-tests.md#m7-i11) shared-pool tests with a v2 verified customer identity. Check issuer and subject mismatches, colliding identifiers, stale owners and signed lease and key transitions. | Unverified | — |
 | EC-065 | section 8 row 4: peer disconnects after a partial privileged response | Analogous | A partial response cannot be treated as a successful append/ack or as proof that the backend did nothing. Do not advance consumer-confirmed success or durable/adapter state from the partial transport result; the backend effect may already have happened, so return an explicit interrupted/unknown outcome, release bounded buffers, and never automatically retry. | Seven-test RPC suite passes the partial-response countermodel: real mTLS transport, effect possible with zero consumer-confirmed success, separate server finish/application terminal, bounded release, no retry. Synthetic privileged-adapter analogue only; see [continuation evidence](m7-verification.md). | Verified local | 2026-09-10T08:23:16+10:00 |
 | EC-066 | section 8 row 5: privileged mutation frozen, fenced, or uncertain | Analogous | Freeze, epoch mismatch, pending, poisoned, stopped, or fenced state returns retryable service-unavailable/unknown as appropriate; no client-visible false 400 and no replay. | Seven-test RPC suite passes frozen/fenced/pending/poisoned/stopped/uncertain manager admission states with zero unauthorized action and explicit execution certainty. Synthetic privileged-adapter analogue only; see [continuation evidence](m7-verification.md). | Verified local | 2026-09-10T08:23:16+10:00 |
 | EC-067 | section 8 row 6: worker/archive shutdown during active privileged request | Analogous | Retain task handles until completion, propagate request deadlines, join workers, and report archive/commit success only after verified receipt/coverage. | Seven-test RPC suite passes separate partial-worker deadline and active-worker shutdown barriers, retained handles, bounded cancel/join, no archive success or automatic replay. Synthetic privileged-adapter analogue only; see [continuation evidence](m7-verification.md). | Verified local | 2026-09-10T08:23:16+10:00 |
@@ -691,6 +691,46 @@ process-lifecycle, Redis-authority, adapter, or clean-artifact row. Until then,
 the M7 status remains in progress and the source inventory's incidents and open
 gates remain release blockers.
 
+## Deployment identity extensions
+
+[IDP-405, IDP-406 and IDP-408](tasks.md#deployment-identity-extensions)
+extend EC-001, EC-007 and EC-008 for opt-in ingress profiles. A proxy's
+connection identity, a service actor, a delegated user and an enrolled device
+have different jobs. A verified user still needs an active catalog binding,
+a current grant and the correct owner. No provider may change a stream's
+identity or extend its original expiry during forwarding or rotation.
+The opt-in profiles add coverage beyond the historical 98-row gate.
+[IDP-411](tasks.md#deployment-identity-extensions) covers an independent
+viewer TLS identity at the gateway. The relay still verifies the device
+challenge and the data ticket. Check the gateway's leaf and SNI on both
+sockets, replacement and reconnect. Reject an untrusted gateway, a missing
+or wrong viewer, an invalid device proof and a cross-origin candidate.
+[IDP-404-INT](tasks.md#deployment-identity-extensions) also changes the default
+peer envelope, so EC-008 must pass again with schema version 2.
+
+[IDP-412](tasks.md#deployment-identity-extensions) adds mounted HTTP
+exports beside health and device routes. Check the original path and
+selected policy before authorization. Only the configured device and
+service can execute the request. The origin must see the stripped path
+and accepted query and body, with no caller credentials or routing
+assertions. Verify that refused calls leave the origin counter unchanged,
+and that loss of the configured device prevents any alternate dispatch.
+
+[M7-C06-INT](m7-task-tests.md#m7-c06-int) adds a cleanup check to the
+EC-019 replacement fixture. A probe that receives no reply must report
+the failed handshake and release its endpoint within the same limit as
+one that exchanges traffic. The real relay still has to accept the new
+certificate and refuse the retired one.
+
+## Redis Cluster catalog partitions
+
+[CAT-409](tasks.md#redis-cluster-catalog-partitions) adds checks for
+FP-03, FP-05, EC-011, EC-012 and EC-014. Each partition must retain its
+own authority fence. A slot movement or promotion must neither reinitialize
+authority nor repeat a possibly committed mutation. Exercise grants,
+device tickets and ownership against multiple TLS primaries. These are
+new checks outside the original mapped gate.
+
 ## Completion history
 
 Append events chronologically with their verification/change time, stable case
@@ -995,12 +1035,94 @@ re-verification event times must match the row's `Completed at` timestamp.
 
 - 2026-12-30T05:30:00+10:00 — [MESH-CANCEL-01 and MESH-CANCEL-02](tasks.md) verify queued admission, staged transfer and flow-control cancellation on H2 and H3. The sibling and resource-reclamation witnesses supplement EC-051 and EC-052. [Joined cache cancellation](mesh-qualification.md#cache-cancellation-qualification-360).
 
+- 2026-12-30T10:19:58+10:00 — Added [IDP-405, IDP-406 and IDP-408](tasks.md#deployment-identity-extensions) as new scope for EC-001, EC-007 and EC-008. Authentication, tenant isolation, proxy evidence and expiry require new acceptance runs. No new verification claimed.
+
+- 2026-12-30T10:29:42+10:00 — Added [CAT-409](tasks.md#redis-cluster-catalog-partitions) for independent authority, failover and ambiguous writes on sharded Redis. Live tests pending.
+
+- 2026-12-30T12:49:20+10:00 — Added [IDP-404-INT](tasks.md#deployment-identity-extensions) for EC-001, EC-007 and EC-008. Exercise verified actor and delegation context across a real owner hop and ensure private proxy and caller headers cannot reach an exit. The prior OIDC-only results remain historical.
+
+- 2026-12-30T13:21:26+10:00 — Added [IDP-407-INT](tasks.md#deployment-identity-extensions) for exit reconnect through a credential-checking gateway. Verify independent device proof, fresh per-socket credentials and a usable replacement session.
+
+- 2026-12-30T13:35:00+10:00 — Added [IDP-403-INT](tasks.md#deployment-identity-extensions) for EC-007 and EC-008. Single-origin HTTP routing, source and host validation, per-socket proof, credential forwarding and readiness need joint verification on the integrated revision.
+
+- 2026-12-30T13:43:40+10:00 — Extended [IDP-403-INT, IDP-405](tasks.md#deployment-identity-extensions) and [CAT-409](tasks.md#redis-cluster-catalog-partitions) to cover a proof-bound exit and one-use service credential on a proxy origin backed by a TLS cluster partition. Added denial of a proposed data socket to IDP-407-INT.
+
+- 2026-12-30T13:56:32+10:00 — Tracked [CAT-409](tasks.md#redis-cluster-catalog-partitions) recovery after real M1 admission. Consumption leaves a spent replay record outside the live index. Exercise live, spent, malformed and independently expiring tickets. The protected proxy reconnect and direct CloudFront gates passed locally at `076ac9b50`.
+
+- 2026-12-30T14:08:51+10:00 — [CAT-409](tasks.md#redis-cluster-catalog-partitions) now checks ticket deadlines against the source primary's clock during recovery. Preserve the unspent index and retain short-lived spent hashes solely for replay refusal. Run the standalone and multi-primary gates.
+
+- 2026-12-30T15:14:58+10:00 — The [CAT-409](tasks.md#redis-cluster-catalog-partitions) application cases passed with prebuilt binaries at `5f43c3a8a` plus the new operator CLI assertions. Separate loopback TLS clusters on Redis 8.10.3 and Valkey 9.2.2 exercised slot movement, promotion, revoked credentials, consumed tickets, signed recovery and partition isolation. Integrated workspace and M7 checks remain open.
+
+- 2026-12-30T15:22:49+10:00 — Extend the [single-origin and gateway cases](tasks.md#deployment-identity-extensions) for EC-001, EC-007 and EC-008. A real exit CLI using a private broker file must refresh on data replacement while the same verified delegated user's stream remains usable. Verify the ticket still reaches the relay and exclude credentials from the catalog and diagnostics.
+
+- 2026-12-30T16:26:42+10:00 — For the [combined proxy and broker case](tasks.md#deployment-identity-extensions), the process built at `99dafc84a` plus explicit example rotation settings passed two echoes on one delegated WebSocket across broker renewal and data replacement. No new device session was created. Full M7 reruns remain open.
+
+- 2026-12-30T16:35:30+10:00 — The [caller and gateway process cases](tasks.md#deployment-identity-extensions) passed together on macOS at `99dafc84a` with the example at `901389c1e`. Both [stock partition cases](tasks.md#redis-cluster-catalog-partitions) passed on native TLS Redis and Valkey. The signed peer pool change from `a786da414` needs new remote-owner, readiness and production runs.
+
+- 2026-12-30T17:21:44+10:00 — At `9fca9db21` five [remote-owner checks](tasks.md#deployment-identity-extensions) passed on macOS. The HTTP and WebSocket requests each redeemed their credentials only at ingress. A stricter owner policy and a withdrawn grant prevented dispatch. Two local refusal classification cases still failed. Repeat EC-001, EC-007 and EC-008 with the full network checks after correction.
+
+- 2026-12-30T17:28:53+10:00 — Reopened EC-008 for [M7-C10](m7-task-tests.md#m7-c10) and [IDP-404-INT](tasks.md#deployment-identity-extensions). The prior 2026-09-12T03:52:30+10:00 completion covered credential expiry inside a rotation at `dd509cc`, the original raw bearer revalidation path, JWT checks at `f87034f` and M1 live revocation. Revocation inside a rotation was outside that evidence. Version 2 now carries verified caller context on all peer routes. Recheck owner admission, denial, expiry and revocation with that boundary.
+
+- 2026-12-30T17:32:11+10:00 — The relay engine rerun following `0b6f0fd8b` passed all 1,557 library cases for [IDP-404-INT](tasks.md#deployment-identity-extensions), including the remote owner. EC-008 remains open for the [three-relay and rotation cases](m7-task-tests.md#m7-c10).
+
+- 2026-12-30T17:46:01+10:00 — [IDP-407-INT and IDP-408](tasks.md#deployment-identity-extensions) add an EC-007 and EC-008 composition case. A synthetic edge consumes a per-socket credential, passes only viewer evidence and the normal upgrade fields to the next hop, and the relay still requires matching device proof. Live verification pending.
+
 - 2026-12-30T18:28:15+10:00 — EC-052 adjacent scope, [M7-C276](tasks.md). A rejected handshake waiting to be collected at planned shutdown could fail the listener before any stream was admitted. The [TCP regression](../crates/tunnel-transport/src/peer/tests.rs) reproduced the race and now checks the rejected probe separately from an established connection timeout. This adds coverage before admission and leaves the previously verified GOAWAY row and its completion time unchanged. The combined rerun remains open.
 - 2026-12-30T18:54:37+10:00 — EC-052 adjacent check, [M7-C276](tasks.md). With the Rust sources at `eb7edbdec`, all 51 carrier cases and eight additional rolling changes passed after the handshake fix. The [drain proofs](../formal/workspace/tunnel-transport/README.md#planned-listener-and-connection-drain) check transition order and diagnostic fields. Combined M7 acceptance remains open.
+- 2026-12-30T18:39:11+10:00 — On `7ef93c60c` the live three-relay [M7-C10](tasks.md) and expiry gates exercised verified caller admission, owner change before HTTP 101 and expiry during rotation. The two-hop [deployment checks](tasks.md#deployment-identity-extensions) passed with a fresh broker credential, viewer mTLS and matching protocol proof on replacement. EC-008 remains open for the integrated credential exclusion and full M7 checks.
+
+- 2026-12-30T19:15:05+10:00 — At `7ef93c60c` [CAT-409](tasks.md#redis-cluster-catalog-partitions) passed both stock profiles and real slot transfer, failover and recovery on a six-node loopback TLS Redis 8.10.3 cluster. The independent Valkey and full M7 runs remain open.
+
 - 2026-12-30T19:19:45+10:00 — EC-052 adjacent check, [M7-C276](tasks.md). The listener and connection transition extraction at `34913b967` passed all 51 carrier, 54 other peer and two opt-in impairment cases. Full M7 and workspace runs remain pending.
 
+- 2026-12-30T19:24:46+10:00 — Reopened EC-064 for [M7-I11](m7-task-tests.md#m7-i11). The 2026-09-10T10:50:38+10:00 completion covered the one-connection H3 analogue, including colliding IDs and same-SPKI binding changes. At `7ef93c60c` both shared-pool cases failed before customer admission because the synthetic issuers differed. Preserve the owner comparison and repeat the suite with v2 context.
+
+- 2026-12-30T19:33:45+10:00 — At `759818025` all 12 [M7-I11](m7-task-tests.md#m7-i11) synthetic H3 cases passed, including two EC-064 caller mismatches refused before worker admission. The configuration rejection and full M7 rerun are outstanding.
+
+- 2026-12-30T20:15:28+10:00 — M7-C17-INT adds [synthetic replay coverage](m7-task-tests.md#m7-c17-int) for IN-11 and OG-08 after a send raced an early refusal on `600f9b172`. A reset or timeout no longer qualifies as a replay refusal. The historical incident and chaos scopes are unchanged.
+
+- 2026-12-30T21:20:10+10:00 — [EC-008 and EC-064](tasks.md#deployment-identity-extensions) have fresh component evidence on `c61855798` from the independent owner and expiry gates and all 12 shared H3 RPC tests. A stale v1 diagnostic marker assertion has been replaced by identity and permission exclusion checks on the verified context. Full checks remain open.
+
+- 2026-12-30T21:36:33+10:00 — New IDP-411 coverage for [viewer TLS and independent device proof](tasks.md#deployment-identity-extensions). Require origin isolation and preserved control and data admission across rotation and reconnect. The existing viewer-as-device and plain key-proof paths remain regression requirements.
+
+- 2026-12-30T21:59:46+10:00 — IDP-411 implementation on the `f27dff871` working tree passed the initial direct and proxy scope case and four loopback gateway cases. The [additional identity checks](#deployment-identity-extensions) and full regression run remain open.
+
+- 2026-12-30T22:13:08+10:00 — IDP-411 and IDP-407-INT add startup and preflight coverage at the in-memory Node client boundary. The native Rust client exercises a real echo with the example read from another working directory. Run the Node and CLI scenarios before closing either row.
+
+- 2026-12-30T22:26:17+10:00 — IDP-411 passed seven live TLS cases with the shipped CLI and embedded key-proof relay on macOS, alongside ten local configuration, credential, origin and expiry checks. The wider M7 rerun remains open.
+
+- 2026-12-30T23:32:50+10:00 — [M6-C243-INT and CAT-409](tasks.md#redis-cluster-catalog-partitions) remain open on `db71fca58`. The integrated run passed 68 cases but the recovery canary refused before dispatch after a checkpoint timeout. [EC-008 and EC-064](#deployment-identity-extensions) require the later stages of the full suite.
+
+- 2026-12-30T23:57:38+10:00 — On `db71fca58`, the [viewer, key proof and verified caller processes](tasks.md#deployment-identity-extensions) passed, including delegated stream continuity after broker renewal. The [six-node Redis fixture](tasks.md#redis-cluster-catalog-partitions) also passed. These do not cover the pending owner gates for EC-008 and EC-064.
+
+- 2026-12-31T00:33:13+10:00 — On `db71fca58` the unchanged [three-relay recovery drill](tasks.md#redis-cluster-catalog-partitions) passed within the second M7 run. It preserved both revocations, rejected approval replay and released the old listeners. The remaining M7 checks are in progress.
+
+- 2026-12-31T00:42:53+10:00 — New scope for [M7-C06-INT](m7-task-tests.md#m7-c06-int) alongside EC-019. The configured replacement fixture must drain even when a peer does not acknowledge its first packet. The new regression reproduced the two-second timeout and passed with the relay's transport settings on the probe. The full M7 rerun is pending.
+
+- 2026-12-31T00:52:59+10:00 — At `e69f77d9a` both [multi-primary catalog runs](tasks.md#redis-cluster-catalog-partitions) passed on six local TLS nodes per engine. The [protected ingress checks](tasks.md#deployment-identity-extensions) passed for direct CloudFront and the two-hop CloudFront and RFC 9440 profiles. These checks supplement the full M7 run.
+
+- 2026-12-31T01:04:06+10:00 — The [external verifier example](caller-verification.md#test-a-verifier-in-another-language) adds wire-format coverage to [IDP-405 and IDP-406](tasks.md#deployment-identity-extensions). It uses placeholder values and the delegated echo route. TCP ingress and the private relay schema are unchanged.
+
+- 2026-12-31T02:11:54+10:00 — At `39b16b9ea` M7 passed 68 cases before the [three-relay recovery drill](tasks.md#redis-cluster-catalog-partitions) stopped. The temporary state file creation and write took 1,173 ms against a 1,000 ms watchdog for the whole checkpoint. No canary request reached a device after the timeout. The run remains failed and all remaining gates require a new run.
+
+- 2026-12-31T02:51:41+10:00 — At `39b16b9ea` an independent [recovery run](tasks.md#redis-cluster-catalog-partitions) passed with an older backup and new state. The revoked credential and grant were denied, a fresh session and the nonowner canary succeeded, the approval could not be reused, and both test containers were removed. This does not resolve the earlier intermittent checkpoint latency.
+
+- 2026-12-31T03:38:04+10:00 — [E1-33-INT](tasks.md#deployment-identity-extensions) tracks three late sockets during an integrated held-cut recovery test at `39b16b9ea`. Membership persistence also exceeded its deadline. Check CLI and embedded recovery with the original attempt and quiet-window bounds before accepting the full run.
+
+- 2026-12-31T03:50:22+10:00 — At `39b16b9ea` the CLI and embedded held cuts passed in a separate diagnostic group. The same CLI and harness bytes were used. No late sockets or persistence timeouts were observed. The next step could not launch after the managed harness was reclaimed. [M7-HARNESS-INT](tasks.md#deployment-identity-extensions) requires rediscovery before dispatch, without replaying failed cases.
+
+- 2026-12-31T08:47:33+10:00 — Added [IDP-412](tasks.md#deployment-identity-extensions) for the mounted HTTP boundary. The original 98-row evidence is dated independently.
+
+- 2026-12-31T09:16:44+10:00 — At `7e4023484`, both live authority fault cases and the [three-relay recovery drill](tasks.md#redis-cluster-catalog-partitions) passed in the full M7 invocation. The recovery case took 111.97 seconds and preserved the revocations, refused approval replay and removed its disposable Redis containers.
+
 - 2026-12-31T09:41:44+10:00 — [MESH-ADMISSION-01 and M7-C276](tasks.md) verified locally. All 92 stock gates passed across the original run and retries on identical production and M7 gate sources. A cold configured-relay startup timed out, then both configuration checks passed on retry. The stalled-consumer gate failed closed during a 3,171 ms persistence save and passed on retry with its original deadline. C11 captured eight runs and OG-02 completed all ten fault correlations. The locked workspace passed 6,858 tests with 447 ignored. Completed at 2026-12-31T09:41:44+10:00.
+
+- 2026-12-31T10:00:26+10:00 — [E1-33-INT and M7-HARNESS-INT](tasks.md#deployment-identity-extensions) first verified locally at `7e4023484`. All 92 M7 steps passed, including both held cuts and recovery from reclamation of the managed harness before step 65. This run predates the mounted HTTP change.
 
 - 2026-12-31T12:53:43+10:00 — EC-051 adjacent case, [M7-C277](tasks.md). A real forwarded HTTP request with spare connection permits exhausted its 250 ms setup budget during a silent HTTP/3 handshake. The HTTP/2 fallback waited for the fixed one-second stagger. The original wait bound held, but no fallback could start in time. Track the [additional carrier case](m7-task-tests.md#m7-i30) through the complete relay rerun.
 
 - 2026-12-31T13:13:39+10:00 — EC-051 adjacent checks for [M7-C277 and CRATE-16](tasks.md). The 250 ms carrier fallback passed 20 times, and all five carriers passed both refusal orders and planned shutdown in 20 paired runs. The [M7-I30 evidence](m7-task-tests.md#m7-i30) also covers live signed membership changes and blackholes. EC-051 keeps its existing scope and completion date. A complete M7 rerun is still required.
+
+- 2026-12-31T13:19:35+10:00 — Reopened [M7-HARNESS-INT](tasks.md#deployment-identity-extensions) after M7 step 47 at `43838a432` could launch the harness but not its reclaimed exit executable. The run passed steps 1–46, including the Redis recovery drill at 111.87 seconds. [IDP-412](tasks.md#deployment-identity-extensions) live mount tests passed separately. The remaining acceptance cases are pending.
+
+- 2026-12-31T13:57:11+10:00 — All 92 M7 steps passed on the `43838a432` Rust tree across the original run and its continuation. The continuation exercised both held-cut paths, Redis partition recovery, and all ten OG-02 rows with checksummed workspace binaries and fresh Redis. This is evidence for the [deployment extensions](tasks.md#deployment-identity-extensions) before merging the independent E1-105 host API changes.

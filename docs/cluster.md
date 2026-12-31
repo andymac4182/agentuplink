@@ -32,11 +32,11 @@ The current M1 Redis layout keeps owner fields and their expiry in durable devic
   compatibility profile and does not weaken direct device or peer admission.
 - Each relay additionally exposes a private listener for the other relays, with mutual TLS. It takes HTTP/3 over QUIC by default, and HTTP/2 or HTTP/1.1 over TCP where a deployment [configures them](relay-mesh-http.md). It is a separate transport adapter; do not assume Axum's ordinary server listener supplies it.
 - The single authoritative Redis deployment is the only shared storage authority. Its durable catalog namespace stores tenants, memberships, identities, grants, device certificate registrations and revocation versions; separate ephemeral namespaces store signed-directory cache state, presence, owner leases and one-use tickets. Redis never carries private keys, file contents, screenshots, MCP/ACP bodies, or tunnel replay buffers.
-- Relay serving configuration must use an authenticated `rediss://` Redis URL. For a managed service, use the writable primary DNS endpoint with cluster mode disabled (and database 0 where required); `clustercfg`, serverless and read-only ElastiCache endpoints are rejected. The low-level catalog API remains transport-agnostic only so the disposable local test harness can use loopback plaintext Redis; `redis://` is rejected at the `tunnel-relay serve` configuration boundary and is not a production profile.
+- Relay serving configuration must use an authenticated `rediss://` Redis URL. The default standalone profile uses a writable primary DNS endpoint with cluster mode disabled (and database 0 where required); `clustercfg`, serverless and read-only ElastiCache endpoints are rejected there. The explicit `[redis_cluster]` partition profile for catalog sharding is in [redis-cluster.md](redis-cluster.md). It does not change owner fencing or prove consensus across Redis failover. The low-level catalog API remains transport-agnostic only so the disposable local Redis harness can use loopback plaintext; `redis://` is not a production relay profile.
 - Durable catalog records have no lease TTL and remain independent of deployment incarnation. Ephemeral ownership/presence/ticket records are TTL-bound and incarnation-scoped. There is no second shared storage service or per-node local catalog dependency in the supported profile.
 - One relay owns a device connection epoch. Public ingress forwards echo, HTTP services, 9P sessions and device sockets directly to that owner over the relays' private transport. The owner alone pairs control/data attachments, admits streams, and coordinates rotation.
 - Multiple relays, users, devices, and consumers are an initial product requirement. A single relay is a development configuration using the same interfaces.
-- Initially support one authoritative Redis primary without automatic promotion. Relay failure is recoverable through fresh device sessions; transparent coordination-store failover is a separate safety gate.
+- In the standalone profile, support one authoritative Redis primary without automatic promotion. The Redis Cluster catalog profile supports operator-selected slot partitions, while any uncertain catalog/run identity still requires fail-closed operator recovery. Relay failure is recoverable through fresh device sessions; Redis replication does not prove strongly consistent failover.
 - Cluster membership is operator authority. Device enrollment and user/service authorization are separate authorities; a relay certificate cannot enroll a device or substitute for a consumer grant.
 
 In an end-user deployment, the Redis primary, relay/authority and any public
@@ -419,6 +419,18 @@ HTTP/3 requests use reliable QUIC streams. Request and response bodies carry bou
 | `POST /internal/v1/streams` | Forward echo, HTTP services and [9P sessions](crate-data-flow.md#9p-forwarding) to the owner. |
 | `POST /internal/v1/operations/status` | Reserved for scoped outcome lookup. The [current handler](../crates/tunnel-relay-engine/src/http.rs#L4012) returns an empty `200`. It cannot confirm the outcome of a dispatched operation. |
 
+All private requests use envelope schema version 2. The bounded caller
+context on `ConsumerStreams` contains the provider-verified actor, optional delegated user,
+effective permissions and expiry, bound to the exact owner token. It contains
+no public bearer or user-context credential. The owner checks both its
+`PeerForwarded` policy and the original public route policy, then repeats the
+current identity-to-membership, tenant, scope, grant and owner checks before
+allocating the stream. A mismatched or expired context fails before the owner
+reads consumer bytes. Version 1 consumer envelopes carried a raw bearer.
+The schema check applies to all internal routes. Drain and update the peer
+group together, including device-only ingress relays. The public device
+protocol is unchanged.
+
 For `fs:connect`, the envelope carries the ASCII bytes `9P/1` followed by the
 unsigned 64-bit grant revision in network byte order. The owner must return
 `200` and exactly one `x-agent-tunnel-stream-profile: 9P/1` header. The ingress
@@ -465,7 +477,14 @@ Without the header, as from an older ingress, the owner says
 
 These are transport bridge routes, not arbitrary HTTP proxies. The request envelope has a version, request ID, source node/boot identity, destination owner token, tenant/device/service scope, principal and grant version, deadline, remaining hop count, and adapter metadata. Derive source identity from mTLS and compare it to the envelope. Reject a requested destination different from this authenticated owner.
 
-The owner rechecks the durable authorization/grant snapshot and local owner state; mTLS authenticates the forwarding server, not the originating user. In the initial token-based consumer profile, forward the independently verifiable consumer access token only to the owner over mTLS; the owner validates issuer, gateway audience, expiry, and requested scope itself. A future browser-session profile must define its verifiable internal delegation separately. Never forward that consumer credential to the device. Only allowlisted request/response headers and content types cross service bridges; strip hop-by-hop, caller-forged internal, and upstream credential headers.
+The ingress verifies the original credential. Peer mTLS authenticates the
+forwarding relay. The owner checks the [verified caller](caller-auth.md#remote-owners-and-credential-handling)
+against its own route policy and current catalog, including the exact tenant,
+device, service, operation, grant and local owner state. A new caller provider
+must use the same bounded context. Never put bearer or delegation credentials
+in peer metadata, diagnostic records or the device protocol. The HTTP bridge
+accepts separate [application authorization](http-proxy.md) only through the
+service's explicit forwarding contract.
 
 When public device mTLS terminates at an ingress different from the owner, forward an integrity-protected `DeviceAuthenticationContext` bound to that specific peer request: validated certificate identity, serial, SPKI digest, validity, ingress node, destination owner, and short expiry. The owner checks catalog authorization and ticket/key matching again. This delegates TLS identity verification to an authorized relay; it does not claim that the device's TLS handshake reached the owner end to end.
 
@@ -590,7 +609,27 @@ new request let through and its open streams ended with their permission.
 
 ## Atomic leases and device fencing
 
-Use a Redis key hash tag derived from the canonical tenant/device scope for every key participating in an ownership script. Planned keys are `at:{scope}:owner`, `at:{scope}:epoch`, and bounded ticket nonce records. Include deployment incarnation in these ephemeral coordination keys; durable catalog keys must not be incarnation-namespaced. The relay liveness beacon, `coord:beacon:{incarnation}:{node}`, is one more such ephemeral, incarnation-scoped key; it takes part in no ownership script and grants nothing. The node boot fence, `coord:fence:{incarnation}:{node}`, is another; every owner script reads it ("Node boot fence" below). Never trust a raw consumer-provided key fragment. The initial profile uses one authoritative Redis primary; Redis Cluster topology and automatic promotion are not supported authority paths. Redis hash tags are retained only for a future explicitly redesigned deployment. [Redis Cluster key placement](https://redis.io/docs/latest/operate/oss_and_stack/reference/cluster-spec/#hash-tags)
+Each ownership script reads records for the device, its credentials and
+the catalog authority. These keys must share one atomic boundary. The
+standalone profile uses one primary. The [Redis Cluster profile](redis-cluster.md)
+puts the entire configured realm in one slot using the
+[`{namespace:partition}` hash tag](https://redis.io/docs/latest/operate/oss_and_stack/reference/cluster-spec/#hash-tags).
+Independent realms can use different slots. Neither a request nor a device
+chooses the tag. A primary change requires the signed recovery procedure.
+
+Under the catalog prefix, `coord:epoch:<tenant>:<device>` is durable.
+`coord:owner:<incarnation>:<tenant>:<device>`, attachment tickets and their
+per-device index expire. The relay beacon and node boot fence also carry the
+incarnation and an expiry. The beacon reports liveness. Owner scripts check
+the boot fence before accepting writes from a relay process.
+
+The ticket index contains only outstanding digests and their deadlines.
+Issuing a shorter ticket keeps the index alive through the longest deadline.
+Consumption removes the digest and retains a spent record until its original
+expiry. Recovery checks each live digest against the matching ticket deadline
+and rejects an indexed spent record. Redis can expire an individual hash before
+the next issue prunes its index entry. Recovery accepts such a missing hash
+only when its recorded deadline has already passed on that primary.
 
 Acquire, renew, compare-release, and ticket consumption are small atomic Lua scripts or Redis Functions with bounded work. Never implement a check-then-set across client round trips. An acquire observes an absent owner, increments a retained epoch counter, and installs the complete owner token and expiry. A reconnect to an existing owner follows explicit session replacement authorization; another process cannot simply overwrite its lease.
 

@@ -28,6 +28,9 @@ pub const EXIT_NODE_GROUP_ID: &str = "x-exit-node-group-id";
 /// it into Authorization. Never include this field in `REQUEST_HEADERS`.
 pub const WORKLOAD_AUTHORIZATION: &str = "x-authorization";
 
+/// A pass-through exit sets this on its own synthetic service failure.
+pub const PASSED_ERROR: &str = "agent-uplink-error";
+
 /// Permit one scheme and a single token68 credential. Do not interpret
 /// the token here. The destination is responsible for authenticating it.
 pub fn valid_workload_authorization(value: &str) -> bool {
@@ -162,7 +165,7 @@ impl Options {
         let (request, response) = (&mut profile.request, &mut profile.response);
         if self.pass_through {
             request.pass_through();
-            response.headers.pass_through();
+            response.headers.pass_response_through();
             request.set_body_limit(crate::MAX_BODY_LIMIT);
             response.set_body_limit(crate::MAX_BODY_LIMIT);
         }

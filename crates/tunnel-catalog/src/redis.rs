@@ -22,6 +22,7 @@ mod batch;
 #[cfg(test)]
 mod carriers;
 mod catalog_impl;
+mod cluster_routing;
 mod connect;
 mod connector;
 mod crud;
@@ -51,6 +52,7 @@ mod witness;
 #[cfg(test)]
 use crate::error::{CatalogConnectionError, CatalogConnectionStage};
 pub use addresses::{AddressAccess, AddressAddition, MAX_ADDRESS_NAME, PublicAddress};
+pub use cluster_routing::RedisClusterConfig;
 pub(crate) use connect::connection_config;
 pub use connect::{RedisRunRebind, RedisTlsOptions, RedisTransport};
 #[cfg(test)]
@@ -269,19 +271,26 @@ const MAX_REDIS_TLS_PEM_BYTES: usize = 1024 * 1024;
 /// this type deliberately uses plain multiplexed connections and does not
 /// enable redis-rs' reconnecting `ConnectionManager`. A connection error is
 /// surfaced to the caller that observed it and authorization/ownership fail
-/// closed; no command is ever replayed. Each lane re-establishes a lost
-/// connection only for a later command, and only to a primary whose `run_id`
-/// is the one the catalog is bound to, or a new run the namespace itself
-/// allows (see `lane.rs`, task row M6-C65); a Redis that came back empty or
-/// from an older snapshot remains a fail-closed recovery event. The explicit
-/// partition constructors accept a caller-selected TLS primary and use
-/// [`redis_partition_prefix`] for a single-slot namespace; they do not perform
-/// topology discovery or automatic promotion.
+/// closed; the failed command is never replayed. Each lane reconnects only
+/// for a later command. Standalone Redis may explicitly adopt an allowed new
+/// process run; Redis Cluster remains bound to its primary node ID, slot
+/// config epoch and process run ID, and requires approval-gated recovery when
+/// that identity changes. Redis that comes back empty or from an older
+/// snapshot remains a fail-closed recovery event. The explicit
+/// single-shard partition constructors accept a caller-selected TLS primary
+/// and use [`redis_partition_prefix`] for one hash-tagged namespace; they do
+/// not perform topology discovery or automatic promotion.
+/// [`RedisCatalog::connect_cluster_staged`] is a separate opt-in path that
+/// discovers the primary for one configured cluster slot and requires
+/// approval-gated recovery when that authority identity changes.
 #[derive(Clone)]
 pub struct RedisCatalog {
     client: redis::Client,
     /// Opens a lane's connections with redis-rs.
     connector: Connector,
+    /// Present only for explicit partitioned Redis Cluster mode. Recovery
+    /// uses this router too; it never falls back to the configuration seed.
+    cluster_router: Option<Arc<cluster_routing::ClusterConnector>>,
     /// The same with `redis-transport`, or why it can't.
     transport: Result<Connector, CatalogError>,
     connection: Arc<AuthorityLane>,
@@ -303,6 +312,10 @@ pub struct RedisCatalog {
     owner_connections: Arc<Vec<AuthorityLane>>,
     renewals: renewals::Renewals,
     namespace: String,
+    /// Standalone recovery is namespace-scoped. Cluster recovery scopes
+    /// approvals to `namespace:partition` so sibling partitions cannot share
+    /// an operator approval.
+    recovery_scope: String,
     prefix: String,
     /// The loss generation and Redis run binding every lane shares.
     lane_group: Arc<LaneGroup>,
@@ -329,6 +342,36 @@ impl std::fmt::Debug for RedisCatalog {
 impl RedisCatalog {
     pub fn namespace(&self) -> &str {
         &self.namespace
+    }
+
+    /// Scope to use for external recovery approvals. In Redis Cluster mode
+    /// this is `redis_namespace:partition`; in standalone mode it equals the
+    /// Redis namespace.
+    pub fn recovery_scope(&self) -> &str {
+        &self.recovery_scope
+    }
+
+    /// Explicit cluster partition selected for this catalog, if enabled.
+    pub fn partition(&self) -> Option<&str> {
+        self.cluster_router
+            .as_ref()
+            .map(|router| router.partition())
+    }
+
+    pub(super) fn validate_cluster_keys(&self, keys: &[String]) -> Result<(), CatalogError> {
+        let Some(router) = &self.cluster_router else {
+            return Ok(());
+        };
+        if keys.is_empty()
+            || keys
+                .iter()
+                .any(|key| cluster_routing::hash_slot(key.as_bytes()) != router.slot())
+        {
+            return Err(CatalogError::InvalidInput(
+                "Redis Cluster catalog keys must use the selected partition slot",
+            ));
+        }
+        Ok(())
     }
 
     pub fn deployment_incarnation(&self) -> Option<&str> {

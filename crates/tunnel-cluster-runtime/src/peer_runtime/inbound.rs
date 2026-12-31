@@ -60,7 +60,7 @@ impl InboundPeerRequest {
     }
 
     /// Return the decoded request envelope.  The owner must still revalidate
-    /// its destination, grant, and consumer JWT before dispatch.
+    /// its destination, grant, and verified caller context before dispatch.
     #[must_use]
     pub fn envelope(&self) -> &RequestEnvelope {
         &self.envelope

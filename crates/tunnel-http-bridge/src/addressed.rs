@@ -7,7 +7,29 @@ use tokio_util::sync::CancellationToken;
 /// The header in which a device says that it answers in the place of a service
 /// it cannot reach.  Only for services that pass answers through, whose own
 /// answers never have it.
-pub const PASSED_ERROR: &str = "agent-uplink-error";
+pub use tunnel_http_forward::proxy::PASSED_ERROR;
+
+/// In-process routing facts from an HTTPS edge, independent of the headers
+/// it received. Only an addressed pass-through service may receive these.
+/// They never participate in caller authentication or tenant selection.
+#[derive(Clone)]
+pub struct ForwardedOrigin {
+    /// The transport address the edge established for this request.
+    pub client: std::net::IpAddr,
+    /// The host selected by the edge's routing table.
+    pub host: http::HeaderValue,
+}
+
+impl ForwardedOrigin {
+    /// Replace the routing fields with the values established by the edge.
+    pub fn write_headers(&self, headers: &mut http::HeaderMap) {
+        if let Ok(address) = http::HeaderValue::try_from(self.client.to_canonical().to_string()) {
+            headers.insert("x-forwarded-for", address);
+        }
+        headers.insert("x-forwarded-proto", http::HeaderValue::from_static("https"));
+        headers.insert("x-forwarded-host", self.host.clone());
+    }
+}
 
 /// Which other relays take such a request.
 pub trait Relays: Send + Sync {

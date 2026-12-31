@@ -19,7 +19,7 @@ use tokio_tungstenite::{
     Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config,
     tungstenite::{Message, client::IntoClientRequest, http::HeaderValue},
 };
-use tunnel_catalog::{Catalog, CatalogFixture, CredentialRecord, FixtureDevice, RedisCatalog};
+use tunnel_catalog::{Catalog, CatalogFixture, CredentialRecord, FixtureDevice};
 use tunnel_protocol::{
     AuthorizationChallenge, ControlMessage, DataReady, Frame, FrameKind, Hello, Opened,
     ServiceAdvertisement, Welcome, decode_control, encode_control,
@@ -583,9 +583,8 @@ async fn verify_unmapped_certificate(
 
 async fn revoke_credential(harness: &RunningHarness, device: &AdmissionDevice) -> Result<()> {
     let fingerprint = device.certificate.spki_fingerprint_sha256()?;
-    let catalog = RedisCatalog::connect(harness.redis.redis_url(), harness.redis.namespace())
-        .await
-        .map_err(|error| HarnessError::Redis(format!("connecting admission catalog: {error}")))?;
+    // Revoke in the exact TLS authority and partition used by the relay.
+    let catalog = harness.production_catalog()?;
     let credential = catalog
         .resolve_credential(&fingerprint, Utc::now())
         .await

@@ -14,10 +14,10 @@ use std::{
 use chrono::{DateTime, TimeZone, Utc};
 use http::{Request, Response, StatusCode};
 use tokio::sync::{mpsc, oneshot};
-use tunnel_catalog::OwnerToken;
+use tunnel_catalog::{OwnerToken, VerifiedCallerContext as VerifiedCaller};
 use tunnel_cluster::{
     envelope::{
-        Destination, DeviceAuthenticationContext, ForwardedConsumerBearer, IngressRequestBinding,
+        Destination, DeviceAuthenticationContext, ForwardedCallerContext, IngressRequestBinding,
         InternalRoute, PeerIdentity, VerifiedDeviceCertificate,
     },
     membership::VerifiedPeerBinding,
@@ -1213,18 +1213,17 @@ pub fn device_authentication_context(
     })
 }
 
-/// Construct the consumer bearer carried to the owner.  The owner must run
-/// its own OIDC and catalog validation; this helper only binds the opaque
-/// bearer to the exact owner token.
-pub fn forwarded_consumer_bearer(
-    bearer: &str,
+/// Construct the provider-verified caller context carried to the owner. The
+/// owner repeats current catalog membership, tenant, scope and grant checks.
+pub fn forwarded_caller_context(
+    caller: VerifiedCaller,
     owner: OwnerToken,
-) -> Result<ForwardedConsumerBearer, PeerRuntimeError> {
-    if tunnel_catalog::is_request_credential(bearer) {
+) -> Result<ForwardedCallerContext, PeerRuntimeError> {
+    if tunnel_catalog::has_request_credentials() {
         return Err(PeerRuntimeError::Membership(
             "request-local caller requires a local owner".into(),
         ));
     }
-    ForwardedConsumerBearer::new(bearer, owner)
+    ForwardedCallerContext::new(caller, owner)
         .map_err(|error| PeerRuntimeError::Membership(error.to_string()))
 }

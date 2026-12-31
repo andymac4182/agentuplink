@@ -7,6 +7,7 @@
 
 pub use tunnel_authority_core::clock;
 mod caller;
+mod caller_compat;
 mod cluster;
 mod error;
 mod memory;
@@ -16,7 +17,15 @@ mod redis;
 mod types;
 
 pub use caller::{
-    CallerAuthenticator, CallerVerifier, RequestCredentials, VerifiedCaller, is_request_credential,
+    CallerAuth, CallerAuthError, CallerAuthLimits, CallerAuthPolicy, CallerCredentialRules,
+    CallerCredentialSource, CallerCredentials, CallerIdentityProvider, CallerProviderMetadata,
+    CallerRequestContext, CallerRoute, CallerVerificationError, CallerVerificationFuture,
+    CallerVerificationRequest, CredentialRequirement, DelegationPolicy,
+    MAX_CALLER_CREDENTIAL_BYTES, TrustedCallerContext, UpgradeRequirement,
+};
+pub use caller_compat::{
+    CallerAuthenticator, CallerVerifier, RequestCredentials, VerifiedCaller, has_request_credentials,
+    is_request_credential,
 };
 pub use cluster::{attachment_locator_matches, ticket_digest};
 pub use error::{
@@ -35,10 +44,15 @@ pub use recovery::{
 pub use redis::{
     AddressAccess, AddressAddition, DurableCatalogObservation, LANE_CONNECTIONS, MAX_ADDRESS_NAME,
     MAX_REDIS_NAMESPACE_BYTES, PublicAddress, REDIS_OPERATION_TIMEOUT, RedisCatalog,
-    RedisLaneCarrier, RedisLaneDiagnostics, RedisMembershipPublisher, RedisRunRebind,
-    RedisTlsOptions, RedisTransport, RedisTransportDiagnostics, RestartWitness,
+    RedisClusterConfig, RedisLaneCarrier, RedisLaneDiagnostics, RedisMembershipPublisher,
+    RedisRunRebind, RedisTlsOptions, RedisTransport, RedisTransportDiagnostics, RestartWitness,
     redis_partition_prefix, validate_device_addition, validate_redis_namespace,
     validate_service_addition, validate_user_addition,
+};
+pub use tunnel_authority_core::{
+    CallerContextError, CallerKind, CallerPrincipal, MAX_CALLER_ISSUER_NAMESPACES,
+    MAX_CALLER_PERMISSION_BYTES, MAX_CALLER_PERMISSIONS, VerifiedCaller as VerifiedCallerContext,
+    VerifiedTransportIdentity,
 };
 pub use types::{
     AttachmentPurpose, AttachmentTicket, AttachmentTicketBinding, AttachmentTicketConsumeRequest,

@@ -22,12 +22,12 @@ delegation. Reject unknown keys and ambiguous or partial credentials. Return
 authentication. It does not put provider results in the OIDC token cache.
 Never print the token, attach it to tracing fields or forward it to a workload.
 
-For cross-relay routing, configure the owner's relay verifier for the same
-trust domain. The peer protocol conveys the original bearer over the
-authenticated peer connection. The owner independently verifies it and reads
-the catalog. A mount-specific verifier is local to its ingress. It cannot
-tell a remote owner to accept a token the owner does not trust. Reserve
-`local-request-v1.` for the relay's private request handles.
+For cross-relay routing, configure the owner's relay policy for the same
+trust domain. The authenticated peer carries the [verified caller context](caller-auth.md#remote-owners-and-credential-handling)
+to the owner. The owner independently checks that context against its policy,
+the current catalog membership and the service grant. A mount-specific
+verifier runs at its ingress. Reserve `local-request-v1.` for the relay's
+private request handles.
 
 ## Verified request context
 

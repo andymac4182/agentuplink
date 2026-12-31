@@ -166,6 +166,7 @@ async fn run_phase(phase: Phase) -> Result<()> {
         response_body_bytes: None,
         deadline_seconds: Some(60),
         public_url: None,
+        mounts: Vec::new(),
     }
     .exports();
     let exports = match exports {

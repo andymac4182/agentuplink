@@ -860,16 +860,68 @@ impl RunBinding {
     }
 }
 
+/// A staged cluster connection can observe recovery state before approval.
+/// It cannot authorize a user or change records under a previous authority.
+#[derive(PartialEq, Eq)]
+struct ClusterFence {
+    incarnation_key: String,
+    run_key: String,
+    incarnation: String,
+}
+
 /// Transport-loss signal and run binding shared by every lane of one catalog.
 #[derive(Default)]
 pub(super) struct LaneGroup {
     loss_generation: AtomicU64,
     binding: RunBinding,
     went_back: watch::Sender<u64>,
+    cluster_slot: Option<u16>,
+    cluster_fence: OnceLock<ClusterFence>,
     returned_to_redis_rs: AtomicU64,
 }
 
 impl LaneGroup {
+    pub(super) fn for_cluster_slot(cluster_slot: Option<u16>) -> Self {
+        Self {
+            cluster_slot,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn configure_cluster_fence(
+        &self,
+        incarnation_key: String,
+        run_key: String,
+        incarnation: &str,
+    ) -> Result<(), CatalogError> {
+        let fence = ClusterFence {
+            incarnation_key,
+            run_key,
+            incarnation: incarnation.to_owned(),
+        };
+        if let Err(attempted) = self.cluster_fence.set(fence)
+            && self.cluster_fence.get() != Some(&attempted)
+        {
+            return Err(CatalogError::Conflict(
+                "Redis Cluster authority configuration",
+            ));
+        }
+        Ok(())
+    }
+
+    fn fence(&self, source: &str) -> Result<Option<&ClusterFence>, CatalogError> {
+        if self.cluster_slot.is_none()
+            || source == super::SCRIPT_ACTIVATE_FIRST_INCARNATION
+            || source == super::SCRIPT_ENSURE_INCARNATION
+        {
+            return Ok(None);
+        }
+        self.cluster_fence
+            .get()
+            .map(Some)
+            .ok_or(CatalogError::Conflict("Redis Cluster incarnation required"))
+    }
+
     /// How often a lane went back to redis-rs by itself.
     pub(super) fn went_back(&self) -> watch::Receiver<u64> {
         self.went_back.subscribe()
@@ -881,6 +933,32 @@ impl LaneGroup {
 
     pub(super) fn binding(&self) -> &RunBinding {
         &self.binding
+    }
+
+    fn validate_cluster_script_keys(&self, keys: &[String]) -> Result<(), CatalogError> {
+        let Some(expected_slot) = self.cluster_slot else {
+            return Ok(());
+        };
+        if keys.is_empty()
+            || keys
+                .iter()
+                .any(|key| super::cluster_routing::hash_slot(key.as_bytes()) != expected_slot)
+        {
+            return Err(CatalogError::InvalidInput(
+                "Redis Cluster catalog keys must use the selected partition slot",
+            ));
+        }
+        Ok(())
+    }
+
+    fn cluster_redirect(&self, error: &RedisError) -> bool {
+        // MOVED/ASK is a definite reply that this cluster lane cannot serve
+        // from its current slot owner. Retire only that cluster lane so its
+        // next command can re-discover; leave standalone lanes unchanged.
+        self.cluster_slot.is_some()
+            && error
+                .code()
+                .is_some_and(|code| matches!(code, "MOVED" | "ASK"))
     }
 }
 
@@ -1110,7 +1188,8 @@ struct LaneActor {
 
 fn connector_carrier(connector: &Connector) -> super::RedisLaneCarrier {
     match connector {
-        Connector::RedisRs(_) => super::RedisLaneCarrier::RedisRs,
+        // Cluster discovery selects a primary for a redis-rs connection.
+        Connector::RedisRs(_) | Connector::Cluster(_) => super::RedisLaneCarrier::RedisRs,
         Connector::Transport(_) => super::RedisLaneCarrier::RedisTransport,
     }
 }
@@ -1587,16 +1666,27 @@ impl AuthorityLane {
         args: &[String],
         owner_write: bool,
     ) -> Result<T, CatalogError> {
-        let dispatched = if owner_write {
+        self.group.validate_cluster_script_keys(keys)?;
+        let fence = self.group.fence(script)?;
+        let cluster_mutation = self.group.cluster_slot.is_some()
+            && matches!(
+                script,
+                super::SCRIPT_ACTIVATE_FIRST_INCARNATION
+                    | super::SCRIPT_ISSUE_ATTACHMENT_TICKET
+                    | super::SCRIPT_CONSUME_ATTACHMENT_TICKET
+            );
+        let dispatched = if owner_write || cluster_mutation {
             DispatchedFailure::Unknown
         } else {
             DispatchedFailure::Definite
         };
         reject_reserved_script_args(args, bound_run_id())?;
+        let guarded = fence.map(|_| super::scripts::fenced_cluster_source(script));
+        let script = guarded.as_deref().unwrap_or(script);
         let hash = redis::Script::new(script).get_hash().to_owned();
         self.execute_before(
             async |connection, run_id| {
-                run_script(connection, script, &hash, keys, args, run_id).await
+                run_script(connection, script, &hash, keys, args, run_id, fence).await
             },
             dispatched,
             deadline,
@@ -1611,10 +1701,17 @@ impl AuthorityLane {
         keys: &[String],
         args: &[String],
     ) -> Result<T, CatalogError> {
+        self.group.validate_cluster_script_keys(keys)?;
         reject_reserved_script_args(args, bound_run_id())?;
+        let fence = self.group.fence(script.source)?;
+        let (source, hash) = if fence.is_some() {
+            script.for_cluster()
+        } else {
+            (script.source, script.hash.as_str())
+        };
         self.execute(
             async |connection, run_id| {
-                run_script(connection, script.source, &script.hash, keys, args, run_id).await
+                run_script(connection, source, hash, keys, args, run_id, fence).await
             },
             DispatchedFailure::Definite,
         )
@@ -1696,7 +1793,7 @@ impl AuthorityLane {
             }
             Ok(Err(error)) => {
                 let lost = lane_lost(&error);
-                if lost {
+                if lost || self.group.cluster_redirect(&error) {
                     // Release the dead connection and tell sibling lanes to
                     // probe theirs.  This command stays failed and is never
                     // replayed.
@@ -1916,12 +2013,14 @@ async fn run_script<T: FromRedisValue>(
     keys: &[String],
     args: &[String],
     run_id: &str,
+    fence: Option<&ClusterFence>,
 ) -> Result<T, RedisError> {
     let placeholder = bound_run_id();
-    let command = run_bound_script_command("EVALSHA", hash, keys, args, placeholder, run_id);
+    let command = run_bound_script_command("EVALSHA", hash, keys, args, placeholder, run_id, fence);
     match connection.query_owned(command).await {
         Err(error) if is_noscript(&error) => {
-            let command = run_bound_script_command("EVAL", source, keys, args, placeholder, run_id);
+            let command =
+                run_bound_script_command("EVAL", source, keys, args, placeholder, run_id, fence);
             connection.query_owned(command).await
         }
         result => result,
@@ -1935,6 +2034,7 @@ fn run_bound_script_command(
     args: &[String],
     placeholder: &str,
     run_id: &str,
+    fence: Option<&ClusterFence>,
 ) -> redis::Cmd {
     let bound = args.iter().map(|arg| {
         if arg == placeholder {
@@ -1950,13 +2050,27 @@ fn run_bound_script_command(
         + 20
         + keys.iter().map(String::len).sum::<usize>()
         + bound.clone().map(str::len).sum::<usize>();
-    let mut command = redis::Cmd::with_capacity(3 + keys.len() + args.len(), bytes);
-    command.arg(command_name).arg(script).arg(keys.len() as i64);
+    let extra = if fence.is_some() { 2 } else { 0 };
+    let bytes = bytes
+        + fence.map_or(0, |f| {
+            f.incarnation_key.len() + f.run_key.len() + f.incarnation.len() + run_id.len()
+        });
+    let mut command = redis::Cmd::with_capacity(3 + keys.len() + args.len() + 2 * extra, bytes);
+    command
+        .arg(command_name)
+        .arg(script)
+        .arg((keys.len() + extra) as i64);
     for key in keys {
         command.arg(key);
     }
+    if let Some(fence) = fence {
+        command.arg(&fence.incarnation_key).arg(&fence.run_key);
+    }
     for arg in bound {
         command.arg(arg);
+    }
+    if let Some(fence) = fence {
+        command.arg(&fence.incarnation).arg(run_id);
     }
     command
 }
@@ -2032,7 +2146,7 @@ mod tests {
         ];
         let run = "r".repeat(128);
         for (name, script) in [("EVALSHA", "hash"), ("EVAL", "return ARGV[1]\n")] {
-            let command = run_bound_script_command(name, script, &keys, &args, marker, &run);
+            let command = run_bound_script_command(name, script, &keys, &args, marker, &run, None);
             let expected = redis::cmd(name)
                 .arg(script)
                 .arg(2)
@@ -2044,7 +2158,7 @@ mod tests {
                 .arg(&run)
                 .get_packed_command();
             assert_eq!(command.get_packed_command(), expected);
-            let empty = run_bound_script_command(name, script, &[], &[], marker, &run);
+            let empty = run_bound_script_command(name, script, &[], &[], marker, &run, None);
             assert_eq!(
                 empty.get_packed_command(),
                 redis::cmd(name).arg(script).arg(0).get_packed_command()
@@ -2082,7 +2196,7 @@ mod tests {
             }
             black_box(&command).clone()
         };
-        let owned = || run_bound_script_command("EVALSHA", &hash, &keys, &args, marker, &run);
+        let owned = || run_bound_script_command("EVALSHA", &hash, &keys, &args, marker, &run, None);
         assert_eq!(
             previous().get_packed_command(),
             owned().get_packed_command()
@@ -3758,6 +3872,100 @@ mod tests {
             redis::ErrorKind::Parse,
             "malformed reply"
         ))));
+    }
+
+    #[tokio::test]
+    async fn cluster_authority_fence_is_shared_and_preserves_script_arguments() {
+        let group = LaneGroup::for_cluster_slot(Some(1));
+        let read = "return ARGV";
+        assert!(group.fence(read).is_err());
+        assert!(
+            group
+                .fence(super::super::SCRIPT_ACTIVATE_FIRST_INCARNATION)
+                .unwrap()
+                .is_none()
+        );
+        for name in ["one", "one"] {
+            group
+                .configure_cluster_fence("{realm}:inc".into(), "{realm}:run".into(), name)
+                .expect("same incarnation is idempotent");
+        }
+        assert!(
+            group
+                .configure_cluster_fence("{realm}:inc".into(), "{realm}:run".into(), "other")
+                .is_err()
+        );
+        let guard = group.fence(read).unwrap();
+        let cached = CachedReadOnlyScript::new(read);
+        let (source, hash) = cached.for_cluster();
+        assert_ne!(hash, cached.hash);
+        assert_eq!(redis::Script::new(source).get_hash(), hash);
+        for (command, text) in [("EVAL", source), ("EVALSHA", hash)] {
+            let result = run_bound_script_command(
+                command,
+                text,
+                &["{realm}:record".into()],
+                &["value".into(), bound_run_id().into()],
+                bound_run_id(),
+                "current",
+                guard,
+            );
+            let expected = redis::cmd(command)
+                .arg(text)
+                .arg(3)
+                .arg("{realm}:record")
+                .arg("{realm}:inc")
+                .arg("{realm}:run")
+                .arg("value")
+                .arg("current")
+                .arg("one")
+                .arg("current")
+                .get_packed_command();
+            assert_eq!(result.get_packed_command(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn cluster_redirects_retire_the_lane_without_becoming_retryable() {
+        let group = LaneGroup::for_cluster_slot(Some(1));
+        for (reply, expected) in [
+            (
+                b"-MOVED 1000 redis-b.example.test:6379\r\n".as_slice(),
+                "MOVED",
+            ),
+            (b"-ASK 1000 redis-b.example.test:6379\r\n".as_slice(), "ASK"),
+        ] {
+            let error = redis::parse_redis_value(reply)
+                .expect("cluster redirect reply")
+                .extract_error()
+                .expect_err("redirect is an error reply");
+            assert_eq!(error.code(), Some(expected));
+            assert!(!lane_lost(&error));
+            assert!(group.cluster_redirect(&error));
+            // The existing dispatch contract returns this server reply; lane
+            // loss only affects the next operation's connection selection.
+            assert!(matches!(
+                DispatchedFailure::Definite.classify(error, true),
+                CatalogError::Database(_)
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn cluster_script_keys_must_share_the_selected_partition_slot() {
+        let slot = super::super::cluster_routing::hash_slot(b"acme:east");
+        let group = LaneGroup::for_cluster_slot(Some(slot));
+        let keys = vec![
+            "tunnel-catalog:acme:{acme:east}:tenant:1".to_owned(),
+            "tunnel-catalog:acme:{acme:east}:coord:epoch:1:2".to_owned(),
+        ];
+        assert!(group.validate_cluster_script_keys(&keys).is_ok());
+        assert!(
+            group
+                .validate_cluster_script_keys(&["tunnel-catalog:acme:{acme:west}:tenant:1".into()])
+                .is_err()
+        );
+        assert!(group.validate_cluster_script_keys(&[]).is_err());
     }
 
     #[test]

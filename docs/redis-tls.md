@@ -2,9 +2,13 @@
 
 The relay can use an operator-installed Redis trust bundle and optional client
 certificate for the authoritative catalog. The material stays in files and is
-loaded at `serve` startup through `tunnel_relay::redis_connection::connect`;
-the relay does not put PEM bytes, private keys, or credentials in Redis or
-TOML.
+loaded at `serve` startup through `tunnel_relay::redis_connection::connect_profile`.
+Store the paths in TOML and keep the private material in the files.
+
+The default profile below is a standalone Redis primary. For Redis Cluster or
+cluster-mode-enabled Valkey, use the explicit `[redis_cluster]` partition
+profile in [redis-cluster.md](redis-cluster.md). It still requires verified
+TLS and database 0.
 
 A self-hosted catalog can use a dedicated CA and a relay client identity.
 
@@ -55,14 +59,16 @@ key exchange and a client without a certificate.
 
 ## Amazon ElastiCache for Valkey
 
-Use a node-based replication group with cluster mode disabled and in-transit
+For the standalone profile, use a node-based replication group with cluster mode disabled and in-transit
 encryption required. Use the primary endpoint's DNS name on database 0, a
 password-authenticated ACL user and the standard CA roots. Reader,
 `clustercfg` and Serverless endpoints do not fit the single-writer model.
 AWS [documents the current TLS limits](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/in-transit-encryption.html)
 for hybrid key exchange and mutual TLS. Do not attach the demo's Redis client
 certificate or its private CA to that connection. IAM token refresh and
-transparent failover are outside this profile.
+transparent failover are outside this profile. For a cluster-mode configuration
+endpoint, follow the [partition requirements](redis-cluster.md) and verify
+the managed service's topology commands and certificate names before use.
 
 Put the complete `rediss://` URL, with percent-encoded credentials, in a
 regular owner-only file managed by the deployment. A final newline is allowed.
@@ -148,16 +154,16 @@ let redis_tls = RedisTlsMaterialPaths {
     client_cert_path: config.redis_tls_client_cert_path.clone(),
     client_key_path: config.redis_tls_client_key_path.clone(),
 };
-let catalog = tunnel_relay::redis_connection::connect(
+let catalog = tunnel_relay::redis_connection::connect_profile(
     &endpoint,
     &config.redis_namespace,
     &config.deployment_incarnation,
     &redis_tls,
+    config.redis_cluster.as_ref(),
 )
 .await?;
 ```
 
-The helper calls the existing no-material catalog constructor when the fields
-are absent. With material configured it calls the catalog TLS constructor,
-which performs the authenticated TLS handshake, PING/INFO startup check, and
-deployment-incarnation fence before the relay starts serving.
+With no cluster setting this uses the standalone connection path. With a
+partition it discovers the primary for the selected slot, verifies its TLS
+identity and checks the partition's active authority before returning.

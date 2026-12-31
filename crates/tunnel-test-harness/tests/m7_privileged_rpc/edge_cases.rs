@@ -60,6 +60,10 @@ use tunnel_relay::{
 
 pub(super) const SHARED_APPLICATION_ID: &str = "same-application-id";
 pub(super) const SHARED_REQUIRED_SCOPE: &str = "service:read";
+// The synthetic catalog and ingress agree on the enrolled identity. The
+// owner never derives its expected principal from a received envelope.
+pub(super) const CUSTOMER_ISSUER: &str = "https://m7.synthetic.invalid";
+pub(super) const CUSTOMER_SUBJECT: &str = "m7-synthetic-customer";
 const CUSTOMER_ACCEPTED_BODY: &[u8] = b"customer-stream-accepted";
 const PRIVILEGED_ACCEPTED_BODY: &[u8] = b"privileged-rpc-accepted";
 const PRIVILEGED_TERMINAL_BODY: &[u8] = b"privileged-receipt-covered";
@@ -732,8 +736,8 @@ impl ScopedManager {
                 tenant_id: owner.tenant_id,
                 principal_id: uuid::Uuid::from_u128(0x5000_0000_0000_0000_0000_0000_0000_0001),
             },
-            issuer: "https://m7.synthetic.invalid".to_owned(),
-            subject: "m7-synthetic-customer".to_owned(),
+            issuer: CUSTOMER_ISSUER.to_owned(),
+            subject: CUSTOMER_SUBJECT.to_owned(),
             scopes: std::collections::BTreeSet::from([SHARED_REQUIRED_SCOPE.to_owned()]),
             expires_at: now + chrono::Duration::seconds(30),
         }
@@ -1411,6 +1415,42 @@ mod tests {
         .expect("peer mTLS is the only accepted synthetic authority");
         assert_eq!(authority.owner, owner);
         assert_eq!(authority.membership_key_ids.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn privileged_rpc_shared_pool_rejects_a_mismatched_customer_before_body_or_worker() {
+        let fixture = super::super::start_rpc_fixture_with_handler(
+            |owner, service| Arc::new(ScopedManager::new(owner, service)),
+            super::super::shared_pool_limits(),
+        )
+        .await;
+        for (issuer, subject) in [
+            ("https://other.synthetic.invalid", CUSTOMER_SUBJECT),
+            (CUSTOMER_ISSUER, "other-customer"),
+        ] {
+            let mut envelope = fixture.customer_envelope();
+            let InternalRequest::ConsumerStreams(request) = &mut envelope.request else {
+                panic!("expected a customer envelope");
+            };
+            let actor = &mut request.caller.verified_caller.actor;
+            actor.issuer_namespace = issuer.to_owned();
+            actor.subject = subject.to_owned();
+            // No body is sent. The owner must refuse from the head alone.
+            super::super::expect_remote_status(
+                &fixture.runtime,
+                &fixture.route,
+                envelope,
+                StatusCode::BAD_REQUEST,
+            )
+            .await;
+        }
+        let manager = &fixture.manager;
+        assert_eq!(manager.authority_rejections.load(Ordering::Acquire), 2);
+        assert_eq!(manager.seen_customer.load(Ordering::Acquire), 0);
+        assert_eq!(manager.seen_privileged.load(Ordering::Acquire), 0);
+        assert_eq!(manager.registry.effects.load(Ordering::Acquire), 0);
+        assert_eq!(manager.registry.active(), 0);
+        super::super::shutdown_rpc_fixture(fixture).await;
     }
 
     #[tokio::test]

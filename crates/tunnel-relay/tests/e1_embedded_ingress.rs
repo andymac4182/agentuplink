@@ -12,7 +12,10 @@
 //!
 //! Every certificate and key is generated at test time.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 use axum::{
     body::Body,
@@ -48,7 +51,8 @@ use tunnel_protocol::{
 };
 use tunnel_relay::{
     DeviceKeyProofConfig, EmbeddedIngress, EmbeddedOptions, EmbeddedServeError,
-    HttpForwardServeConfig, ListenerSocketOptions, Relay, RelayOptions, RunningRelay,
+    HttpForwardServeConfig, HttpProxyMount, ListenerSocketOptions, Relay, RelayOptions,
+    RunningRelay,
 };
 use tunnel_transport::{sign_key_proof, spki_sha256_from_der};
 use uuid::Uuid;
@@ -146,6 +150,7 @@ fn http_forward_options() -> ListenerSocketOptions {
                 response_body_bytes: None,
                 deadline_seconds: None,
                 public_url: None,
+                mounts: Vec::new(),
             }
             .exports()
             .expect("a pinned profile"),
@@ -515,7 +520,66 @@ struct ForwardClaims {
     scope: &'static str,
 }
 
+struct OriginalPathVerifier {
+    expected: String,
+    observed: Arc<OnceLock<String>>,
+}
+
+impl tunnel_catalog::CallerIdentityProvider for OriginalPathVerifier {
+    fn verify<'a>(
+        &'a self,
+        request: tunnel_catalog::CallerVerificationRequest<'a>,
+    ) -> tunnel_catalog::CallerVerificationFuture<'a> {
+        Box::pin(async move {
+            let path = request
+                .context
+                .original_path
+                .ok_or(tunnel_catalog::CallerVerificationError::Rejected)?;
+            let _ = self.observed.set(path.to_owned());
+            if path != self.expected
+                || request.context.route != tunnel_catalog::CallerRoute::HttpForward
+                || request.context.operation != tunnel_relay::HTTP_FORWARD_OPERATION
+                || request.credentials.authorization.is_none()
+            {
+                return Err(tunnel_catalog::CallerVerificationError::Rejected);
+            }
+            let actor = tunnel_catalog::CallerPrincipal::new(
+                tunnel_catalog::CallerKind::User,
+                FORWARD_ISSUER,
+                FORWARD_SUBJECT,
+            )
+            .map_err(|_| tunnel_catalog::CallerVerificationError::Rejected)?;
+            tunnel_catalog::VerifiedCallerContext::new(
+                actor,
+                None,
+                [tunnel_relay::HTTP_FORWARD_OPERATION.to_owned()].into(),
+                Utc::now() + ChronoDuration::minutes(1),
+            )
+            .map_err(|_| tunnel_catalog::CallerVerificationError::Rejected)
+        })
+    }
+}
+
 async fn start_http_forward(profile: &str, drop_request_headers: &[&str]) -> ForwardFixture {
+    start_http_forward_with_options(profile, drop_request_headers, RelayOptions::new).await
+}
+
+async fn start_http_forward_with_options(
+    profile: &str,
+    drop_request_headers: &[&str],
+    options: impl FnOnce(Arc<OidcVerifier>) -> RelayOptions,
+) -> ForwardFixture {
+    start_http_forward_with_options_and_mount(profile, drop_request_headers, options, None, None)
+        .await
+}
+
+async fn start_http_forward_with_options_and_mount(
+    profile: &str,
+    drop_request_headers: &[&str],
+    options: impl FnOnce(Arc<OidcVerifier>) -> RelayOptions,
+    mount_path_prefix: Option<&str>,
+    mount_caller_auth: Option<Arc<tunnel_catalog::CallerAuth>>,
+) -> ForwardFixture {
     let signing = KeyPair::generate_for(&rcgen::PKCS_ED25519).expect("OIDC signing key");
     let jwk = ApprovedJwk::from_ed25519_der("e1-forward", signing.public_key_raw())
         .expect("OIDC verification key");
@@ -610,21 +674,34 @@ async fn start_http_forward_with_verifier(
         .await
         .expect("seed catalog");
     let running = Relay::start_embedded(
-        RelayOptions::new(verifier),
+        options(verifier),
         catalog,
         None,
         ListenerSocketOptions {
-            http_forward: Some(
-                HttpForwardServeConfig {
+            http_forward: Some({
+                let mut exports = HttpForwardServeConfig {
                     profiles: vec![profile.to_owned()],
                     request_body_bytes: None,
                     response_body_bytes: None,
                     deadline_seconds: None,
                     public_url: None,
+                    mounts: Vec::new(),
                 }
                 .exports()
-                .expect("a pinned profile"),
-            ),
+                .expect("a pinned profile");
+                if let Some(path_prefix) = mount_path_prefix {
+                    let mount = HttpProxyMount::new(path_prefix, device.device_id, service_id)
+                        .expect("safe fixed proxy mount");
+                    let mount = match mount_caller_auth {
+                        Some(auth) => mount.with_caller_auth(auth),
+                        None => mount,
+                    };
+                    exports = exports
+                        .with_proxy_mount(mount)
+                        .expect("fixed proxy mount belongs to proxy profile");
+                }
+                exports
+            }),
             ..ListenerSocketOptions::default()
         },
         EmbeddedOptions {
@@ -639,15 +716,190 @@ async fn start_http_forward_with_verifier(
     )
     .await
     .expect("embedded relay");
-    let route = format!(
-        "{PREFIX}/v1/devices/{}/services/{service_id}/http",
-        device.device_id
+    let route = mount_path_prefix.map_or_else(
+        || {
+            format!(
+                "{PREFIX}/v1/devices/{}/services/{service_id}/http",
+                device.device_id
+            )
+        },
+        |prefix| format!("{PREFIX}{prefix}"),
     );
     ForwardFixture {
         fixture: Fixture { running, device },
         token,
         route,
     }
+}
+
+/// Exercise the same extension boundary an embedding host uses, including
+/// routing under a prefix and identity resolution in the tenant catalog.
+#[tokio::test]
+async fn trusted_host_discovery_accepts_only_a_typed_context_for_a_catalog_member() {
+    use tunnel_catalog::{
+        CallerAuth, CallerAuthPolicy, CallerKind, CallerPrincipal, CallerRoute, DeviceSummary,
+        TrustedCallerContext, VerifiedCallerContext as VerifiedCaller,
+    };
+
+    let host = start_http_forward_with_options("mcp-2026-07-28", &[], |oidc| {
+        let policy = CallerAuthPolicy::trusted_context_only([CallerKind::User].into())
+            .with_actor_issuer_namespaces([FORWARD_ISSUER.to_owned()])
+            .with_principal_issuer_namespaces([FORWARD_ISSUER.to_owned()])
+            .with_required_permissions(["inventory:read".to_owned()]);
+        let auth = CallerAuth::oidc(oidc)
+            .expect("default OIDC policy")
+            .with_route_policy(CallerRoute::Discovery, policy)
+            .expect("host discovery policy");
+        RelayOptions::new_with_caller_auth(Arc::new(auth))
+    })
+    .await;
+    let router = ingress(&host.fixture).router();
+    let discover = |request: axum::http::request::Builder| {
+        let router = router.clone();
+        async move {
+            let request = request
+                .uri("/tunnel/v1/devices")
+                .body(Body::empty())
+                .expect("discovery request");
+            router
+                .oneshot(request)
+                .await
+                .expect("infallible embedded router")
+        }
+    };
+    let verified = |subject: &str, permission: &str| {
+        let actor = CallerPrincipal::new(CallerKind::User, FORWARD_ISSUER, subject).expect("user");
+        let caller = VerifiedCaller::new(
+            actor,
+            None,
+            [permission.to_owned()].into(),
+            Utc::now() + ChronoDuration::minutes(1),
+        )
+        .expect("verified caller");
+        Request::builder().extension(TrustedCallerContext::new(caller).expect("host context"))
+    };
+    let member = || verified(FORWARD_SUBJECT, "inventory:read");
+    let response = discover(member()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 8192)
+        .await
+        .expect("bounded response");
+    let devices: Vec<DeviceSummary> = serde_json::from_slice(&bytes).expect("device list");
+    assert_eq!(devices.len(), 1);
+    assert_eq!(devices[0].device_id, host.fixture.device.device_id);
+    assert_eq!(devices[0].tenant_id, tenant_id());
+
+    // A different request on this router must supply its own trusted value.
+    let asserted = Request::builder().header("x-authenticated-user", FORWARD_SUBJECT);
+    assert_eq!(
+        discover(asserted).await.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let bearer = format!("Bearer {}", host.token);
+    for request in [
+        Request::builder().header("authorization", bearer.as_str()),
+        member().header("authorization", bearer.as_str()),
+        member().header("user-context", "synthetic"),
+        verified("unprovisioned", "inventory:read"),
+    ] {
+        assert_eq!(discover(request).await.status(), StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(
+        discover(verified(FORWARD_SUBJECT, "echo:invoke"))
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // The same bearer is still valid on the OIDC forwarding route. Its
+    // device is provisioned but has no live socket in this fixture.
+    let (status, body) = mcp_request(&host, &[]).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["code"], "DEVICE_OFFLINE", "{body}");
+    host.fixture.running.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn fixed_proxy_mount_auth_sees_original_public_path_under_outer_prefix() {
+    use tunnel_catalog::{CallerAuth, CallerAuthLimits, CallerAuthPolicy, CallerKind, CallerRoute};
+
+    let mount_path = "/internal/services/";
+    let expected_path = format!("{PREFIX}{mount_path}records/item");
+    let observed = Arc::new(OnceLock::new());
+    let provider = Arc::new(OriginalPathVerifier {
+        expected: expected_path.clone(),
+        observed: Arc::clone(&observed),
+    });
+    let policy = CallerAuthPolicy::provider(provider)
+        .with_actor_kinds([CallerKind::User].into())
+        .with_actor_issuer_namespaces([FORWARD_ISSUER.to_owned()])
+        .with_principal_issuer_namespaces([FORWARD_ISSUER.to_owned()])
+        .with_required_permissions([tunnel_relay::HTTP_FORWARD_OPERATION.to_owned()]);
+    let auth = CallerAuth::deny_by_default(CallerAuthLimits::default())
+        .expect("deny-by-default caller policy")
+        .with_route_policy(CallerRoute::HttpForward, policy)
+        .expect("fixed mount caller route");
+    let forward = start_http_forward_with_options_and_mount(
+        tunnel_http_forward::proxy::PROFILE_ID,
+        &[],
+        RelayOptions::new,
+        Some(mount_path),
+        Some(Arc::new(auth)),
+    )
+    .await;
+    let router = ingress(&forward.fixture).router();
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "{}records/item?synthetic=kept-for-origin",
+                    forward.route
+                ))
+                .header("authorization", "Bearer synthetic-mount-token")
+                .body(Body::empty())
+                .expect("mounted request"),
+        )
+        .await
+        .expect("infallible embedded router");
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        observed.get().map(String::as_str),
+        Some(expected_path.as_str())
+    );
+
+    let refused_override = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("{}records/item", forward.route))
+                .header("authorization", "Bearer synthetic-mount-token")
+                .header(
+                    tunnel_http_forward::proxy::SERVICE_ID,
+                    Uuid::new_v4().to_string(),
+                )
+                .body(Body::empty())
+                .expect("overridden mounted request"),
+        )
+        .await
+        .expect("infallible embedded router");
+    assert_eq!(refused_override.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        observed.get().map(String::as_str),
+        Some(expected_path.as_str())
+    );
+
+    let outside_mount = router
+        .oneshot(
+            Request::builder()
+                .uri(format!("{PREFIX}/unmounted/records"))
+                .body(Body::empty())
+                .expect("outside request"),
+        )
+        .await
+        .expect("infallible embedded router");
+    assert_eq!(outside_mount.status(), StatusCode::NOT_FOUND);
+    forward.fixture.running.shutdown().await.expect("shutdown");
 }
 
 /// One MCP 2026-07-28 request through the embedded router, with `extra`

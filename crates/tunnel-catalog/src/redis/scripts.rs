@@ -1,6 +1,24 @@
 //! Lua scripts and cached read-only script descriptors for [`super::RedisCatalog`].
 
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
+
+/// The two extra keys and arguments are removed before the original script
+/// runs. This preserves positional arguments, variable-length batches and the
+/// script's own key count. The fence and the operation are one atomic command.
+pub(super) fn fenced_cluster_source(source: &str) -> String {
+    const FENCE: &str = r#"
+do
+  local run_key = table.remove(KEYS)
+  local incarnation_key = table.remove(KEYS)
+  local run = table.remove(ARGV)
+  local incarnation = table.remove(ARGV)
+  if redis.call('GET', incarnation_key) ~= incarnation or redis.call('GET', run_key) ~= run then
+    return redis.error_reply('ERR catalog authority unavailable')
+  end
+end
+"#;
+    format!("{FENCE}{source}")
+}
 
 /// The Redis script identifier and its only valid fallback source. Neither
 /// caches a query result. The redis-rs invocation helper would need SCRIPT
@@ -8,6 +26,7 @@ use std::sync::LazyLock;
 pub(super) struct CachedReadOnlyScript {
     pub(super) source: &'static str,
     pub(super) hash: String,
+    cluster: OnceLock<(String, String)>,
 }
 
 impl CachedReadOnlyScript {
@@ -15,7 +34,17 @@ impl CachedReadOnlyScript {
         Self {
             source,
             hash: redis::Script::new(source).get_hash().to_owned(),
+            cluster: OnceLock::new(),
         }
+    }
+
+    pub(super) fn for_cluster(&self) -> (&str, &str) {
+        let (source, hash) = self.cluster.get_or_init(|| {
+            let guarded = fenced_cluster_source(self.source);
+            let hash = redis::Script::new(&guarded).get_hash().to_owned();
+            (guarded, hash)
+        });
+        (source, hash)
     }
 }
 
@@ -922,7 +951,10 @@ redis.call('HSET', KEYS[2],
   'expires_at_us', ARGV[14], 'spent', '0')
 redis.call('PEXPIREAT', KEYS[2], math.floor(expiry / 1000))
 redis.call('ZADD', KEYS[3], math.floor(expiry / 1000), ARGV[15])
-redis.call('PEXPIREAT', KEYS[3], math.floor(expiry / 1000))
+-- Requests need not arrive in deadline order. Every live ticket must
+-- remain indexed until its own hash expires, including earlier issues.
+local last = redis.call('ZRANGE', KEYS[3], -1, -1, 'WITHSCORES')
+redis.call('PEXPIREAT', KEYS[3], last[2])
 return {'ok'}
 "#;
 

@@ -67,6 +67,12 @@ fn load_state(config: &ServiceConfig) -> Result<State, StartupError> {
 }
 
 async fn open_store(config: &ServeConfig) -> Result<Store, StartupError> {
+    if config.redis_cluster.is_some() {
+        return Err(
+            "[redis_cluster] cannot be used with [public]; the public address store does not use the catalog partition"
+                .into(),
+        );
+    }
     let tls = tls_material(config)
         .load()?
         .map(|tls| StoreTls {
@@ -221,6 +227,12 @@ pub async fn start_with_store(
     catalog: Arc<RedisCatalog>,
     store: Store,
 ) -> Result<Service, StartupError> {
+    if config.redis_cluster.is_some() {
+        return Err(
+            "[redis_cluster] cannot be used with [public]; the public address store does not use the catalog partition"
+                .into(),
+        );
+    }
     let public = service_config(config)?;
     let state = load_state(public)?;
     let peer = running.peer_runtime();
@@ -514,6 +526,12 @@ fn is_new(error: &StartupError) -> bool {
 /// Create what `serve` needs.  A relay with listeners of its own has its
 /// namespace provisioned already; one for public addresses alone gets an empty one.
 async fn init(path: &Path, config: &ServeConfig) -> Result<String, Box<dyn Error>> {
+    if config.redis_cluster.is_some() {
+        return Err(
+            "[redis_cluster] cannot be used with [public]; the public address store does not use the catalog partition"
+                .into(),
+        );
+    }
     let public = service_config(config).map_err(plain)?;
     let directory = public.state_dir.display();
     let mut lines = if State::exists(&public.state_dir) {

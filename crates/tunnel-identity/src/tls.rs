@@ -331,6 +331,7 @@ pub enum KeyProofError {
 /// proof is for; replay protection lives there.
 pub struct KeyProofVerifier {
     verifier: Arc<dyn ClientCertVerifier>,
+    roots: Arc<RootCertStore>,
     algorithms: WebPkiSupportedAlgorithms,
     require_ml_dsa_65: bool,
 }
@@ -347,14 +348,7 @@ impl KeyProofVerifier {
     /// Build a verifier that trusts the certificate authorities in `ca_pem`,
     /// the same bundle an mTLS device listener is given.
     pub fn from_client_ca_pem(ca_pem: &[u8]) -> Result<Self, TlsConfigError> {
-        let provider = aws_lc_rs_provider();
-        let algorithms = provider.signature_verification_algorithms;
-        let verifier = require_client_ca_with_provider(ca_pem, provider)?;
-        Ok(Self {
-            verifier,
-            algorithms,
-            require_ml_dsa_65: false,
-        })
+        Self::with_roots(require_root_certificates(ca_pem)?, false)
     }
 
     /// Build a verifier for the direct-device key-proof path.
@@ -364,14 +358,37 @@ impl KeyProofVerifier {
     /// proof chain.  The returned verifier still delegates path, validity,
     /// usage and signature verification to rustls/webpki.
     pub fn from_ml_dsa_65_client_ca_pem(ca_pem: &[u8]) -> Result<Self, TlsConfigError> {
+        Self::with_roots(require_ml_dsa_65_root_certificates(ca_pem)?, true)
+    }
+
+    fn with_roots(roots: RootCertStore, require_ml_dsa_65: bool) -> Result<Self, TlsConfigError> {
+        let roots = Arc::new(roots);
         let provider = aws_lc_rs_provider();
         let algorithms = provider.signature_verification_algorithms;
-        let verifier = require_ml_dsa_65_client_ca_with_provider(ca_pem, provider)?;
+        let verifier = WebPkiClientVerifier::builder_with_provider(Arc::clone(&roots), provider)
+            .build()
+            .map_err(|error| TlsConfigError::Verifier(error.to_string()))?;
         Ok(Self {
             verifier,
+            roots,
             algorithms,
-            require_ml_dsa_65: true,
+            require_ml_dsa_65,
         })
+    }
+
+    fn validate_presented_chain(
+        &self,
+        chain: &[CertificateDer<'_>],
+        now: std::time::SystemTime,
+    ) -> Result<UnixTime, KeyProofError> {
+        validate_certificate_chain_der(chain)?;
+        if self.require_ml_dsa_65 {
+            validate_ml_dsa_65_certificate_chain(chain)
+                .map_err(|error| KeyProofError::Chain(error.to_string()))?;
+        }
+        now.duration_since(std::time::UNIX_EPOCH)
+            .map(UnixTime::since_unix_epoch)
+            .map_err(|_| KeyProofError::Time)
     }
 
     fn verify_chain<'a, 'der>(
@@ -379,16 +396,8 @@ impl KeyProofVerifier {
         chain: &'a [CertificateDer<'der>],
         now: std::time::SystemTime,
     ) -> Result<&'a CertificateDer<'der>, KeyProofError> {
-        validate_certificate_chain_der(chain)?;
-        if self.require_ml_dsa_65 {
-            validate_ml_dsa_65_certificate_chain(chain)
-                .map_err(|error| KeyProofError::Chain(error.to_string()))?;
-        }
+        let now = self.validate_presented_chain(chain, now)?;
         let (leaf, intermediates) = chain.split_first().ok_or(KeyProofError::EmptyChain)?;
-        let now = now
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(UnixTime::since_unix_epoch)
-            .map_err(|_| KeyProofError::Time)?;
         self.verifier
             .verify_client_cert(leaf, intermediates, now)
             .map_err(|error| match error {
@@ -417,6 +426,49 @@ impl KeyProofVerifier {
         now: std::time::SystemTime,
     ) -> Result<TlsIdentity, KeyProofError> {
         self.verify_chain(chain, now)?;
+        device_identity(chain)
+    }
+
+    /// Validate an ordered viewer chain from a mutually authenticated proxy.
+    ///
+    /// TLS path builders may ignore or reorder extra certificates. On this
+    /// HTTP boundary every intermediate must belong to the verified path,
+    /// in leaf-to-root order. Accept an optional final trust anchor only if
+    /// it equals the one selected from the configured device roots.
+    pub fn verify_forwarded_device_chain(
+        &self,
+        chain: &[CertificateDer<'_>],
+        now: std::time::SystemTime,
+    ) -> Result<TlsIdentity, KeyProofError> {
+        let now = self.validate_presented_chain(chain, now)?;
+        let (leaf, rest) = chain.split_first().ok_or(KeyProofError::EmptyChain)?;
+        let certificate = webpki::EndEntityCert::try_from(leaf)
+            .map_err(|error| KeyProofError::Chain(error.to_string()))?;
+        let path = certificate
+            .verify_for_usage(
+                self.algorithms.all,
+                &self.roots.roots,
+                rest,
+                now,
+                webpki::KeyUsage::client_auth(),
+                None,
+                None,
+            )
+            .map_err(|error| KeyProofError::Chain(error.to_string()))?;
+        let mut presented = rest.iter();
+        for intermediate in path.intermediate_certificates() {
+            if presented.next() != Some(&intermediate.der()) {
+                return Err(KeyProofError::Chain("out-of-order viewer chain".into()));
+            }
+        }
+        if let Some(last) = presented.next()
+            && (presented.next().is_some()
+                || webpki::anchor_from_trusted_cert(last).as_ref().ok() != Some(path.anchor()))
+        {
+            return Err(KeyProofError::Chain(
+                "unrelated viewer chain certificate".into(),
+            ));
+        }
         device_identity(chain)
     }
 
@@ -663,12 +715,23 @@ pub fn sign_key_proof(
 
 /// Derive an SPKI SHA-256 pin from a DER-encoded leaf certificate.
 pub fn spki_sha256_from_der(der: &[u8]) -> Result<SpkiSha256, TlsIdentityError> {
+    leaf_pin_and_validity(der).map(|(pin, _, _)| pin)
+}
+
+/// Extract the public key pin, notBefore and notAfter Unix seconds of a
+/// generic TLS leaf, without requiring a device or relay URI SAN. This only
+/// parses metadata. An authenticated peer requires a verified TLS handshake.
+pub fn leaf_pin_and_validity(der: &[u8]) -> Result<(SpkiSha256, i64, i64), TlsIdentityError> {
     let (_, certificate) = parse_x509_certificate(der)
         .map_err(|error| TlsIdentityError::Certificate(error.to_string()))?;
     let mut digest = Sha256::new();
     digest.update(certificate.public_key().raw);
     let bytes: [u8; 32] = digest.finalize().into();
-    Ok(SpkiSha256(bytes))
+    Ok((
+        SpkiSha256(bytes),
+        certificate.validity().not_before.timestamp(),
+        certificate.validity().not_after.timestamp(),
+    ))
 }
 
 fn role_from_sans(sans: &[SanName]) -> Result<CertificateRole, TlsIdentityError> {

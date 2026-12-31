@@ -268,19 +268,15 @@ the device who anyone is.
   separator and the tenant, principal, device and service identifiers,
   truncated to 128 bits and hex encoded
   (`tunnel_relay::http::forward::principal_binding`).
-- **The owner re-derives it and never adopts it.** The ingress is not trusted
-  with it. The owner re-authenticates the consumer's forwarded token and
-  authorizes the grant for itself, so it holds the same four identifiers
-  independently; it derives the binding from *those* and compares it with the
-  relayed head, resetting the exchange with `HTTP_INVALID_HEAD`
-  `not_dispatched` on a mismatch or on an absent binding, before a byte
-  reaches the device (`OwnerRequestWriter`, `http/forward/owner_relay.rs`).
-  This matters precisely because the digest is unkeyed over catalog
-  identifiers: a compromised or buggy ingress holding one principal's token
-  could otherwise compute another principal's binding and land its requests on
-  that principal's session. The ingress is the only endpoint that *derives the
-  value a consumer's request will carry*; it is not the only endpoint that
-  checks it.
+- **The owner checks the binding independently.** The authenticated ingress
+  verifies the consumer's credentials. The owner checks the [forwarded caller
+  context](caller-auth.md#remote-owners-and-credential-handling) against its own
+  policy, looks up the identity and grant, and derives the binding from the
+  four catalog identifiers. A missing or mismatched binding stops the request
+  before it reaches the device, with `HTTP_INVALID_HEAD` and `not_dispatched`
+  (`OwnerRequestWriter`, `http/forward/owner_relay.rs`). This detects a
+  binding for a different principal or export. The digest alone cannot
+  authenticate a caller.
 - **It carries no identity.** The value is one way, and it is scoped to one
   device and one service, so the same principal presents unrelated values on
   unrelated exports and the device learns only "the same consumer as before".

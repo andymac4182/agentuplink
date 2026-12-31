@@ -1856,6 +1856,173 @@ fn http_proxy_mode_is_exactly_one_profile_and_headers_are_detected() {
 }
 
 #[test]
+fn fixed_proxy_mounts_are_disjoint_from_reserved_routes_and_each_other() {
+    use tunnel_http_forward::proxy::{PROFILE_ID, policies};
+    let export = HttpForwardExport::new(
+        Arc::new(policies(1024, 2048).unwrap()),
+        BridgeConfig::default(),
+    );
+    let exports = HttpForwardExports::new()
+        .with_profile(PROFILE_ID, export)
+        .unwrap();
+    let first = HttpProxyMount::new(
+        "/internal/services/",
+        Uuid::from_u128(1),
+        Uuid::from_u128(2),
+    )
+    .unwrap();
+    let exports = exports.with_proxy_mount(first.clone()).unwrap();
+    assert_eq!(exports.proxy_mounts().len(), 1);
+
+    for prefix in [
+        "/v1/devices/",
+        "/readyz/",
+        "/.well-known/oauth/",
+        "/internal//services/",
+        "/internal/../services/",
+        "/internal%2fservices/",
+    ] {
+        assert!(
+            HttpProxyMount::new(prefix, Uuid::from_u128(3), Uuid::from_u128(4)).is_err(),
+            "{prefix} must not be a mount"
+        );
+    }
+    for prefix in ["/internal/services/private/", "/internal/"] {
+        let overlap = HttpProxyMount::new(prefix, Uuid::from_u128(3), Uuid::from_u128(4))
+            .expect("a valid prefix before checking overlaps");
+        assert!(exports.clone().with_proxy_mount(overlap).is_err());
+    }
+    assert!(HttpProxyMount::new("/safe/", Uuid::nil(), Uuid::from_u128(5)).is_err());
+}
+
+#[test]
+fn fixed_proxy_mount_strips_once_and_refuses_ambiguous_or_overridden_paths() {
+    let mount = HttpProxyMount::new(
+        "/internal/services/",
+        Uuid::from_u128(1),
+        Uuid::from_u128(2),
+    )
+    .unwrap();
+    let request = |uri: &str| {
+        http::Request::builder()
+            .uri(uri)
+            .body(axum::body::Body::empty())
+            .unwrap()
+    };
+    assert_eq!(
+        fixed_mount_path(&mount, &request("/internal/services/")),
+        Ok("/".to_owned())
+    );
+    assert_eq!(
+        fixed_mount_path(
+            &mount,
+            &request("/internal/services/v1/users?view=compact%2Ffull")
+        ),
+        Ok("/v1/users?view=compact%2Ffull".to_owned())
+    );
+    for uri in [
+        "/internal/services/../users",
+        "/internal/services/%2e%2e/users",
+        "/internal/services/.%2E/users",
+        "/internal/services/%252e%252e/users",
+        "/internal/services/a%2fb",
+        "/internal/services/a//b",
+        "/internal/services/a%5cb",
+        "/other/path",
+    ] {
+        assert!(fixed_mount_path(&mount, &request(uri)).is_err(), "{uri}");
+    }
+    for name in [
+        tunnel_http_forward::proxy::EXIT_NODE_ID,
+        tunnel_http_forward::proxy::EXIT_NODE_GROUP_ID,
+        tunnel_http_forward::proxy::SERVICE_ID,
+        tunnel_http_forward::proxy::WORKLOAD_AUTHORIZATION,
+        "x-destination-host",
+        "x-destination-scheme",
+        "x-client-id",
+        "x-client-group-id",
+        "proxy-authorization",
+        "sec-websocket-key",
+    ] {
+        let mut request = request("/internal/services/safe");
+        request
+            .headers_mut()
+            .insert(name, http::HeaderValue::from_static("synthetic"));
+        assert!(fixed_mount_path(&mount, &request).is_err(), "{name}");
+    }
+    let mut addressed = request("/internal/services/safe");
+    addressed
+        .extensions_mut()
+        .insert(tunnel_http_bridge::Addressed {
+            device_id: Uuid::from_u128(3).to_string(),
+            service_id: Uuid::from_u128(4).to_string(),
+            bearer: Arc::from("synthetic-bearer"),
+            ended: tokio_util::sync::CancellationToken::new(),
+            held: None,
+            relays: None,
+        });
+    assert!(fixed_mount_path(&mount, &addressed).is_err());
+    let mut connect = request("/internal/services/safe");
+    *connect.method_mut() = http::Method::CONNECT;
+    assert!(fixed_mount_path(&mount, &connect).is_err());
+    let mut upgraded = request("/internal/services/safe");
+    upgraded.headers_mut().insert(
+        http::header::CONNECTION,
+        http::HeaderValue::from_static("upgrade"),
+    );
+    assert!(fixed_mount_path(&mount, &upgraded).is_err());
+}
+
+#[test]
+fn fixed_proxy_policy_ignores_service_credential_and_widening_opt_ins() {
+    use tunnel_http_forward::proxy::{Options, PROFILE_ID, policies};
+    let export = HttpForwardExport::new(
+        Arc::new(policies(1024, 2048).unwrap()),
+        BridgeConfig::default()
+            .with_deadline(Duration::from_secs(30))
+            .unwrap(),
+    );
+    let exports = HttpForwardExports::new()
+        .with_profile(PROFILE_ID, export)
+        .unwrap();
+    let capabilities = serde_json::json!({
+        "http_forward_profile": PROFILE_ID,
+        "forward_authorization": true,
+        "proxy_options": Options {
+            pass_through: true,
+            websockets: true,
+            connect: true,
+            cookies: true,
+            request_headers: vec!["x-synthetic".to_owned()],
+            response_headers: Vec::new(),
+            request_body_bytes: Some(16 * 1024 * 1024),
+            response_body_bytes: Some(16 * 1024 * 1024),
+            timeout_seconds: Some(900),
+        },
+    });
+    let selected = exports.select_fixed_proxy(&capabilities).unwrap();
+    assert_eq!(selected.profile.request.body_limit(), 1024);
+    assert_eq!(selected.profile.response.body_limit(), 2048);
+    assert!(!selected.profile.request.websockets());
+    assert!(!selected.profile.request.connects());
+    for credential in [
+        "authorization",
+        "user-context",
+        "cookie",
+        "x-authorization",
+        "x-synthetic",
+    ] {
+        assert!(!selected.profile.request.headers.allows(credential));
+    }
+    assert_eq!(selected.config.deadline(), Duration::from_secs(30));
+    assert!(
+        exports
+            .select_fixed_proxy(&serde_json::json!({"http_forward_profile": "mcp-2026-07-28"}))
+            .is_none()
+    );
+}
+
+#[test]
 fn proxy_credentials_are_distinct_singletons() {
     use tunnel_http_forward::proxy::WORKLOAD_AUTHORIZATION;
     let mut headers = http::HeaderMap::new();
@@ -1870,6 +2037,15 @@ fn proxy_credentials_are_distinct_singletons() {
         headers.insert(WORKLOAD_AUTHORIZATION, invalid.parse().unwrap());
         assert!(validate_proxy_credentials(&headers).is_err());
     }
+    headers.insert("user-context", "delegation.test".parse().unwrap());
+    headers.insert(
+        WORKLOAD_AUTHORIZATION,
+        "Basic delegation.test".parse().unwrap(),
+    );
+    assert!(validate_proxy_credentials(&headers).is_err());
+    headers.insert("authorization", "bEaReR   caller.test".parse().unwrap());
+    headers.insert(WORKLOAD_AUTHORIZATION, "Basic caller.test".parse().unwrap());
+    assert!(validate_proxy_credentials(&headers).is_err());
     let workload = http::HeaderValue::from_static("Bearer workload.test");
     headers.insert(WORKLOAD_AUTHORIZATION, workload.clone());
     assert_eq!(validate_proxy_credentials(&headers), Ok(true));
@@ -1881,6 +2057,94 @@ fn proxy_credentials_are_distinct_singletons() {
     strip_public_credentials(&mut headers, &tunnel_http_forward::HeaderPolicy::new());
     assert!(has_http_proxy_headers(&headers));
     assert!(headers.get("authorization").is_none());
+}
+
+#[test]
+fn addressed_proofs_and_service_authorization_are_independent() {
+    let mut headers = HeaderMap::new();
+    headers.insert("authorization", "DPoP application".parse().unwrap());
+    headers.insert("user-context", "untrusted".parse().unwrap());
+    let proof = forward_credentials(&headers, Some("Bearer host")).unwrap();
+    assert_eq!(proof.authorization, Some("Bearer host"));
+    assert!(proof.user_context.is_none());
+    assert_eq!(headers["authorization"], "DPoP application");
+    headers.insert("authorization", "Basic host".parse().unwrap());
+    assert!(forward_credentials(&headers, Some("Bearer host")).is_err());
+    headers.append("authorization", "Bearer other".parse().unwrap());
+    assert!(forward_credentials(&headers, Some("Bearer host")).is_err());
+}
+
+#[test]
+fn exit_group_headers_select_the_exact_caller_policy() {
+    let headers = http::HeaderMap::new();
+    assert_eq!(
+        caller_route_for(&PublicForwardTarget::HttpProxy, &headers),
+        tunnel_catalog::CallerRoute::HttpForward
+    );
+
+    let mut group = http::HeaderMap::new();
+    group.insert(
+        tunnel_http_forward::proxy::EXIT_NODE_GROUP_ID,
+        http::HeaderValue::from_static("malformed-still-selects-group-policy"),
+    );
+    assert_eq!(
+        caller_route_for(&PublicForwardTarget::HttpProxy, &group),
+        tunnel_catalog::CallerRoute::ExitGroup
+    );
+    assert_eq!(
+        caller_route_for(
+            &PublicForwardTarget::ServicePath {
+                device: "device".to_owned(),
+                service: "service".to_owned(),
+            },
+            &group,
+        ),
+        tunnel_catalog::CallerRoute::HttpForward
+    );
+}
+
+#[test]
+fn proxy_identity_assertions_are_removed_but_workload_authorization_is_preserved() {
+    use tunnel_http_forward::proxy::WORKLOAD_AUTHORIZATION;
+
+    let mut headers = http::HeaderMap::new();
+    headers.insert(
+        "x-auth-request-user",
+        http::HeaderValue::from_static("alice"),
+    );
+    headers.insert("x-amzn-oidc-data", http::HeaderValue::from_static("opaque"));
+    headers.insert(
+        "x-ms-client-principal",
+        http::HeaderValue::from_static("opaque"),
+    );
+    headers.insert(
+        WORKLOAD_AUTHORIZATION,
+        http::HeaderValue::from_static("Bearer app"),
+    );
+
+    let private = [
+        "client-cert",
+        "client-cert-chain",
+        "user-context",
+        "agent-uplink-actor",
+        "x-agent-uplink-gateway-credential",
+    ];
+    for name in private {
+        headers.append(name, http::HeaderValue::from_static("first"));
+        headers.append(name, http::HeaderValue::from_static("second"));
+    }
+    strip_client_claims(&mut headers);
+    for name in private {
+        assert!(!headers.contains_key(name), "{name}");
+    }
+    assert!(!headers.contains_key("x-auth-request-user"));
+    assert!(!headers.contains_key("x-amzn-oidc-data"));
+    assert!(!headers.contains_key("x-ms-client-principal"));
+    assert!(
+        headers
+            .get(WORKLOAD_AUTHORIZATION)
+            .is_some_and(|value| value.to_str().is_ok_and(|value| value == "Bearer app"))
+    );
 }
 
 #[test]
@@ -2638,6 +2902,10 @@ mod waiting_size_tests {
         size_of::<R>()
     }
 
+    fn size7<A, B, C, D, E, F, G, R>(_: impl Fn(A, B, C, D, E, F, G) -> R) -> usize {
+        size_of::<R>()
+    }
+
     /// A handler is allocated whole when its request comes in, and a thousand
     /// may wait for a place. What only a running call needs comes later.
     #[test]
@@ -2645,12 +2913,12 @@ mod waiting_size_tests {
         let sizes = [
             ("proxy", size2(http_proxy_route)),
             ("service", size3(http_forward_route)),
-            ("devices", size3(super::super::list_devices)),
-            ("services", size4(super::super::list_services)),
-            ("echo", size5(super::super::echo)),
-            ("stream", size5(super::super::echo_stream)),
-            ("descriptor", size5(super::super::fs::serve_descriptor)),
-            ("session", size6(super::super::fs::upgrade_session)),
+            ("devices", size4(super::super::list_devices)),
+            ("services", size5(super::super::list_services)),
+            ("echo", size6(super::super::echo)),
+            ("stream", size6(super::super::echo_stream)),
+            ("descriptor", size6(super::super::fs::serve_descriptor)),
+            ("session", size7(super::super::fs::upgrade_session)),
         ];
         println!("{sizes:?}, running {}", size3(forward_with_place));
         for (name, size) in sizes {

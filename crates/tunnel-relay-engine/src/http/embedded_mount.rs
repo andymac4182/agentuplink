@@ -3,16 +3,16 @@
 use std::sync::Arc;
 
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::State,
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{any, get},
 };
-use tunnel_catalog::OidcVerifier;
+use tunnel_catalog::{CallerAuth, CallerRoute, OidcVerifier};
 use uuid::Uuid;
 
-use super::{HttpState, Request};
+use super::{HttpState, Request, forward::HttpProxyMount};
 
 /// One opt-in HTTP mount that always addresses the configured device and
 /// service. Requests may choose an origin-form path and query, but cannot
@@ -20,9 +20,8 @@ use super::{HttpState, Request};
 #[derive(Clone)]
 pub struct EmbeddedHttpMount {
     pub(crate) path: String,
-    pub(crate) device_id: Uuid,
-    pub(crate) service_id: Uuid,
-    pub(crate) oidc: Arc<OidcVerifier>,
+    caller_auth: Arc<CallerAuth>,
+    mount: HttpProxyMount,
 }
 
 impl EmbeddedHttpMount {
@@ -44,11 +43,14 @@ impl EmbeddedHttpMount {
         if device_id.is_nil() || service_id.is_nil() {
             return Err("embedded HTTP mount identifiers must not be nil");
         }
+        let caller_auth = Arc::new(
+            CallerAuth::oidc(oidc).map_err(|_| "invalid mount caller policy")?,
+        );
+        let mount = HttpProxyMount::from_embedded(&path, device_id, service_id, Arc::clone(&caller_auth));
         Ok(Self {
             path,
-            device_id,
-            service_id,
-            oidc,
+            caller_auth,
+            mount,
         })
     }
 
@@ -63,6 +65,9 @@ impl EmbeddedHttpMount {
 pub(crate) fn validate_mounts(mounts: &[EmbeddedHttpMount]) -> Result<(), &'static str> {
     if mounts.is_empty() {
         return Err("embedded HTTP mounts must not be empty");
+    }
+    if mounts.len() > super::forward::MAX_HTTP_PROXY_MOUNTS {
+        return Err("an HTTP export set may contain at most 64 fixed mounts");
     }
     const RESERVED: &[&str] = &[
         "/.well-known",
@@ -103,9 +108,8 @@ fn paths_overlap(left: &str, right: &str) -> bool {
 #[derive(Clone)]
 struct MountState {
     relay: HttpState,
-    device_id: Uuid,
-    service_id: Uuid,
-    mount_path: String,
+    mount: HttpProxyMount,
+    caller_auth: Arc<CallerAuth>,
     metadata_path: String,
 }
 
@@ -118,7 +122,6 @@ pub(crate) fn add_routes(
 ) -> Router<HttpState> {
     for mount in mounts {
         let mut fields = (**state).clone();
-        fields.oidc = Some(Arc::clone(&mount.oidc));
         if let Some(exports) = fields.http_forward.as_ref() {
             let resource_prefix = format!("{}{}", exports.mount_prefix(), mount.path);
             fields.http_forward = Some(Arc::new(
@@ -132,9 +135,8 @@ pub(crate) fn add_routes(
         );
         let route_state = MountState {
             relay: HttpState::from(fields),
-            device_id: mount.device_id,
-            service_id: mount.service_id,
-            mount_path: mount.path.clone(),
+            mount: mount.mount.clone(),
+            caller_auth: Arc::clone(&mount.caller_auth),
             metadata_path: metadata_path.clone(),
         };
         router = router
@@ -177,45 +179,11 @@ async fn embedded_http_route(State(state): State<MountState>, mut request: Reque
         return StatusCode::BAD_REQUEST.into_response();
     }
 
-    let Some(path_and_query) = request.uri().path_and_query().map(|value| value.as_str()) else {
-        return StatusCode::BAD_REQUEST.into_response();
-    };
-    let Some(suffix) = path_and_query.strip_prefix(&state.mount_path) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    let suffix = if suffix.is_empty() {
-        "/".to_owned()
-    } else if suffix.starts_with('?') {
-        format!("/{suffix}")
-    } else if suffix.starts_with('/') {
-        suffix.to_owned()
-    } else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    let Ok(uri) = suffix.parse::<http::Uri>() else {
-        return StatusCode::BAD_REQUEST.into_response();
-    };
-    *request.uri_mut() = uri;
-
-    // This mount is intentionally a closed ingress boundary. Only the
-    // ordinary request fields understood by the default proxy profile and a
-    // single relay bearer survive. Cookies, credentials, identity fields and
-    // caller-defined headers do not enter the tunnel.
+    // Preserve the original request head for verification. The shared
+    // fixed-mount route selects the device and strips the origin path.
     retain_forwardable_headers(request.headers_mut());
-    let Some(device) = HeaderValue::from_str(&state.device_id.to_string()).ok() else {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    };
-    let Some(service) = HeaderValue::from_str(&state.service_id.to_string()).ok() else {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    };
-    request
-        .headers_mut()
-        .insert(tunnel_http_forward::proxy::EXIT_NODE_ID, device);
-    request
-        .headers_mut()
-        .insert(tunnel_http_forward::proxy::SERVICE_ID, service);
-
-    crate::http::forward::http_proxy_route(axum::extract::State(state.relay), request).await
+    super::forward::http_proxy_mount_route(State(state.relay), Extension(state.mount), request)
+        .await
 }
 
 fn has_workload_credentials(headers: &HeaderMap) -> bool {
@@ -284,9 +252,7 @@ async fn protected_resource_metadata(
     State(state): State<MountState>,
     request: Request,
 ) -> Response {
-    let (Some(exports), Some(oidc)) =
-        (state.relay.http_forward.as_ref(), state.relay.oidc.as_ref())
-    else {
+    let Some(exports) = state.relay.http_forward.as_ref() else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let Some(origin) = crate::http::forward::authorization::resource_origin(
@@ -302,12 +268,20 @@ async fn protected_resource_metadata(
         .strip_prefix(&state.metadata_path)
         .unwrap_or_default();
     let resource = format!("{origin}{}{suffix}", exports.mount_prefix());
+    let authorization_servers: Vec<_> = state
+        .caller_auth
+        .metadata_for(CallerRoute::HttpForward)
+        .map(|metadata| metadata.authorization_server)
+        .into_iter()
+        .collect();
     (
         StatusCode::OK,
         Json(serde_json::json!({
             "resource": resource,
-            "authorization_servers": [oidc.config().issuer.clone()],
-            "scopes_supported": crate::http::forward::authorization::scopes_supported(oidc),
+            "authorization_servers": authorization_servers,
+            "scopes_supported": super::forward::authorization::scopes_supported_for_caller_auth(
+                &state.caller_auth, CallerRoute::HttpForward
+            ),
             "bearer_methods_supported": ["header"],
             "resource_name": "Embedded HTTP mount",
         })),

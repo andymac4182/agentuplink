@@ -176,10 +176,13 @@ pub enum DeviceAuth {
     Mtls,
     /// In the protocol, after the WebSocket upgrade: the device signs the
     /// relay's single-use challenge. For a relay behind a TLS-terminating
-    /// proxy, which a client certificate cannot reach. The TLS handshake then
-    /// presents no client certificate.
+    /// proxy. TLS can independently authenticate a viewer to the proxy.
     #[serde(rename = "key-proof")]
     KeyProof,
+    /// Authenticate the edge with viewer mTLS and prove possession of the
+    /// same device credential to the relay on each upgraded WebSocket.
+    #[serde(rename = "mtls-and-key-proof")]
+    MtlsAndKeyProof,
 }
 
 /// The physical device-to-relay transport selected by `[connection]`.
@@ -238,7 +241,7 @@ pub struct ConnectionConfig {
     /// The state behind [`Self::tcp_start`]. Never part of a profile document.
     #[serde(skip)]
     pub tcp_start_state: TcpStartState,
-    /// `"mtls"` (default) or `"key-proof"`.
+    /// `"mtls"` (default), `"key-proof"` or `"mtls-and-key-proof"`.
     pub device_auth: DeviceAuth,
     /// An HTTP proxy to reach the relay through, `http://host:port`. The
     /// client sends `CONNECT` and runs TLS to the relay inside the tunnel, so
@@ -356,7 +359,16 @@ impl ConnectionConfig {
                     "connection.attachment_ticket_header requires connection.transport = \"websocket\"",
                 ));
             }
-            validated_attachment_ticket_header(name)?;
+            let header = validated_attachment_ticket_header(name)?;
+            if header == http::HeaderName::from_static(
+                crate::gateway_credential::GATEWAY_CREDENTIAL_HEADER,
+            ) || header == http::HeaderName::from_static(
+                crate::gateway_credential::GATEWAY_CREDENTIAL_DENIAL_HEADER,
+            ) {
+                return Err(SessionConfigError::Invalid(
+                    "connection.attachment_ticket_header conflicts with a reserved gateway credential header",
+                ));
+            }
         }
         Ok(())
     }
@@ -810,6 +822,14 @@ mod gateway_option_tests {
             );
         }
 
+        connection.attachment_ticket_header = Some("x-session-ticket".to_owned());
+        for name in [
+            crate::gateway_credential::GATEWAY_CREDENTIAL_HEADER,
+            crate::gateway_credential::GATEWAY_CREDENTIAL_DENIAL_HEADER,
+        ] {
+            connection.attachment_ticket_header = Some(name.to_owned());
+            assert!(connection.validate_gateway_options().is_err(), "{name}");
+        }
         connection.attachment_ticket_header = Some("x-session-ticket".to_owned());
         connection.transport = ConnectionTransport::Masque;
         assert!(invalid(&connection).contains("websocket"));

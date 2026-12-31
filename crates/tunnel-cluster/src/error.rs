@@ -312,13 +312,15 @@ pub enum EnvelopeValidationError {
     DeviceCertificateExpired,
     DeviceBindingMismatch,
     DeviceBindingExpired,
-    ConsumerBearerMissing,
-    ConsumerBearerOwnerMismatch,
-    OwnerJwtValidationRequired,
-    OwnerJwtExpired,
-    OwnerJwtTenantMismatch,
-    OwnerJwtScopeMissing,
-    InvalidConsumerBearer,
+    ConsumerContextMissing,
+    ConsumerContextOwnerMismatch,
+    ConsumerContextExpired,
+    ConsumerContextIdentityMismatch,
+    OwnerCallerValidationRequired,
+    OwnerCallerExpired,
+    OwnerCallerTenantMismatch,
+    OwnerCallerScopeMissing,
+    InvalidVerifiedCaller,
 }
 
 impl fmt::Display for EnvelopeValidationError {
@@ -347,13 +349,17 @@ impl fmt::Display for EnvelopeValidationError {
             Self::DeviceCertificateExpired => "device certificate is expired",
             Self::DeviceBindingMismatch => "device authentication binding does not match request",
             Self::DeviceBindingExpired => "device authentication binding is expired",
-            Self::ConsumerBearerMissing => "consumer bearer is missing",
-            Self::ConsumerBearerOwnerMismatch => "consumer bearer is not bound to this owner",
-            Self::OwnerJwtValidationRequired => "owner JWT validation is required",
-            Self::OwnerJwtExpired => "owner JWT is expired",
-            Self::OwnerJwtTenantMismatch => "owner JWT tenant does not match destination",
-            Self::OwnerJwtScopeMissing => "owner JWT does not contain the requested scope",
-            Self::InvalidConsumerBearer => "consumer bearer is invalid",
+            Self::ConsumerContextMissing => "verified caller context is missing",
+            Self::ConsumerContextOwnerMismatch => "verified caller is not bound to this owner",
+            Self::ConsumerContextExpired => "verified caller context is expired",
+            Self::ConsumerContextIdentityMismatch => {
+                "verified caller does not match catalog identity"
+            }
+            Self::OwnerCallerValidationRequired => "owner caller validation is required",
+            Self::OwnerCallerExpired => "owner caller context is expired",
+            Self::OwnerCallerTenantMismatch => "owner caller tenant does not match destination",
+            Self::OwnerCallerScopeMissing => "owner caller does not contain the requested scope",
+            Self::InvalidVerifiedCaller => "verified caller context is invalid",
         };
         formatter.write_str(message)
     }

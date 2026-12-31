@@ -405,6 +405,8 @@ impl Fixture {
             .map_err(|_| "device key file")?;
         let client_config = ConnectConfig {
             device_id: device.id.to_string(),
+            gateway_credential_file: None,
+            viewer_mtls: None,
             relay_url: format!(
                 "wss://localhost:{}/v1/tunnel/control",
                 relays[1].device.port()

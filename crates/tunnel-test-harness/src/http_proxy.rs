@@ -122,6 +122,7 @@ async fn run_scenario(harness: &RunningHarness) -> Result<()> {
             response_body_bytes: None,
             deadline_seconds: Some(60),
             public_url: None,
+            mounts: Vec::new(),
         }
         .exports()
         .map_err(|error| HarnessError::InvalidInput(format!("HTTP proxy exports: {error}")))?;
@@ -2057,6 +2058,8 @@ async fn connect_proxies(
     let config = ConnectConfig {
         device_id: device.id.to_string(),
         relay_url: format!("wss://localhost:{}/v1/tunnel/control", edge_addr.port()),
+        gateway_credential_file: None,
+        viewer_mtls: None,
         credentials: CredentialConfig {
             client_certificate: certificate,
             client_key: key,

@@ -546,10 +546,9 @@ use super::{
     PeerEchoLookahead, PeerEchoLookaheadFull, PeerEchoSignal, PeerEchoTermination,
     ROTATION_FREEZE_CODE, RemoteConsumerEnd, RemoteConsumerPhase, RemoteConsumerRefused,
     RemoteConsumerStep, RemoteConsumerTurn, control_refusal_close, echo_failure_response,
-    forwarded_bearer_token, forwarded_control_refusal_status, is_no_live_owner,
-    local_consumer_admission_response, method_not_allowed, owner_busy_close,
-    peer_consumer_diagnostic_outcome, peer_failure_response, remote_control_refusal_close,
-    service_resolution_response, stream_limit_response,
+    forwarded_control_refusal_status, is_no_live_owner, local_consumer_admission_response,
+    method_not_allowed, owner_busy_close, peer_consumer_diagnostic_outcome, peer_failure_response,
+    remote_control_refusal_close, service_resolution_response, stream_limit_response,
 };
 use crate::runtime::StreamTerminalCause;
 use crate::{
@@ -1024,25 +1023,36 @@ fn the_peer_echo_lookahead_holds_exactly_one_event() {
 }
 
 #[test]
-fn forwarded_bearer_contains_only_the_validated_token() {
+fn caller_credential_extraction_rejects_duplicate_fields_and_combined_values() {
     let mut headers = HeaderMap::new();
-    for authorization in [
-        "Bearer synthetic.jwt.signature",
-        "bearer synthetic.jwt.signature",
-    ] {
-        headers.insert(
-            header::AUTHORIZATION,
-            HeaderValue::from_static(authorization),
-        );
-        assert_eq!(forwarded_bearer_token(&headers), "synthetic.jwt.signature");
-    }
+    headers.append(
+        header::AUTHORIZATION,
+        HeaderValue::from_static("Bearer one"),
+    );
+    headers.append(
+        header::AUTHORIZATION,
+        HeaderValue::from_static("Bearer two"),
+    );
+    assert!(matches!(
+        super::discovery::caller_credentials(&headers),
+        Err(tunnel_catalog::CallerAuthError::AmbiguousCredential)
+    ));
+    headers.clear();
     headers.insert(
         header::AUTHORIZATION,
-        HeaderValue::from_static("Basic synthetic"),
+        HeaderValue::from_static("Bearer one, Bearer two"),
     );
-    assert!(forwarded_bearer_token(&headers).is_empty());
+    assert!(matches!(
+        super::discovery::caller_credentials(&headers),
+        Err(tunnel_catalog::CallerAuthError::AmbiguousCredential)
+    ));
     headers.clear();
-    assert!(forwarded_bearer_token(&headers).is_empty());
+    headers.append("user-context", HeaderValue::from_static("uct-one"));
+    headers.append("user-context", HeaderValue::from_static("uct-two"));
+    assert!(matches!(
+        super::discovery::caller_credentials(&headers),
+        Err(tunnel_catalog::CallerAuthError::AmbiguousCredential)
+    ));
 }
 
 #[test]
@@ -1773,8 +1783,8 @@ async fn stream_limit_response_is_exactly_bounded_and_pre_dispatch() {
 
 #[cfg(test)]
 mod consumer_authentication_status_tests {
-    use super::super::{StatusCode, consumer_authentication_response};
-    use tunnel_catalog::{CatalogError, OidcError};
+    use super::super::{StatusCode, caller_authentication_response};
+    use tunnel_catalog::{CallerAuthError, CallerVerificationError, CatalogError};
 
     #[tokio::test]
     async fn a_catalog_failure_is_unavailable_not_a_credential_rejection() {
@@ -1782,10 +1792,11 @@ mod consumer_authentication_status_tests {
         // consumer holding good credentials that they were refused, and is
         // indistinguishable at the HTTP boundary from a real refusal.
         for error in [
-            OidcError::Catalog(CatalogError::Conflict("catalog unreachable")),
-            OidcError::InvalidConfiguration,
+            CallerAuthError::Catalog(CatalogError::Conflict("catalog unreachable")),
+            CallerAuthError::InvalidPolicy,
+            CallerAuthError::Verification(CallerVerificationError::Unavailable),
         ] {
-            let response = consumer_authentication_response(&error, "unit");
+            let response = caller_authentication_response(&error, "unit");
             assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
             assert!(
                 !response
@@ -1808,21 +1819,21 @@ mod consumer_authentication_status_tests {
         // `InsufficientScope` is no longer among them: since M6-C53 it is a
         // `403`, asserted in `consumer_refusal_tests`.
         for error in [
-            OidcError::MissingBearer,
-            OidcError::InvalidToken,
-            OidcError::ClaimsRejected,
-            OidcError::DisallowedAlgorithm,
-            OidcError::MissingKeyId,
-            OidcError::UnknownKey,
-            OidcError::UnknownConsumer,
+            CallerAuthError::MissingCredential,
+            CallerAuthError::Verification(CallerVerificationError::InvalidCredential),
+            CallerAuthError::Verification(CallerVerificationError::Rejected),
+            CallerAuthError::AmbiguousCredential,
+            CallerAuthError::UnexpectedCredential,
+            CallerAuthError::Expired,
+            CallerAuthError::UnknownConsumer,
         ] {
-            let response = consumer_authentication_response(&error, "unit");
+            let response = caller_authentication_response(&error, "unit");
             assert_eq!(
                 response.status(),
                 StatusCode::UNAUTHORIZED,
                 "an evaluated credential failure must stay a rejection"
             );
-            let expected = if matches!(error, OidcError::MissingBearer) {
+            let expected = if matches!(error, CallerAuthError::MissingCredential) {
                 "Bearer"
             } else {
                 "Bearer error=\"invalid_token\""

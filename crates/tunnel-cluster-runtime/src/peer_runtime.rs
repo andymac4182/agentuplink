@@ -56,7 +56,7 @@ pub use types::{
     PeerBindingFuture, PeerBindingProvider, PeerIngressHandler, PeerIngressHandlerFuture,
     PeerOpenDiagnostic, PeerOpenDiagnosticStage, PeerRuntimeError, PeerRuntimeHandler,
     PeerUnreadyDiagnostics, STREAM_LIMIT_RETRY_AFTER_MS, device_authentication_context,
-    forwarded_consumer_bearer, names,
+    forwarded_caller_context, names,
 };
 
 #[cfg(test)]

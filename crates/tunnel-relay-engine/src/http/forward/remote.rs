@@ -430,7 +430,9 @@ pub(super) async fn open_remote_http_exchange(
     peer: &PeerRuntime,
     route: &OwnerRoute,
     service_id: Uuid,
-    bearer_token: &str,
+    verified_caller: &VerifiedCaller,
+    public_route: CallerRoute,
+    is_upgrade: bool,
     request_id: String,
     diagnostic: &PeerOpenDiagnostic,
     hints: ForwardHints,
@@ -438,7 +440,8 @@ pub(super) async fn open_remote_http_exchange(
     dispatch: Option<&mut HttpDispatch>,
 ) -> Result<PeerExchange, PeerRuntimeError> {
     let destination = Destination::new(route.owner_token().clone(), service_id);
-    let bearer = forwarded_consumer_bearer(bearer_token, route.owner_token().clone())?;
+    let caller = forwarded_caller_context(verified_caller.clone(), route.owner_token().clone())
+        .map_err(|_| PeerRuntimeError::PeerIdentityMismatch)?;
     let envelope = RequestEnvelope::new(
         InternalRoute::ConsumerStreams,
         request_id.clone(),
@@ -449,7 +452,9 @@ pub(super) async fn open_remote_http_exchange(
         InternalRequest::ConsumerStreams(tunnel_cluster::envelope::ConsumerStreamsRequest {
             stream_id: request_id,
             required_scope: operation.to_owned(),
-            bearer,
+            public_route,
+            is_upgrade,
+            caller,
             bytes: Vec::new(),
         }),
     );
@@ -756,8 +761,8 @@ pub(super) async fn pump_inbound_shared<R: CarrierReader>(
 }
 
 /// Relay one forwarded HTTP exchange between the peer hop and the owner
-/// actor.  The owner admits the stream itself (after re-authenticating the
-/// forwarded token and re-authorizing the grant), remains the only authority
+/// actor.  The owner admits the stream itself (after checking the forwarded
+/// caller context and re-authorizing the grant), remains the only authority
 /// for its tunnel sequences, and re-validates both record directions against
 /// its own copy of the export profile.  An owner without an export profile
 /// cannot validate and refuses the stream before admitting it.

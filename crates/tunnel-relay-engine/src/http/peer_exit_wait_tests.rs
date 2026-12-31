@@ -26,6 +26,8 @@ use crate::{
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::{sync::Semaphore, task::JoinHandle, time::Instant};
 
+#[path = "peer_caller_tests.rs"]
+pub(super) mod caller;
 #[path = "peer_exit_group_tests.rs"]
 mod group;
 
@@ -181,7 +183,7 @@ impl ProxyIngress {
         let state = HttpState::from(HttpStateFields {
             handle: Arc::new(relays.ingress.clone()),
             catalog: Some(gate.clone()),
-            oidc: Some(Arc::clone(&relays.oidc)),
+            caller_auth: Arc::clone(&relays.caller_auth),
             limits,
             admission: Arc::clone(&admission),
             scoped_admission: Arc::clone(&scoped),
@@ -337,6 +339,10 @@ impl ProxyIngress {
     /// Complete the ordinary authorization challenge and consume the
     /// request through FIN. The exit now owes the caller an HTTP response.
     async fn receive_read(&mut self, open: &tunnel_protocol::Open) -> u64 {
+        self.receive_request(open).await.0
+    }
+
+    async fn receive_request(&mut self, open: &tunnel_protocol::Open) -> (u64, Vec<u8>) {
         use tunnel_protocol::{AuthorizationChallenge, Frame, FrameKind};
 
         let challenge = AuthorizationChallenge::new(
@@ -382,7 +388,7 @@ impl ProxyIngress {
                 .await
                 .expect("deliver ACK");
             if frame.kind == FrameKind::Fin {
-                return sequence;
+                return (sequence, request);
             }
         }
     }

@@ -50,6 +50,7 @@ pub(crate) fn relay_exports() -> Result<HttpForwardExports> {
         response_body_bytes: None,
         deadline_seconds: None,
         public_url: None,
+        mounts: Vec::new(),
     }
     .exports()
     .map_err(|error| HarnessError::InvalidInput(format!("HTTP proxy exports: {error}")))

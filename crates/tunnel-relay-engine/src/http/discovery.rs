@@ -4,12 +4,23 @@ pub(super) async fn list_devices(
     State(state): State<HttpState>,
     connection: Connection,
     headers: HeaderMap,
+    extensions: CallerRequestExtensions,
 ) -> Response {
-    let (claims, _permit) = match enter(&state, &headers, connection.as_deref(), "devices").await {
+    let (caller, _permit) = match enter(
+        &state,
+        &headers,
+        connection.as_deref(),
+        CallerRoute::Discovery,
+        "devices:list",
+        "devices",
+        &extensions,
+    )
+    .await
+    {
         Ok(entered) => entered,
         Err(response) => return response,
     };
-    let principal = match resolve(&state, claims, "devices").await {
+    let principal = match resolve(&state, caller, "devices").await {
         Ok(principal) => principal,
         Err(response) => return response,
     };
@@ -34,13 +45,24 @@ pub(super) async fn list_services(
     State(state): State<HttpState>,
     connection: Connection,
     headers: HeaderMap,
+    extensions: CallerRequestExtensions,
     Path(device): Path<String>,
 ) -> Response {
-    let (claims, _permit) = match enter(&state, &headers, connection.as_deref(), "services").await {
+    let (caller, _permit) = match enter(
+        &state,
+        &headers,
+        connection.as_deref(),
+        CallerRoute::Discovery,
+        "services:list",
+        "services",
+        &extensions,
+    )
+    .await
+    {
         Ok(entered) => entered,
         Err(response) => return response,
     };
-    let principal = match resolve(&state, claims, "services").await {
+    let principal = match resolve(&state, caller, "services").await {
         Ok(principal) => principal,
         Err(response) => return response,
     };
@@ -214,29 +236,95 @@ pub(super) async fn enter(
     state: &HttpState,
     headers: &HeaderMap,
     connection: Option<&tunnel_transport::ConnectionStanding>,
+    route: CallerRoute,
+    operation: &'static str,
+    route_label: &'static str,
+    extensions: &CallerRequestExtensions,
+) -> Result<(VerifiedCaller, OwnedSemaphorePermit), Response> {
+    if state.catalog.is_none() {
+        return Err(catalog_missing_response());
+    }
+    let credentials = caller_credentials(headers)
+        .map_err(|error| caller_authentication_response(&error, route_label))?;
+    let context = CallerRequestContext {
+        route,
+        operation,
+        is_upgrade: matches!(
+            route,
+            CallerRoute::Streaming | CallerRoute::WebSocketUpgrade
+        ),
+        original_path: None,
+        transport_identity: extensions.transport_identity,
+    };
+    state
+        .enter(
+            credentials,
+            context,
+            extensions.trusted_context.as_ref(),
+            connection,
+        )
+        .await
+        .map_err(|refused| refused.response(route_label))
+}
+
+pub(super) fn caller_credentials(
+    headers: &HeaderMap,
+) -> Result<CallerCredentials<'_>, CallerAuthError> {
+    fn unique<'a>(
+        headers: &'a HeaderMap,
+        name: &'static str,
+    ) -> Result<Option<&'a str>, CallerAuthError> {
+        let mut values = headers.get_all(name).iter();
+        let Some(value) = values.next() else {
+            return Ok(None);
+        };
+        if values.next().is_some() || value.as_bytes().contains(&b',') {
+            return Err(CallerAuthError::AmbiguousCredential);
+        }
+        let value = value.to_str().map_err(|_| {
+            CallerAuthError::Verification(CallerVerificationError::InvalidCredential)
+        })?;
+        Ok(Some(value))
+    }
+
+    Ok(CallerCredentials {
+        authorization: unique(headers, "authorization")?,
+        user_context: unique(headers, "user-context")?,
+    })
+}
+
+/// Resolve the verified caller's effective user through the authoritative
+/// tenant catalog. A request never supplies the tenant as authority.
+pub(super) async fn resolve(
+    state: &HttpState,
+    caller: VerifiedCaller,
     route: &'static str,
-) -> Result<(ValidatedClaims, OwnedSemaphorePermit), Response> {
-    let Some(oidc) = state.oidc.as_ref().filter(|_| state.catalog.is_some()) else {
+) -> Result<tunnel_catalog::AuthenticatedConsumer, Response> {
+    let Some(catalog) = state.catalog.as_ref() else {
         return Err(catalog_missing_response());
     };
     state
-        .enter(oidc, bearer(headers), connection)
+        .caller_auth
+        .resolve(&**catalog, caller, None, CallerRoute::Discovery)
         .await
-        .map_err(|refused| refused.response(route))
+        .map_err(|error| caller_authentication_response(&error, route))
 }
 
-/// The catalog's identity for the claims [`enter`] proved.
-pub(super) async fn resolve(
+pub(super) async fn resolve_for_scope(
     state: &HttpState,
-    claims: tunnel_catalog::ValidatedClaims,
-    route: &'static str,
-) -> Result<tunnel_catalog::AuthenticatedConsumer, Response> {
-    let (Some(catalog), Some(oidc)) = (state.catalog.as_ref(), state.oidc.as_ref()) else {
+    caller: VerifiedCaller,
+    route: CallerRoute,
+    operation: &str,
+    route_label: &'static str,
+) -> Result<tunnel_catalog::ValidatedAccessToken, Response> {
+    let Some(catalog) = state.catalog.as_ref() else {
         return Err(catalog_missing_response());
     };
-    oidc.resolve(&**catalog, claims, None)
+    state
+        .caller_auth
+        .resolve_for_scope(&**catalog, caller, None, route, operation)
         .await
-        .map_err(|error| consumer_authentication_response(&error, route))
+        .map_err(|error| caller_authentication_response(&error, route_label))
 }
 
 /// The connection a request came on, where the listener makes room.
@@ -310,44 +398,66 @@ pub(crate) const CONSUMER_TOKEN_REFUSED: &str = "the consumer access token was n
 /// * A catalog the relay could not reach is `503`: the credential was never
 ///   evaluated, and reporting a rejection would tell a consumer holding good
 ///   credentials that they were refused.
-pub(crate) fn classify_consumer_refusal(error: &OidcError) -> ConsumerRefusal {
+pub(super) fn classify_caller_refusal(error: &CallerAuthError) -> ConsumerRefusal {
+    use CallerAuthError::Verification;
+    use CallerVerificationError as VerificationError;
+
     let refused = |stage| ConsumerRefusal {
         status: StatusCode::UNAUTHORIZED,
         message: CONSUMER_TOKEN_REFUSED,
         stage,
         challenge: Some("Bearer error=\"invalid_token\""),
     };
+    let unavailable = |stage| ConsumerRefusal {
+        status: StatusCode::SERVICE_UNAVAILABLE,
+        message: "consumer authorization is unavailable",
+        stage,
+        challenge: None,
+    };
     match error {
-        OidcError::Catalog(_) => ConsumerRefusal {
-            status: StatusCode::SERVICE_UNAVAILABLE,
-            message: "consumer authorization is unavailable",
-            stage: "identity_lookup_unavailable",
-            challenge: None,
-        },
-        OidcError::MissingBearer => ConsumerRefusal {
-            status: StatusCode::UNAUTHORIZED,
-            message: "a consumer access token is required",
-            stage: "bearer",
-            challenge: Some("Bearer"),
-        },
-        OidcError::InvalidToken => refused("token"),
-        OidcError::DisallowedAlgorithm => refused("algorithm"),
-        OidcError::MissingKeyId | OidcError::UnknownKey => refused("kid"),
-        OidcError::ClaimsRejected => refused("claims"),
-        OidcError::UnknownConsumer => refused("identity"),
-        // The relay's own verifier configuration, not the consumer's token:
-        // a server-side fault, so the consumer is told it is unavailable.
-        OidcError::InvalidConfiguration => ConsumerRefusal {
-            status: StatusCode::SERVICE_UNAVAILABLE,
-            message: "consumer authorization is unavailable",
-            stage: "verifier_configuration",
-            challenge: None,
-        },
-        OidcError::InsufficientScope => ConsumerRefusal {
+        CallerAuthError::Catalog(_) => unavailable("identity_lookup_unavailable"),
+        CallerAuthError::CapacityExhausted | CallerAuthError::VerificationTimedOut => {
+            unavailable("verification_capacity")
+        }
+        Verification(VerificationError::Unavailable) => unavailable("verifier_unavailable"),
+        CallerAuthError::InvalidPolicy => unavailable("verifier_configuration"),
+        CallerAuthError::MissingTrustedContext => unavailable("trusted_context_missing"),
+        CallerAuthError::MissingCredential | Verification(VerificationError::MissingCredential) => {
+            ConsumerRefusal {
+                status: StatusCode::UNAUTHORIZED,
+                message: "a consumer access token is required",
+                stage: "bearer",
+                challenge: Some("Bearer"),
+            }
+        }
+        Verification(VerificationError::InvalidCredential) => refused("token"),
+        Verification(VerificationError::DisallowedAlgorithm) => refused("algorithm"),
+        Verification(VerificationError::UnrecognizedKey) => refused("kid"),
+        CallerAuthError::Expired | Verification(VerificationError::Expired) => refused("claims"),
+        CallerAuthError::UnknownConsumer => refused("identity"),
+        CallerAuthError::UnexpectedCredential
+        | CallerAuthError::AmbiguousCredential
+        | CallerAuthError::InvalidContext
+        | Verification(VerificationError::DuplicateCredential | VerificationError::Rejected) => {
+            refused("credential_refused")
+        }
+        CallerAuthError::InsufficientPermission
+        | Verification(VerificationError::InsufficientPermission) => ConsumerRefusal {
             status: StatusCode::FORBIDDEN,
             message: "the consumer access token does not grant this route's scope",
             stage: "scope",
             challenge: Some("Bearer error=\"insufficient_scope\""),
+        },
+        CallerAuthError::RouteNotConfigured
+        | CallerAuthError::ActorNotAllowed
+        | CallerAuthError::DelegationNotAllowed
+        | CallerAuthError::IssuerNotAllowed
+        | CallerAuthError::PermissionOutsideCeiling
+        | CallerAuthError::UpgradeMismatch => ConsumerRefusal {
+            status: StatusCode::FORBIDDEN,
+            message: "the consumer identity is not allowed on this route",
+            stage: "identity_kind",
+            challenge: None,
         },
     }
 }
@@ -414,11 +524,13 @@ pub(crate) fn log_consumer_grant_refusal(
     );
 }
 
-/// Map a consumer authentication failure onto the flat-body routes' public
-/// response, and log it (M6-C52).  Every outcome remains `not_dispatched`:
-/// none reaches an owner.
-pub(super) fn consumer_authentication_response(error: &OidcError, route: &'static str) -> Response {
-    let refusal = classify_consumer_refusal(error);
+/// Render provider-neutral caller refusals without including provider error
+/// text, credentials, or identity claims in responses or logs.
+pub(super) fn caller_authentication_response(
+    error: &CallerAuthError,
+    route: &'static str,
+) -> Response {
+    let refusal = classify_caller_refusal(error);
     log_consumer_refusal(route, &refusal);
     let code = match refusal.status {
         StatusCode::SERVICE_UNAVAILABLE => "AUTHORIZATION_UNAVAILABLE",
@@ -437,33 +549,12 @@ pub(super) fn consumer_authentication_response(error: &OidcError, route: &'stati
 /// boundary's existing message while publishing the same safe challenge as
 /// the initial verifier, without manufacturing another refusal log event.
 pub(super) fn refused_consumer_token_response(message: &'static str) -> Response {
-    classify_consumer_refusal(&OidcError::InvalidToken).with_bearer_challenge(error_response(
+    classify_caller_refusal(&CallerAuthError::Expired).with_bearer_challenge(error_response(
         StatusCode::UNAUTHORIZED,
         "UNAUTHORIZED",
         message,
         "not_dispatched",
     ))
-}
-
-pub(super) fn bearer(headers: &HeaderMap) -> &str {
-    let mut values = headers.get_all(header::AUTHORIZATION).iter();
-    let Some(value) = values.next() else {
-        return "";
-    };
-    if values.next().is_some() {
-        return "";
-    }
-    value.to_str().unwrap_or("")
-}
-
-// Called after OIDC validation; peer envelopes carry the raw token and the
-// owner reconstructs the Authorization header for independent validation.
-pub(super) fn forwarded_bearer_token(headers: &HeaderMap) -> &str {
-    let authorization = bearer(headers);
-    authorization
-        .strip_prefix("Bearer ")
-        .or_else(|| authorization.strip_prefix("bearer "))
-        .unwrap_or("")
 }
 
 pub(super) fn parse_uuid(value: &str) -> Result<Uuid, ()> {

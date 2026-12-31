@@ -76,7 +76,7 @@ reach the device origin. `X-Destination-Host` and `X-Destination-Scheme` are
 rejected. The service UUID is not a host selector: it must resolve to the
 selected device's `http-proxy-v1` service and its fixed export.
 
-The relay bearer and workload credential have deliberately different paths:
+For clients that select a target in headers, credentials follow these paths.
 
 | Field | Accepted by | Final destination |
 | --- | --- | --- |
@@ -84,6 +84,19 @@ The relay bearer and workload credential have deliberately different paths:
 | `X-Authorization` | relay only when both forward opt-ins are true | mapped by the exit to upstream `Authorization` |
 | `X-Exit-Node-ID` or `X-Exit-Node-Group-ID` | relay | consumed by relay |
 | `X-Service-ID` | relay | consumed by relay |
+
+When a host selects the service in process with
+[`Addressed`](../crates/tunnel-http-bridge/src/addressed.rs), the host
+supplies the relay bearer separately. In that case an application
+`Authorization` such as DPoP can pass through to a service with
+`pass_through` enabled. A caller cannot create this extension with a header.
+
+The relay discards caller-supplied proxy assertions, `User-Context`,
+`Client-Cert`, `Client-Cert-Chain` and gateway credentials on pass-through
+requests. A trusted HTTPS edge can attach `ForwardedOrigin` alongside
+`Addressed`. The relay then regenerates `X-Forwarded-For`,
+`X-Forwarded-Host` and `X-Forwarded-Proto` from the edge's typed values.
+These fields describe routing. They confer no identity or permissions.
 
 The exact request allowlist is `accept`, `content-type`, `accept-language`, `if-modified-since`, `if-none-match`, and `range`. The exact response allowlist is `content-type`, `content-language`, `etag`, `last-modified`, `accept-ranges`, `content-range`, `cache-control`, and `retry-after`. Each is singleton. `Host` comes from the fixed origin. Cookies, WebSockets and further headers need the [settings below](#settings-of-a-service). The relay authorization, proxy credentials, `CONNECT` and other upgrades without a setting for them, redirects, and forwarding headers are unavailable; origin `Authorization` exists only through the explicit workload mapping described above.
 

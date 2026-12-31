@@ -584,6 +584,13 @@ pub(super) struct BeyondFenceObservation {
 }
 
 impl RunningRelay {
+    /// Resolve when this instance begins stopping, including a listener
+    /// failure. Supervisors can observe several instances without gaining
+    /// cancellation authority. Call [`Self::shutdown`] to join and drain.
+    pub fn shutdown_requested(&self) -> tokio_util::sync::WaitForCancellationFutureOwned {
+        self.cancel.clone().cancelled_owned()
+    }
+
     /// The routes of an embedded relay; `None` for a relay with its own
     /// public listeners.
     #[must_use]
@@ -910,6 +917,12 @@ pub struct ListenerSocketOptions {
     /// Require a pinned CloudFront TLS peer and authenticate the viewer
     /// certificate on every device WebSocket request.
     pub cloudfront: Option<crate::CloudFrontOptions>,
+    /// Only a consumer proxy with one of these client SPKI pins may reach
+    /// the HTTP router. Configure the consumer TLS server for mandatory mTLS.
+    pub consumer_proxy_pins: Option<Arc<[tunnel_transport::SpkiSha256]>>,
+    /// Require a pinned final proxy TLS peer and authenticate the viewer
+    /// certificate on every device WebSocket request.
+    pub protected_proxy: Option<crate::ProtectedProxyOptions>,
     /// Options applied to each accepted public consumer TCP socket.
     pub consumer: tunnel_transport::AcceptedSocketOptions,
     /// Options applied to each accepted device TCP socket. Empty in
@@ -983,8 +996,7 @@ impl Relay {
         .await
     }
 
-    /// [`Self::start`] with explicit listener options (the configured
-    /// `http-forward/1` profiles, socket options).
+    /// [`Self::start`] with explicit ingress profiles and listener options.
     pub async fn start_with_listener_options(
         options: RelayOptions,
         catalog: SharedCatalog,
@@ -1119,22 +1131,29 @@ impl Relay {
             }
             // Library callers can supply an export set without ServeConfig.
             // Refuse an ambiguous catch-all before taking an owner fence.
-            let embedded = matches!(&listeners, PublicListeners::Embedded(_));
-            let has_embedded_http_mounts = !exports.embedded_http_mounts().is_empty();
-            let has_proxy_profile = exports
+            let proxy_profile = exports
                 .profile_ids()
                 .any(|id| id == tunnel_http_forward::proxy::PROFILE_ID);
-            let proxy_only = http::forward::is_http_proxy_only(exports);
-            if (has_proxy_profile && (!proxy_only || embedded != has_embedded_http_mounts))
-                || (has_embedded_http_mounts && (!embedded || !proxy_only))
+            let embedded = matches!(&listeners, PublicListeners::Embedded(_));
+            let has_mounts = !exports.proxy_mounts().is_empty()
+                || !exports.embedded_http_mounts().is_empty();
+            if (proxy_profile && !http::forward::is_http_proxy_only(exports))
+                || (proxy_profile && embedded != has_mounts)
+                || (has_mounts && !proxy_profile)
             {
                 return Err(RelayError::Config(
-                    "http-proxy-v1 requires a dedicated listener, and fixed HTTP mounts require an embedded relay with no other profiles".into(),
+                    "http-proxy-v1 requires a dedicated consumer listener, or fixed mounts on an embedded listener, with no other profiles".into(),
                 ));
             }
         }
         let mut listener_options = listener_options;
         if listener_options.cloudfront.is_some() {
+            if listener_options.protected_proxy.is_some() {
+                return Err(RelayError::Config(
+                    "[cloudfront] and [protected_proxy] are separate device ingress profiles"
+                        .into(),
+                ));
+            }
             let PublicListeners::Sockets { device_tls, .. } = &listeners else {
                 return Err(RelayError::Config(
                     "CloudFront requires a dedicated device listener".into(),
@@ -1145,6 +1164,21 @@ impl Relay {
             {
                 return Err(RelayError::Config(
                     "CloudFront requires an HTTP/1.1 WebSocket origin without device_masque".into(),
+                ));
+            }
+        }
+        if listener_options.protected_proxy.is_some() {
+            let PublicListeners::Sockets { device_tls, .. } = &listeners else {
+                return Err(RelayError::Config(
+                    "[protected_proxy] requires a dedicated device listener".into(),
+                ));
+            };
+            if listener_options.device_masque
+                || device_tls.alpn_protocols.as_slice() != [b"http/1.1"]
+            {
+                return Err(RelayError::Config(
+                    "[protected_proxy] requires an HTTP/1.1 WebSocket origin without device_masque"
+                        .into(),
                 ));
             }
         }
@@ -1274,7 +1308,7 @@ impl Relay {
                 let owner_callback = http::peer_ingress_handler_with_control_attach_barrier(
                     handle.clone(),
                     catalog.clone(),
-                    options.oidc.clone(),
+                    options.caller_auth.clone(),
                     options.node_id.clone(),
                     options.boot_id.clone(),
                     listener_options.http_forward.clone(),
@@ -1418,10 +1452,10 @@ impl Relay {
             clock,
             node_fence: Some(node_fence),
         };
-        let consumer_router = http::consumer_router_with_peer_and_barriers(
+        let consumer_router = http::consumer_router_with_caller_auth_and_peer_and_barriers(
             handle.clone(),
             catalog.clone(),
-            options.oidc.clone(),
+            options.caller_auth.clone(),
             options.limits.clone(),
             peer_runtime.clone(),
             listener_options.consumer_upgrade_barrier.clone(),
@@ -1431,7 +1465,10 @@ impl Relay {
         );
         let device_key_proof = match &listeners {
             PublicListeners::Embedded(embedded) => Some(embedded.device_key_proof.clone()),
-            PublicListeners::Sockets { .. } => None,
+            PublicListeners::Sockets { .. } => listener_options
+                .protected_proxy
+                .as_ref()
+                .and_then(|proxy| proxy.key_proof.clone()),
         };
         let (device_router, masque_handler) = http::device_router_and_masque(
             handle.clone(),
@@ -1469,6 +1506,18 @@ impl Relay {
                 );
                 let consumer_task =
                     spawn_transport_listener(cancel.clone(), handle.fault.clone(), async move {
+                        if let Some(pins) = listener_options.consumer_proxy_pins {
+                            return tunnel_transport::serve_with_pinned_consumer_proxy(
+                                consumer_listener,
+                                consumer_router,
+                                consumer_tls,
+                                consumer_cancel,
+                                consumer_socket_options,
+                                request_window,
+                                pins,
+                            )
+                            .await;
+                        }
                         tunnel_transport::serve_with_http2_window(
                             consumer_listener,
                             consumer_router,
@@ -1495,6 +1544,20 @@ impl Relay {
                                     device_cancel,
                                     device_socket_options,
                                     origin.pins,
+                                )
+                                .await;
+                        }
+                        if let Some(proxy) = listener_options.protected_proxy {
+                            return acceptor
+                                .serve_with_pinned_origin(
+                                    device_listener,
+                                    http::cloudfront::with_protected_proxy_viewer(
+                                        device_router,
+                                        proxy.clone(),
+                                    ),
+                                    device_cancel,
+                                    device_socket_options,
+                                    proxy.pins,
                                 )
                                 .await;
                         }

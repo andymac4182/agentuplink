@@ -70,6 +70,16 @@ These identifiers have different meanings:
 
 The relay derives tenant and principal from validated credentials. A client-supplied tenant, connector or stream identifier is never sufficient authorization. Every consumer request is authorized for its tenant, target connector, adapter and operation. One user can control several connectors; several users can receive grants to the same connector; unrelated tenants remain isolated. Concurrent consumers have independent stream and operation identities.
 
+Public caller verification is provider-neutral at the relay/catalog boundary.
+The default provider remains OIDC. A route policy can name one other verifier
+or consume an explicitly trusted host context, but verification never falls
+back across providers. The verified actor kind, provider namespace, subject,
+delegated user, effective permissions and expiry are separate from catalog
+membership and grants. A private owner hop carries only this typed verified
+context, bound to the owner fence; it does not carry the caller's bearer or
+user-context credential. The owner repeats catalog and route-policy checks.
+See [caller authentication](caller-auth.md) for the Rust adapter API.
+
 Only one control owner is active for a connector at a time. A replacement connection with valid reconnect credentials acquires a greater epoch atomically. Frames, tickets and control messages from an earlier epoch are rejected, including messages from a previously partitioned connection that becomes reachable again. An unrelated second process presenting the same connector identity must receive an explicit conflict unless the replacement policy and credentials authorize takeover; it must not silently split ownership.
 
 Cluster ownership is part of the first usable core. Both device sockets route to the same session owner, directly or through authenticated relay peers. [Cluster design](cluster.md) defines HTTP/3 peer mTLS, Redis-distributed server public-key records, ownership leases and fencing. Peer authentication does not grant tenant access or replace stream admission. The owner serializes stream and rotation state; an ingress proxy must not originate independent sequence numbers. Owner process loss ends its in-memory sessions; Redis durable-catalog persistence does not provide transport continuity.
@@ -159,6 +169,35 @@ the attachment ticket unused.
 Each side waits 10 s for the other's half. Messages are UTF-8 JSON text of at most 28 KiB; a chain is at most four certificates and 16 KiB. The control socket's message limit (`max_control_bytes`, 32 KiB by default) is fixed at the upgrade and bounds the proof too, so a relay that accepts this profile refuses to start with a control limit below 28 KiB instead of applying a wider limit to the proof, which would stay in force for the control messages after it.
 
 What the transcript rules out: replay on another socket (the nonce), on the other socket role, against another deployment (the hostname), across a protocol major, and a data proof reused with another ticket. **Known limit:** the proof is not bound to the TLS channel between the device and the terminator. A party that can read the plaintext behind the terminator can observe a session but could do that under any TLS-terminating design; it cannot mint a proof, because every proof needs a fresh signature over a relay-chosen nonce.
+
+### Gateway credential layer
+
+An exit may separately add one short-lived gateway credential to the HTTPS
+upgrade request in `X-Agent-Uplink-Gateway-Credential`. This is an opt-in
+client feature for a trusted TLS-terminating gateway; it is not a relay
+credential, device identity, or data attachment ticket. The gateway validates
+the value and removes this header before forwarding the upgrade to the relay.
+It must not forward the header to a local export or another origin.
+
+The exit obtains a fresh value for every control and data handshake, including
+data rotation, retained recovery and reconnect. It sends the value only to the
+exact configured WSS origin and control/data paths, with no query or fragment.
+A callback receives that origin, path and socket role; the CLI file source
+rereads an owner-only file for every request. The value must remain valid
+through the existing bounded handshake deadline. No provider or gateway
+failure falls back to an anonymous upgrade. Provider cancellation drops the
+pending future. A gateway-generated `401` or `403` is terminal credential
+denial only with
+`X-Agent-Uplink-Gateway-Credential-Denial: rejected`; the marker distinguishes
+gateway authentication from a relay refusal of the device identity. A failed
+data candidate leaves the current carrier to the existing rotation-abort path.
+
+This layer does not alter the proof rule above: each device socket still
+presents its mTLS certificate at TLS or proves the same device key in
+protocol. A data socket still carries its relay attachment ticket in
+`Authorization: Bearer`; the gateway value uses its separate fixed header.
+The public broker contract and CLI/API setup are in
+[gateway-credentials.md](gateway-credentials.md).
 
 ## Control messages
 
