@@ -51,10 +51,13 @@ for listener roles and actor ownership, and [tasks.md](tasks.md) for verificatio
 | `tunnel-core`, `tunnel-protocol` | Rotation settings in core. Frames, control messages, sequencing, credit, replay and handover in protocol. |
 | `tunnel-device-key` | Device-side P-256 signing for CSRs, mTLS and protocol key proof using [Secure Enclave or TPM](device-certificate-lifecycle.md#where-the-device-key-lives) |
 | `tunnel-identity`, `tunnel-authority-core` | Certificate identity and key proofs in identity. Consumer and owner values, clock bounds and offline recovery proofs in authority-core. |
-| `tunnel-transport`, `tunnel-relay` | Axum listeners and private HTTP/3 transport. The relay owns admission, device sessions and routing. |
+| `tunnel-transport` | Listener TLS and private peer I/O. It uses `mesh-transport` for shared admission, carrier selection and pooling. |
+| `tunnel-relay`, `tunnel-relay-engine` | The product assembles configuration, startup, provisioning and public addresses. The engine owns authenticated ingress, service forwarding and the device owner actor. |
 | `tunnel-rush` | When a relay may start one more TLS handshake, for all its listeners. |
-| `tunnel-catalog`, `tunnel-cluster`, `tunnel-authority` | Redis authorization and coordination, signed membership verification and operator publication. |
-| `tunnel-exit-node` | Device identity, outbound connections, local policy, export supervision and CLI. |
+| `tunnel-catalog`, `tunnel-cluster`, `tunnel-authority` | Redis authorization and coordination, peer envelopes and signed membership, and operator publication. |
+| `tunnel-cluster-runtime` | Membership reconciliation, peer readiness, owner routing, liveness and recovery. |
+| `tunnel-exit-node`, `tunnel-exit-core` | The product owns credentials, built-in exports, supervision, IPC and CLI. The core owns the outbound device session, carrier rotation and bounded exporter interfaces. |
+| `tunnel-child-process` | Shared process lifecycle, teardown and bounded stdio for MCP, ACP and CUA exports. |
 | HTTP and service crates | `tunnel-http-forward` defines profiles, the record format and validation. `tunnel-http-bridge` runs exchanges. MCP, ACP and CUA have separate policy and export crates. The optional `tunnel-cua-device` owns backend dispatch and per-device registries. |
 | Filesystem crates | `tunnel-fs-core` defines the contract, `tunnel-fs-ninep` handles 9P messages and device reply records, and the provider and host implement device operations. |
 | `tunnel-public` | [Public addresses](public-services.md): tenants, sign-in, joining and held requests, for people and apps outside the device API. |

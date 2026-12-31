@@ -385,14 +385,13 @@ those belong to the product.
 
 ## Where further splits would pay off
 
-**Consolidate the protocol conversions.** The [client](../crates/tunnel-exit-core/src/m2_runtime/mod.rs)
-and [relay](../crates/tunnel-relay-engine/src/actor.rs) both convert resume sequence
-snapshots. Keep conversions beside
-[`ResumeDirectionState::from_sequence_snapshot`](../crates/tunnel-protocol/src/rotation_control.rs).
-Test terminal sequences and zeroed local replay and reorder counters.
-Centralize the `owner-fencing-v1` feature and direction indexing. Test the conversion from
-configuration seconds to protocol milliseconds. Keep the private rotation
-attempt and validators with the transition functions.
+**Keep wire conversions in the protocol crate.** The relay and exit both
+use [`ResumeDirectionState`](../crates/tunnel-protocol/src/rotation_control.rs)
+for snapshot conversions. Its tests cover terminal sequences and zeroed
+local replay and reorder counters. `tunnel-protocol` owns the
+`owner-fencing-v1` feature and direction indexing. The relay and exit still
+convert rotation settings from seconds to milliseconds at their handshake
+boundaries.
 
 **Keep narrowing the relay and transport seams.** `tunnel-cluster-runtime` and
 `tunnel-exit-core` split the cluster control plane and M2 device session engine
@@ -410,7 +409,7 @@ further.
 | [`tunnel-transport`](../crates/tunnel-transport/src/lib.rs) listener vs. peer HTTP/3 | Gating or splitting the Axum public listener out of `tunnel-transport` would let `tunnel-cluster-runtime` drop transitive `axum` and WebSocket patch dependencies as well as its direct `axum` exclusion. |
 | [Peer pool adapter](../crates/tunnel-transport/src/peer/pool.rs) | The pool itself is [`mesh-transport`'s](shared-mesh.md#peer-connection-pool) and knows no relay types. Keep pins, local identity generations, carriers and error names on this side. |
 | [HTTP forwarding](../crates/tunnel-relay-engine/src/http/forward.rs) | Separate profile selection, peer credit and carrier handling behind the existing reader and writer interfaces. Keep a single accounting owner for each hop. |
-| [Catalog ticket digest](../crates/tunnel-catalog/src/cluster.rs) and [relay locator](../crates/tunnel-relay-engine/src/runtime.rs) | Give the catalog one digest function used by both callers. A digest locates a ticket. Only atomic consumption of the original ticket authorizes attachment. |
+| [Catalog ticket digest](../crates/tunnel-catalog/src/cluster.rs) and [relay locator](../crates/tunnel-relay-engine/src/runtime.rs) | Both callers use the catalog’s ticket digest. A digest locates a ticket. Only atomic consumption of the original ticket authorizes attachment. |
 | [`OwnerTask`](../crates/tunnel-cluster-runtime/src/owner_task.rs) and [consumer framing](../crates/tunnel-relay-engine/src/consumer_framing.rs) | `OwnerTask` now lives in `tunnel-cluster-runtime`; keep public echo framing in `tunnel-relay-engine` until another runtime needs it. |
 
 ## Where to keep ownership
