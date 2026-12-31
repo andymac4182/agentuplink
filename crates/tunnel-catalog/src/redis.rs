@@ -287,6 +287,17 @@ const MAX_REDIS_TLS_PEM_BYTES: usize = 1024 * 1024;
 /// approval-gated recovery when that authority identity changes.
 #[derive(Clone)]
 pub struct RedisCatalog {
+    shared: Arc<CatalogResources>,
+    prefix: Arc<str>,
+    deployment_incarnation: Option<Arc<str>>,
+    max_list_items: usize,
+    fleet_recovery: bool,
+    unpublished_group_index: bool,
+}
+
+/// Catalog handles keep their own configuration and share the connections
+/// and the authority state that those connections observe.
+struct CatalogResources {
     client: redis::Client,
     /// Opens a lane's connections with redis-rs.
     connector: Connector,
@@ -318,20 +329,15 @@ pub struct RedisCatalog {
     /// approvals to `namespace:partition` so sibling partitions cannot share
     /// an operator approval.
     recovery_scope: String,
-    prefix: String,
     /// The loss generation and Redis run binding every lane shares.
     lane_group: Arc<LaneGroup>,
-    deployment_incarnation: Option<String>,
-    max_list_items: usize,
-    fleet_recovery: bool,
-    unpublished_group_index: bool,
 }
 
 impl std::fmt::Debug for RedisCatalog {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("RedisCatalog")
-            .field("namespace", &self.namespace)
+            .field("namespace", &self.shared.namespace)
             .field(
                 "deployment_incarnation_configured",
                 &self.deployment_incarnation.is_some(),
@@ -343,32 +349,33 @@ impl std::fmt::Debug for RedisCatalog {
 
 impl RedisCatalog {
     pub fn namespace(&self) -> &str {
-        &self.namespace
+        &self.shared.namespace
     }
 
     /// Scope to use for external recovery approvals. A named cluster
     /// partition uses `redis_namespace:partition`; a namespace-routed cluster
     /// or standalone catalog uses the Redis namespace.
     pub fn recovery_scope(&self) -> &str {
-        &self.recovery_scope
+        &self.shared.recovery_scope
     }
 
     /// Return the active namespace routing policy only for the verified
     /// TLS seed host and port. Standalone and named partitions return None.
     #[must_use]
     pub fn namespace_cluster_policy(&self, seed: &str) -> Option<&RedisClusterNamespaceConfig> {
-        self.cluster_router.as_ref()?.namespace_policy(seed)
+        self.shared.cluster_router.as_ref()?.namespace_policy(seed)
     }
 
     /// Explicit named cluster partition selected for this catalog, if any.
     pub fn partition(&self) -> Option<&str> {
-        self.cluster_router
+        self.shared
+            .cluster_router
             .as_ref()
             .and_then(|router| router.partition())
     }
 
     pub(super) fn validate_cluster_keys(&self, keys: &[String]) -> Result<(), CatalogError> {
-        let Some(router) = &self.cluster_router else {
+        let Some(router) = &self.shared.cluster_router else {
             return Ok(());
         };
         if keys.is_empty()
@@ -428,15 +435,16 @@ impl RedisCatalog {
         keys: &[String],
         args: &[String],
     ) -> Result<T, CatalogError> {
-        self.eval_on(&self.connection, script, keys, args).await
+        self.eval_on(&self.shared.connection, script, keys, args)
+            .await
     }
 
     /// Distribute periodic identity reads and lease work over the same
     /// bounded maintenance lanes, independently of foreground authorization.
     fn maintenance_lane(&self) -> &AuthorityLane {
-        let lane = self.maintenance_next.fetch_add(1, Ordering::Relaxed)
-            % self.maintenance_connections.len();
-        &self.maintenance_connections[lane]
+        let lane = self.shared.maintenance_next.fetch_add(1, Ordering::Relaxed)
+            % self.shared.maintenance_connections.len();
+        &self.shared.maintenance_connections[lane]
     }
 
     async fn eval_maintenance<T: FromRedisValue>(
@@ -469,8 +477,8 @@ impl RedisCatalog {
         keys: &[String],
         args: &[String],
     ) -> Result<T, CatalogError> {
-        let lane = device_id.as_u128() % self.owner_connections.len() as u128;
-        self.owner_connections[lane as usize]
+        let lane = device_id.as_u128() % self.shared.owner_connections.len() as u128;
+        self.shared.owner_connections[lane as usize]
             .query_eval(script, keys, args, true)
             .await
     }
@@ -486,6 +494,9 @@ impl RedisCatalog {
         keys: &[String],
         args: &[String],
     ) -> Result<T, CatalogError> {
-        self.connection.query_eval(script, keys, args, true).await
+        self.shared
+            .connection
+            .query_eval(script, keys, args, true)
+            .await
     }
 }

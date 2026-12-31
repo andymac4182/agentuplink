@@ -360,7 +360,7 @@ impl RedisCatalog {
                 .arg(self.devices_index(tenant))
                 .arg(device.to_string());
         }
-        let replies: Vec<i64> = self.connection.query_pipeline(&pipeline).await?;
+        let replies: Vec<i64> = self.shared.connection.query_pipeline(&pipeline).await?;
         let expected = records
             .len()
             .checked_mul(2)
@@ -406,7 +406,7 @@ impl RedisCatalog {
                 .arg(self.services_index(tenant, device))
                 .arg(service.to_string());
         }
-        let replies: Vec<i64> = self.connection.query_pipeline(&pipeline).await?;
+        let replies: Vec<i64> = self.shared.connection.query_pipeline(&pipeline).await?;
         let expected = records
             .len()
             .checked_mul(3)
@@ -707,7 +707,7 @@ impl RedisCatalog {
     async fn validate_tenant_binding(&self, tenant: Uuid) -> Result<(), CatalogError> {
         let mut command = redis::cmd("HMGET");
         command.arg(self.tenant_key(tenant)).arg("tenant_id");
-        let fields: Vec<Option<String>> = self.connection.query(&command).await?;
+        let fields: Vec<Option<String>> = self.shared.connection.query(&command).await?;
         let expected = tenant.to_string();
         if fields.first().and_then(Option::as_deref) != Some(expected.as_str()) {
             return Err(CatalogError::Serialization(
@@ -733,7 +733,8 @@ impl RedisCatalog {
                 .arg("tenant_id")
                 .arg("device_id");
         }
-        let rows: Vec<Vec<Option<String>>> = self.connection.query_pipeline(&pipeline).await?;
+        let rows: Vec<Vec<Option<String>>> =
+            self.shared.connection.query_pipeline(&pipeline).await?;
         if rows.len() != devices.len() {
             return Err(CatalogError::Serialization(
                 "device binding reply shape".into(),
@@ -767,7 +768,11 @@ impl RedisCatalog {
                 .cmd("SCARD")
                 .arg(self.services_index(tenant, *device));
         }
-        let counts: Vec<usize> = self.connection.query_pipeline(&counts_pipeline).await?;
+        let counts: Vec<usize> = self
+            .shared
+            .connection
+            .query_pipeline(&counts_pipeline)
+            .await?;
         if counts.len() != devices.len() {
             return Err(CatalogError::Serialization(
                 "service index count reply shape".into(),
@@ -783,7 +788,11 @@ impl RedisCatalog {
                 .cmd("SMEMBERS")
                 .arg(self.services_index(tenant, *device));
         }
-        let members: Vec<Vec<String>> = self.connection.query_pipeline(&members_pipeline).await?;
+        let members: Vec<Vec<String>> = self
+            .shared
+            .connection
+            .query_pipeline(&members_pipeline)
+            .await?;
         if members.len() != devices.len()
             || members
                 .iter()
@@ -814,7 +823,8 @@ impl RedisCatalog {
                 .arg("service_id")
                 .arg("capabilities");
         }
-        let rows: Vec<Vec<Option<String>>> = self.connection.query_pipeline(&pipeline).await?;
+        let rows: Vec<Vec<Option<String>>> =
+            self.shared.connection.query_pipeline(&pipeline).await?;
         if rows.len() != entries.len() {
             return Err(CatalogError::Serialization(
                 "service binding reply shape".into(),

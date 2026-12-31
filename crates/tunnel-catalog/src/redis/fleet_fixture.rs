@@ -20,6 +20,7 @@ impl RedisCatalog {
         rows: &[(FixtureDevice, CredentialRecord, ServiceSpec, GrantSpec)],
     ) -> Result<(), CatalogError> {
         let suffix = self
+            .shared
             .namespace
             .strip_prefix("test-http-fleet-")
             .ok_or(INVALID_PAGE)?;

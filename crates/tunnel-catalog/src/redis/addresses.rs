@@ -352,7 +352,11 @@ impl RedisCatalog {
         command
             .arg(self.address_key(tenant_id, device_id))
             .arg(&FIELDS);
-        address_from(tenant_id, device_id, self.connection.query(&command).await?)
+        address_from(
+            tenant_id,
+            device_id,
+            self.shared.connection.query(&command).await?,
+        )
     }
 
     /// Every address of a tenant. One that ends meanwhile may be missing.
@@ -371,7 +375,7 @@ impl RedisCatalog {
                 pipeline.cmd("HMGET").arg(key).arg(&FIELDS);
             }
             let records: Vec<Vec<Option<String>>> =
-                self.connection.query_pipeline(&pipeline).await?;
+                self.shared.connection.query_pipeline(&pipeline).await?;
             for (device, fields) in devices.iter().zip(records) {
                 found.extend(address_from(tenant, *device, fields)?);
             }
@@ -394,7 +398,10 @@ impl RedisCatalog {
         let mut args = vec![self.address_prefix(tenant)];
         args.extend(FIELDS.map(str::to_owned));
         let keys = [self.address_names(tenant) + name];
-        let reply = self.connection.query_evalsha(&ADDRESS_NAMED, &keys, &args);
+        let reply = self
+            .shared
+            .connection
+            .query_evalsha(&ADDRESS_NAMED, &keys, &args);
         let mut reply: Vec<Option<String>> = reply.await?;
         if reply.is_empty() {
             return Ok(None);
@@ -412,7 +419,7 @@ impl RedisCatalog {
     pub async fn public_addresses(&self, tenant: Uuid) -> Result<Vec<Uuid>, CatalogError> {
         let mut command = redis::cmd("SMEMBERS");
         command.arg(self.addresses_index(tenant));
-        let devices: Vec<String> = self.connection.query(&command).await?;
+        let devices: Vec<String> = self.shared.connection.query(&command).await?;
         devices
             .iter()
             .map(|device| {
@@ -435,7 +442,7 @@ impl RedisCatalog {
     ) -> Result<Vec<String>, CatalogError> {
         let mut command = redis::cmd("SMEMBERS");
         command.arg(self.credentials_index(tenant, device));
-        let credentials: Vec<String> = self.connection.query(&command).await?;
+        let credentials: Vec<String> = self.shared.connection.query(&command).await?;
         let mut keys = Vec::with_capacity(credentials.len());
         for credential in credentials {
             let invalid = || CatalogError::Serialization("invalid credential record".into());
@@ -447,7 +454,7 @@ impl RedisCatalog {
                 .arg("active")
                 .arg("revoked_at_us");
             let (fingerprint, active, revoked): (Option<String>, Option<String>, Option<String>) =
-                self.connection.query(&command).await?;
+                self.shared.connection.query(&command).await?;
             let fingerprint = fingerprint.ok_or_else(invalid)?;
             let revoked: u64 = revoked.unwrap_or_default().parse().unwrap_or(0);
             keys.push((active.as_deref() == Some("1"), revoked, fingerprint));

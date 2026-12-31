@@ -182,7 +182,9 @@ impl RedisCatalog {
             mut connection,
             authority_id,
         } = open_recovery_connection(self).await?;
-        if self.cluster_router.is_some() && self.lane_group.binding().run_id() != authority_id {
+        if self.shared.cluster_router.is_some()
+            && self.shared.lane_group.binding().run_id() != authority_id
+        {
             return Err(CatalogError::Conflict(
                 "Redis Cluster recovery requires a catalog connected to the current authority",
             ));
@@ -239,7 +241,7 @@ enum ActivationResult {
 async fn open_recovery_connection(
     catalog: &RedisCatalog,
 ) -> Result<RecoveryConnection, CatalogError> {
-    if let Some(router) = &catalog.cluster_router {
+    if let Some(router) = &catalog.shared.cluster_router {
         let opened = if catalog.fleet_recovery {
             router
                 .open_for_fleet_recovery(recovery_fleet::FINAL_CHECK_TIMEOUT)
@@ -263,6 +265,7 @@ async fn open_recovery_connection(
     let mut connection = tokio::time::timeout(
         super::REDIS_CONNECT_TIMEOUT,
         catalog
+            .shared
             .client
             .get_multiplexed_async_connection_with_config(&options),
     )
@@ -285,7 +288,7 @@ async fn current_recovery_identity(
     catalog: &RedisCatalog,
     connection: &mut MultiplexedConnection,
 ) -> Result<String, CatalogError> {
-    if let Some(router) = &catalog.cluster_router {
+    if let Some(router) = &catalog.shared.cluster_router {
         let (_, authority_id) = router
             .open_for_recovery()
             .await
@@ -390,7 +393,7 @@ async fn activate_once(
         check.keys(&mut command);
     }
     command
-        .arg(&catalog.prefix)
+        .arg(catalog.prefix.as_ref())
         .arg(incarnation)
         .arg(summary.redis_run_id())
         .arg(not_before.to_string())

@@ -106,7 +106,7 @@ impl RedisCatalog {
     pub async fn ensure_provisioned(&self) -> Result<(), CatalogError> {
         let mut command = redis::cmd("GET");
         command.arg(self.fixture_seed_guard_key());
-        let reserved: Option<String> = self.connection.query(&command).await?;
+        let reserved: Option<String> = self.shared.connection.query(&command).await?;
         match reserved.as_deref() {
             Some("1") => Ok(()),
             _ => Err(CatalogError::Conflict(NAMESPACE_UNPROVISIONED)),
@@ -344,7 +344,7 @@ impl RedisCatalog {
                     not_before.to_string(),
                     expires.to_string(),
                     overlap.to_string(),
-                    self.prefix.clone(),
+                    self.prefix.to_string(),
                     self.max_list_items.to_string(),
                 ],
             )
@@ -522,7 +522,7 @@ impl RedisCatalog {
         command
             .arg(self.device_key(tenant_id, device_id))
             .arg("active");
-        let active: Option<String> = self.connection.query(&command).await?;
+        let active: Option<String> = self.shared.connection.query(&command).await?;
         Ok(active.map(|value| value == "1"))
     }
 
@@ -543,7 +543,7 @@ impl RedisCatalog {
             .arg("capabilities")
             .arg("version")
             .arg("active");
-        let fields: Vec<Option<String>> = self.connection.query(&command).await?;
+        let fields: Vec<Option<String>> = self.shared.connection.query(&command).await?;
         let [service_type, display_name, capabilities, version, active] = fields.as_slice() else {
             return Err(CatalogError::Serialization(
                 "invalid Redis service reply".into(),
@@ -583,7 +583,7 @@ impl RedisCatalog {
         fixture: &CatalogFixture,
     ) -> Result<NamespaceReservation, CatalogError> {
         let ops = self.seed_operations(fixture)?;
-        let mut args = vec![self.prefix.clone(), MAX_SEED_SCAN_KEYS.to_string()];
+        let mut args = vec![self.prefix.to_string(), MAX_SEED_SCAN_KEYS.to_string()];
         args.extend(ops);
         let reply: Vec<String> = self
             .eval(
@@ -606,7 +606,7 @@ impl RedisCatalog {
     /// operation that makes a fixture namespace reusable. It is intentionally
     /// guarded so production namespaces cannot be erased accidentally.
     pub async fn cleanup_fixture_namespace(&self) -> Result<(), CatalogError> {
-        if !is_fixture_namespace(&self.namespace) {
+        if !is_fixture_namespace(&self.shared.namespace) {
             return Err(CatalogError::InvalidInput("fixture namespace"));
         }
         let guard_key = self.fixture_seed_guard_key();
@@ -621,7 +621,7 @@ impl RedisCatalog {
                     .arg(format!("{}*", self.prefix))
                     .arg("COUNT")
                     .arg(256_i64);
-                self.connection.query(&command).await?
+                self.shared.connection.query(&command).await?
             };
             batch.retain(|key| key != &guard_key);
             keys.append(&mut batch);
@@ -639,11 +639,14 @@ impl RedisCatalog {
             for key in keys {
                 pipeline.cmd("DEL").arg(key).ignore();
             }
-            self.connection.query_pipeline::<()>(&pipeline).await?;
+            self.shared
+                .connection
+                .query_pipeline::<()>(&pipeline)
+                .await?;
         }
         let mut delete_guard = redis::cmd("DEL");
         delete_guard.arg(&guard_key);
-        self.connection.query::<()>(&delete_guard).await?;
+        self.shared.connection.query::<()>(&delete_guard).await?;
         Ok(())
     }
 
@@ -836,7 +839,7 @@ impl RedisCatalog {
                 expires.to_string(),
                 revoked,
                 bool_string(credential.active).into(),
-                self.prefix.clone(),
+                self.prefix.to_string(),
             ],
         ))
     }

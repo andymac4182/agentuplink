@@ -8,7 +8,6 @@ use std::{
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 
-use super::keys::key_component;
 use super::{
     LUA_DECIMAL_HELPERS, MAX_IDENTIFIER_BYTES, RedisCatalog, bound_run_id, parse_u64_decimal,
     validate_identifier,
@@ -304,27 +303,6 @@ impl PeerLease {
 }
 
 impl RedisCatalog {
-    fn peer_lease_index_key(&self, incarnation: &str) -> String {
-        format!(
-            "{}coord:peer-leases:{}:index",
-            self.prefix,
-            key_component(incarnation)
-        )
-    }
-
-    fn peer_lease_key(&self, incarnation: &str, node_id: &str) -> String {
-        format!(
-            "{}coord:peer-lease:{}:{}",
-            self.prefix,
-            key_component(incarnation),
-            key_component(node_id)
-        )
-    }
-
-    fn peer_lease_revision_key(&self) -> String {
-        format!("{}coord:peer-lease-revision", self.prefix)
-    }
-
     /// Claim an absent or expired node lease. Repeating the exact same claim
     /// for a still-live boot is idempotent; a different live boot or changed
     /// endpoint, name or certificate is refused. The returned version comes
@@ -399,6 +377,7 @@ impl RedisCatalog {
             STANDARD.encode(&lease.certificate_der),
         ];
         let reply: Vec<String> = self
+            .shared
             .connection
             .query_eval(RELEASE_PEER_LEASE_SCRIPT, &keys, &args, true)
             .await?;
@@ -426,7 +405,7 @@ impl RedisCatalog {
             self.validate_cluster_keys(std::slice::from_ref(&index))?;
             let mut range = redis::cmd("ZRANGE");
             range.arg(&index).arg(0).arg(MAX_PEER_LEASES);
-            let nodes: Vec<String> = self.connection.query(&range).await?;
+            let nodes: Vec<String> = self.shared.connection.query(&range).await?;
             if nodes.len() > MAX_PEER_LEASES + 1 {
                 return Err(CatalogError::InvalidInput("peer lease count"));
             }
@@ -453,6 +432,7 @@ impl RedisCatalog {
             ];
             args.extend(nodes);
             let reply: Vec<String> = self
+                .shared
                 .connection
                 .query_eval(
                     &format!("{LUA_DECIMAL_HELPERS}{READ_PEER_LEASES_SCRIPT}"),
@@ -503,7 +483,10 @@ impl RedisCatalog {
         args: &[String],
     ) -> Result<Vec<String>, CatalogError> {
         self.validate_cluster_keys(keys)?;
-        self.connection.query_eval(script, keys, args, true).await
+        self.shared
+            .connection
+            .query_eval(script, keys, args, true)
+            .await
     }
 }
 
@@ -818,6 +801,7 @@ mod tests {
         let mut rewind = redis::cmd("SET");
         rewind.arg(catalog.peer_lease_revision_key()).arg(0);
         catalog
+            .shared
             .connection
             .query_write::<()>(&rewind)
             .await

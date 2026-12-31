@@ -1,6 +1,8 @@
 //! Redis connection setup, TLS options, deployment incarnation activation,
 //! Redis run binding, and restart continuity.
 
+use super::CatalogResources;
+
 use std::{
     sync::{Arc, atomic::AtomicUsize},
     time::Duration,
@@ -166,7 +168,7 @@ impl RedisCatalog {
         let mut catalog = Self::connect_inner(redis_url, namespace, Some(tls))
             .await
             .map_err(CatalogConnectionError::into_catalog_error)?;
-        catalog.prefix = redis_partition_prefix(namespace)?;
+        catalog.prefix = redis_partition_prefix(namespace)?.into();
         catalog.configure_deployment_incarnation(deployment_incarnation)?;
         Ok(catalog)
     }
@@ -437,7 +439,14 @@ impl RedisCatalog {
             redis_run_id,
             lane_group,
         ));
-        Ok(Self {
+        let prefix = cluster_router
+            .as_ref()
+            .map_or_else(
+                || format!("tunnel-catalog:{namespace}:"),
+                |router| router.key_prefix(namespace),
+            )
+            .into();
+        let shared = Arc::new(CatalogResources {
             client,
             connector,
             cluster_router: cluster_router.clone(),
@@ -454,11 +463,11 @@ impl RedisCatalog {
                 || namespace.to_owned(),
                 |router| router.recovery_scope(namespace),
             ),
-            prefix: cluster_router.as_ref().map_or_else(
-                || format!("tunnel-catalog:{namespace}:"),
-                |router| router.key_prefix(namespace),
-            ),
             lane_group: connection_group,
+        });
+        Ok(Self {
+            shared,
+            prefix,
             deployment_incarnation: None,
             max_list_items: DEFAULT_MAX_LIST_ITEMS,
             fleet_recovery: false,
@@ -477,16 +486,19 @@ impl RedisCatalog {
     pub async fn use_transport(&self, which: RedisTransport) -> Result<(), CatalogError> {
         let mut result = Ok(());
         for (lanes, over) in [
-            (&self.maintenance_connections, which != RedisTransport::Off),
             (
-                &self.authorization_connections,
+                &self.shared.maintenance_connections,
+                which != RedisTransport::Off,
+            ),
+            (
+                &self.shared.authorization_connections,
                 which == RedisTransport::Authorization,
             ),
         ] {
             let connector = if over {
-                self.transport.clone()?
+                self.shared.transport.clone()?
             } else {
-                self.connector.clone()
+                self.shared.connector.clone()
             };
             for lane in lanes.iter() {
                 let changed = lane.change(connector.clone()).await;
@@ -501,7 +513,7 @@ impl RedisCatalog {
     /// [`Self::use_transport`] is called again.
     #[must_use]
     pub fn lanes_gone_back(&self) -> tokio::sync::watch::Receiver<u64> {
-        self.lane_group.went_back()
+        self.shared.lane_group.went_back()
     }
 
     /// Snapshot bounded queue and lane-recovery state for authorization and
@@ -512,12 +524,12 @@ impl RedisCatalog {
     pub fn transport_diagnostics(&self) -> RedisTransportDiagnostics {
         RedisTransportDiagnostics {
             maintenance: std::array::from_fn(|index| {
-                self.maintenance_connections[index].diagnostics()
+                self.shared.maintenance_connections[index].diagnostics()
             }),
             authorization: std::array::from_fn(|index| {
-                self.authorization_connections[index].diagnostics()
+                self.shared.authorization_connections[index].diagnostics()
             }),
-            returned_to_redis_rs: self.lane_group.returned_to_redis_rs(),
+            returned_to_redis_rs: self.shared.lane_group.returned_to_redis_rs(),
         }
     }
 
@@ -690,14 +702,16 @@ impl RedisCatalog {
                 "deployment incarnation configuration",
             ));
         }
-        if self.cluster_router.is_some() {
-            self.lane_group.configure_cluster_fence(
+        if self.shared.cluster_router.is_some() {
+            self.shared.lane_group.configure_cluster_fence(
                 self.active_incarnation_key(),
                 self.redis_run_id_key(),
                 deployment_incarnation,
             )?;
         }
-        self.deployment_incarnation = Some(deployment_incarnation.to_owned());
+        if self.deployment_incarnation.is_none() {
+            self.deployment_incarnation = Some(Arc::from(deployment_incarnation));
+        }
         Ok(())
     }
 
@@ -712,7 +726,7 @@ impl RedisCatalog {
     pub fn enable_run_rebinding(&self) -> Result<(), CatalogError> {
         self.reject_cluster_restart_rebinding()?;
         let incarnation = self.configured_incarnation()?;
-        self.lane_group.binding().set_scope(RebindScope {
+        self.shared.lane_group.binding().set_scope(RebindScope {
             incarnation: incarnation.to_owned(),
             incarnation_key: self.active_incarnation_key(),
             run_key: self.redis_run_id_key(),
@@ -729,7 +743,7 @@ impl RedisCatalog {
     /// run change requires a different incarnation and never promotes
     /// automatically.
     pub async fn activate_deployment_incarnation(&self) -> Result<(), CatalogError> {
-        if self.cluster_router.is_some() {
+        if self.shared.cluster_router.is_some() {
             return Err(CatalogError::InvalidInput(
                 "Redis Cluster requires first activation or approval-gated recovery",
             ));
@@ -744,7 +758,7 @@ impl RedisCatalog {
                     self.redis_run_id_key(),
                 ],
                 &[
-                    self.prefix.clone(),
+                    self.prefix.to_string(),
                     incarnation.to_owned(),
                     bound_run_id().to_owned(),
                 ],
@@ -781,7 +795,7 @@ impl RedisCatalog {
                 SCRIPT_ACTIVATE_FIRST_INCARNATION,
                 &[self.active_incarnation_key(), self.redis_run_id_key()],
                 &[
-                    self.prefix.clone(),
+                    self.prefix.to_string(),
                     incarnation.to_owned(),
                     bound_run_id().to_owned(),
                     MAX_SEED_SCAN_KEYS.to_string(),
@@ -807,13 +821,13 @@ impl RedisCatalog {
     /// standalone Redis this is the server process run ID. For Redis Cluster
     /// it also includes the selected primary node ID and slot config epoch.
     pub fn bound_redis_run_id(&self) -> String {
-        self.lane_group.binding().run_id()
+        self.shared.lane_group.binding().run_id()
     }
 
     /// How many times this catalog has moved its binding to a restarted
     /// Redis run (M6-C65).
     pub fn redis_run_rebinds(&self) -> u64 {
-        self.lane_group.binding().rebinds()
+        self.shared.lane_group.binding().rebinds()
     }
 
     /// Operator re-attestation after an orderly Redis restart (M6-C65,
@@ -877,7 +891,7 @@ impl RedisCatalog {
     pub async fn enable_restart_continuity(&self, interval: Duration) -> Result<(), CatalogError> {
         self.reject_cluster_restart_rebinding()?;
         self.configured_incarnation()?;
-        if !self.lane_group.binding().has_scope() {
+        if !self.shared.lane_group.binding().has_scope() {
             return Err(CatalogError::InvalidInput(
                 "restart continuity requires run re-binding",
             ));
@@ -885,7 +899,11 @@ impl RedisCatalog {
         if !self.bound_persistence_is_sound().await? {
             return Err(CatalogError::Conflict(PERSISTENCE_UNSOUND));
         }
-        self.lane_group.binding().enable_witness(interval).await;
+        self.shared
+            .lane_group
+            .binding()
+            .enable_witness(interval)
+            .await;
         self.advance_restart_continuity().await
     }
 
@@ -899,13 +917,13 @@ impl RedisCatalog {
         &self,
         witness: RestartWitness,
     ) -> Result<(), std::io::Error> {
-        self.lane_group.binding().keep_file(witness).await
+        self.shared.lane_group.binding().keep_file(witness).await
     }
 
     /// Whether the file of [`Self::keep_restart_witness`] could be written the
     /// last time.  `true` without one.
     pub fn restart_witness_is_kept(&self) -> bool {
-        self.lane_group.binding().file_is_kept()
+        self.shared.lane_group.binding().file_is_kept()
     }
 
     /// Remove the continuity token from Redis, for a relay that serves
@@ -988,7 +1006,7 @@ impl RedisCatalog {
     }
 
     fn reject_cluster_restart_rebinding(&self) -> Result<(), CatalogError> {
-        if self.cluster_router.is_some() {
+        if self.shared.cluster_router.is_some() {
             Err(CatalogError::InvalidInput(
                 "Redis Cluster changes require approval-gated catalog recovery",
             ))
@@ -1007,7 +1025,7 @@ impl RedisCatalog {
             .arg("appendonly")
             .arg("appendfsync")
             .arg("no-appendfsync-on-rewrite");
-        match self.connection.query::<Vec<String>>(&command).await {
+        match self.shared.connection.query::<Vec<String>>(&command).await {
             Ok(pairs) => Ok(lane::persistence_is_sound(&pairs)),
             Err(CatalogError::Database(error)) if error.code().is_some() => Ok(false),
             Err(error) => Err(error),
@@ -1019,7 +1037,7 @@ impl RedisCatalog {
     /// restarted Redis is then refused as `run_changed` until an operator
     /// re-attests it.
     pub fn disable_restart_continuity(&self) {
-        self.lane_group.binding().disable_witness();
+        self.shared.lane_group.binding().disable_witness();
     }
 
     /// Write a new continuity token (M6-C65).  The token is recorded as a
@@ -1032,7 +1050,7 @@ impl RedisCatalog {
     /// to the run the lane verified.
     pub async fn advance_restart_continuity(&self) -> Result<(), CatalogError> {
         let incarnation = self.configured_incarnation()?.to_owned();
-        let binding = self.lane_group.binding();
+        let binding = self.shared.lane_group.binding();
         if !binding.witness_enabled().await {
             return Err(CatalogError::InvalidInput(
                 "restart continuity is not enabled",
@@ -1041,6 +1059,7 @@ impl RedisCatalog {
         let token = Uuid::new_v4().simple().to_string();
         binding.continuity_dispatching(&token).await;
         let result: Result<Vec<String>, CatalogError> = self
+            .shared
             .connection
             .query_eval(
                 SCRIPT_ADVANCE_CONTINUITY,

@@ -39,7 +39,7 @@ impl std::fmt::Debug for RedisMembershipPublisher {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("RedisMembershipPublisher")
-            .field("namespace", &self.catalog.namespace)
+            .field("namespace", &self.catalog.shared.namespace)
             .finish_non_exhaustive()
     }
 }
@@ -103,7 +103,8 @@ impl RedisMembershipPublisher {
         deployment_incarnation: &str,
         approved_run: &str,
     ) -> Result<(), CatalogError> {
-        if self.catalog.cluster_router.is_none() || self.bound_redis_run_id() != approved_run {
+        if self.catalog.shared.cluster_router.is_none() || self.bound_redis_run_id() != approved_run
+        {
             return Err(CatalogError::Conflict("membership publisher authority"));
         }
         self.catalog
@@ -168,7 +169,7 @@ impl RedisCatalog {
         // run EVAL and not EVALSHA.
         let mut keys = vec![self.signed_membership_directory_key()];
         let mut source = format!("{LUA_DECIMAL_HELPERS}{SCRIPT_PUBLISH_MEMBERSHIP_DIRECTORY}");
-        let authority = if self.cluster_router.is_some() {
+        let authority = if self.shared.cluster_router.is_some() {
             let incarnation = self.configured_incarnation()?;
             keys.extend([self.active_incarnation_key(), self.redis_run_id_key()]);
             source = super::scripts::fenced_cluster_source(&source);
@@ -190,7 +191,7 @@ impl RedisCatalog {
         if let Some((incarnation, run_id)) = authority {
             command.arg(incarnation).arg(run_id);
         }
-        self.connection.query_write(&command).await
+        self.shared.connection.query_write(&command).await
     }
 
     pub(super) async fn read_signed_membership_directory(

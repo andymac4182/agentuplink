@@ -134,7 +134,7 @@ impl RedisCatalog {
         &self,
         after: Option<&DeviceChangeMark>,
     ) -> Result<Option<DeviceChanges>, CatalogError> {
-        let Some(incarnation) = self.deployment_incarnation.clone() else {
+        let Some(incarnation) = self.deployment_incarnation() else {
             return Ok(None);
         };
         let entries = self.device_changes_key();
@@ -150,7 +150,7 @@ impl RedisCatalog {
                     entries,
                 ],
                 &[
-                    incarnation,
+                    incarnation.to_owned(),
                     bound_run_id().to_owned(),
                     after.map_or_else(String::new, |after| after.number.to_string()),
                     PAGE.to_string(),

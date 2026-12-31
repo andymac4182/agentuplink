@@ -129,6 +129,30 @@ async fn challenge_at(
 
 #[tokio::test]
 #[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn cloned_catalog_shares_storage_and_keeps_incarnation_configuration_local() {
+    let url = std::env::var("TUNNEL_CATALOG_REDIS_URL").expect("Redis primary fixture");
+    let namespace = format!("test-handles-{}", Uuid::new_v4());
+    let original = RedisCatalog::connect(&url, &namespace).await.unwrap();
+    let mut first = original.clone();
+    let mut second = original.clone();
+    first.configure_deployment_incarnation("one").unwrap();
+    second.configure_deployment_incarnation("two").unwrap();
+    let copy = first.clone();
+    first.configure_deployment_incarnation("one").unwrap();
+    assert!(first.configure_deployment_incarnation("two").is_err());
+    assert_eq!(original.deployment_incarnation(), None);
+    assert_eq!(first.deployment_incarnation(), Some("one"));
+    assert_eq!(second.deployment_incarnation(), Some("two"));
+    assert_eq!(first.namespace(), namespace);
+    assert!(std::ptr::eq(first.namespace(), second.namespace()));
+    assert!(std::ptr::eq(
+        first.deployment_incarnation().unwrap(),
+        copy.deployment_incarnation().unwrap(),
+    ));
+}
+
+#[tokio::test]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
 async fn redis_visible_device_matches_default_list_and_preserves_filters() {
     let url = std::env::var("TUNNEL_CATALOG_REDIS_URL")
         .expect("visible-device parity test requires TUNNEL_CATALOG_REDIS_URL");

@@ -246,8 +246,45 @@ struct VerifiedToken {
     claims: ValidatedClaims,
 }
 
+// Keep direct mapping and replacement, but allocate the claims only for
+// occupied slots. Most workers see very few distinct tokens. Indices do
+// not move on replacement, and the table never removes individual entries.
+struct VerifiedTable {
+    positions: [u8; VERIFIED_SLOTS],
+    entries: Vec<VerifiedToken>,
+}
+
+impl VerifiedTable {
+    const EMPTY: u8 = u8::MAX;
+
+    const fn new() -> Self {
+        assert!(VERIFIED_SLOTS <= Self::EMPTY as usize);
+        Self {
+            positions: [Self::EMPTY; VERIFIED_SLOTS],
+            entries: Vec::new(),
+        }
+    }
+
+    fn get(&self, slot: usize) -> Option<&VerifiedToken> {
+        self.entries.get(usize::from(self.positions[slot]))
+    }
+
+    fn insert(&mut self, token: VerifiedToken) {
+        let index = &mut self.positions[verified_slot(&token.digest)];
+        if *index == Self::EMPTY {
+            if self.entries.is_empty() {
+                self.entries.reserve_exact(1);
+            }
+            *index = self.entries.len() as u8;
+            self.entries.push(token);
+        } else {
+            self.entries[usize::from(*index)] = token;
+        }
+    }
+}
+
 thread_local! {
-    static VERIFIED: RefCell<Vec<Option<VerifiedToken>>> = const { RefCell::new(Vec::new()) };
+    static VERIFIED: RefCell<VerifiedTable> = const { RefCell::new(VerifiedTable::new()) };
 }
 
 fn verified_slot(digest: &[u8; 32]) -> usize {
@@ -260,8 +297,7 @@ impl VerifiedToken {
     fn find(digest: &[u8; 32], snapshot: &Arc<OidcKeySnapshot>) -> Option<ValidatedClaims> {
         VERIFIED.with_borrow(|slots| {
             slots
-                .get(verified_slot(digest))?
-                .as_ref()
+                .get(verified_slot(digest))
                 .filter(|entry| {
                     entry.digest == *digest
                         && Arc::ptr_eq(&entry.snapshot, snapshot)
@@ -272,13 +308,7 @@ impl VerifiedToken {
     }
 
     fn remember(self) {
-        VERIFIED.with_borrow_mut(|slots| {
-            if slots.is_empty() {
-                slots.resize_with(VERIFIED_SLOTS, || None);
-            }
-            let slot = verified_slot(&self.digest);
-            slots[slot] = Some(self);
-        });
+        VERIFIED.with_borrow_mut(|slots| slots.insert(self));
     }
 }
 
@@ -1993,6 +2023,39 @@ MCowBQYDK2VwAyEA+0dizco+FMBvifqw1ZUJzKYN5gspRlxsvm+MudOfijQ=
         let forged = String::from_utf8(forged).expect("ASCII token");
         rejects(verifier.validate_token(&forged), invalid_token);
         assert!(!remembered(&verifier, &forged));
+    }
+
+    #[test]
+    fn verified_table_grows_only_for_new_slots_and_replaces_collisions_in_place() {
+        let key = EdKey::generate();
+        let verifier = OidcVerifier::new(config(vec![key.approved(ED_KID)])).expect("verifier");
+        let snapshot = verifier.current_key_snapshot().expect("fresh keys");
+        let token = |first: u8| super::VerifiedToken {
+            digest: [first; 32],
+            snapshot: snapshot.clone(),
+            verified_at: Utc::now(),
+            claims: super::ValidatedClaims {
+                issuer: ISSUER.to_owned(),
+                subject: first.to_string(),
+                scopes: std::collections::BTreeSet::new(),
+                expires_at: Utc::now() + chrono::Duration::seconds(60),
+            },
+        };
+        let mut table = super::VerifiedTable::new();
+        assert_eq!(table.entries.capacity(), 0);
+        // The highest numbered slot may be the only one this worker needs.
+        table.insert(token(127));
+        assert_eq!(table.entries.capacity(), 1);
+        assert!(table.get(0).is_none());
+        for first in (0..=255_u8).rev() {
+            table.insert(token(first));
+        }
+        assert_eq!(table.entries.len(), super::VERIFIED_SLOTS);
+        for slot in 0..super::VERIFIED_SLOTS {
+            let entry = table.get(slot).expect("occupied");
+            assert_eq!(entry.digest, [slot as u8; 32]);
+            assert_eq!(entry.claims.subject, slot.to_string());
+        }
     }
 
     /// Tokens share a slot, and one that differs from the remembered one in a

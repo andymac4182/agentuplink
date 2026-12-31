@@ -45,7 +45,7 @@ impl RedisCatalog {
     ) -> Result<[String; 12], CatalogError> {
         let at_us = datetime_micros(at)?;
         Ok([
-            self.prefix.clone(),
+            self.prefix.to_string(),
             String::new(),
             String::new(),
             filter
@@ -81,6 +81,7 @@ impl RedisCatalog {
             keys.push(self.exit_node_group_key(principal.tenant_id, service, group));
         }
         let reply: Vec<String> = self
+            .shared
             .connection
             .query_evalsha(&LIST_DEVICES_SCRIPT, &keys, &args)
             .await?;
@@ -104,7 +105,7 @@ impl RedisCatalog {
                 &[
                     spki_fingerprint.to_owned(),
                     at.to_string(),
-                    self.prefix.clone(),
+                    self.prefix.to_string(),
                     MAX_AUTHORITY_CLOCK_SKEW_US.to_string(),
                     MAX_AUTHORITY_CALLER_LAG_US.to_string(),
                 ],
@@ -123,12 +124,13 @@ impl RedisCatalog {
             return Ok(None);
         }
         let reply: Vec<String> = self
+            .shared
             .connection
             .query_evalsha(
                 &RESOLVE_CONSUMER_SCRIPT,
                 &[self.identity_key(issuer, subject)],
                 &[
-                    self.prefix.clone(),
+                    self.prefix.to_string(),
                     tenant_id.map_or_else(String::new, |tenant| tenant.to_string()),
                 ],
             )
@@ -289,7 +291,7 @@ impl RedisCatalog {
                     incarnation.to_owned(),
                     bound_run_id().to_owned(),
                     spki_fingerprint.to_owned(),
-                    self.prefix.clone(),
+                    self.prefix.to_string(),
                     tenant_id.to_string(),
                     device_id.to_string(),
                 ],
@@ -494,7 +496,7 @@ impl RedisCatalog {
                     self.addresses_index(tenant_id),
                 ],
                 &[
-                    self.prefix.clone(),
+                    self.prefix.to_string(),
                     tenant_id.to_string(),
                     device_id.to_string(),
                     at_us.to_string(),
@@ -545,7 +547,7 @@ impl RedisCatalog {
         &self,
         fixture: &CatalogFixture,
     ) -> Result<(), CatalogError> {
-        if !is_fixture_namespace(&self.namespace) {
+        if !is_fixture_namespace(&self.shared.namespace) {
             return Err(CatalogError::InvalidInput("fixture namespace"));
         }
         validate_fixture(fixture)?;
@@ -586,9 +588,12 @@ pub(super) struct GrantQuery {
 
 impl RedisCatalog {
     pub(super) fn authorization_lane(&self) -> &AuthorityLane {
-        let lane = self.authorization_next.fetch_add(1, Ordering::Relaxed)
-            % self.authorization_connections.len();
-        &self.authorization_connections[lane]
+        let lane = self
+            .shared
+            .authorization_next
+            .fetch_add(1, Ordering::Relaxed)
+            % self.shared.authorization_connections.len();
+        &self.shared.authorization_connections[lane]
     }
 
     pub(super) fn grant_query(

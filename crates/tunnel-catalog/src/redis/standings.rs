@@ -58,7 +58,7 @@ impl RedisCatalog {
         devices: &[DeviceQuery],
         at: DateTime<Utc>,
     ) -> Result<Vec<Result<DeviceStanding, CatalogError>>, CatalogError> {
-        self.read_standings_on(&self.maintenance_connections[0], devices, at)
+        self.read_standings_on(&self.shared.maintenance_connections[0], devices, at)
             .await
     }
 
@@ -93,7 +93,7 @@ impl RedisCatalog {
             incarnation.to_owned(),
             bound_run_id().to_owned(),
             datetime_micros(at)?.to_string(),
-            self.prefix.clone(),
+            self.prefix.to_string(),
             MAX_AUTHORITY_CLOCK_SKEW_US.to_string(),
             MAX_AUTHORITY_CALLER_LAG_US.to_string(),
         ];

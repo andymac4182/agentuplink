@@ -6,52 +6,109 @@ use uuid::Uuid;
 use super::{MAX_REDIS_NAMESPACE_BYTES, MAX_SAFE_REDIS_TIME, RedisCatalog};
 use crate::CatalogError;
 
+use KeyPart::{Escaped, Id, Literal};
+
+/// Each component adds one delimiter. Only values already in their wire
+/// representation (e.g. a digest) may be appended literally.
+#[derive(Clone, Copy)]
+enum KeyPart<'a> {
+    Id(Uuid),
+    Escaped(&'a str),
+    Literal(&'a str),
+}
+
+impl KeyPart<'_> {
+    fn len(self) -> usize {
+        match self {
+            Id(_) => uuid::fmt::Hyphenated::LENGTH,
+            Literal(value) => value.len(),
+            Escaped(value) => {
+                value.len() + 2 * value.bytes().filter(|&byte| needs_escape(byte)).count()
+            }
+        }
+    }
+
+    fn append_to(self, result: &mut String) {
+        match self {
+            Id(id) => result.push_str(id.as_hyphenated().encode_lower(&mut Uuid::encode_buffer())),
+            Literal(value) => result.push_str(value),
+            Escaped(value) => {
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                for byte in value.bytes() {
+                    if needs_escape(byte) {
+                        result.push('_');
+                        result.push(HEX[usize::from(byte >> 4)] as char);
+                        result.push(HEX[usize::from(byte & 0xf)] as char);
+                    } else {
+                        result.push(byte as char);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn needs_escape(byte: u8) -> bool {
+    // Escape the introducer too, so 'a_3a' cannot collide with 'a:'.
+    !(byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'))
+}
+
+fn build_key(prefix: &str, family: &str, parts: &[KeyPart<'_>]) -> String {
+    let len = prefix.len() + family.len() + parts.iter().map(|part| 1 + part.len()).sum::<usize>();
+    let mut result = String::with_capacity(len);
+    result.push_str(prefix);
+    result.push_str(family);
+    for part in parts {
+        result.push(':');
+        part.append_to(&mut result);
+    }
+    debug_assert_eq!(result.len(), len);
+    result
+}
+
 impl RedisCatalog {
+    fn key(&self, family: &str, parts: &[KeyPart<'_>]) -> String {
+        build_key(&self.prefix, family, parts)
+    }
+
     pub(super) fn tenant_key(&self, tenant: Uuid) -> String {
-        format!("{}tenant:{tenant}", self.prefix)
+        self.key("tenant", &[Id(tenant)])
     }
 
     pub(super) fn user_key(&self, user: Uuid) -> String {
-        format!("{}user:{user}", self.prefix)
+        self.key("user", &[Id(user)])
     }
 
     pub(super) fn identity_key(&self, issuer: &str, subject: &str) -> String {
-        format!(
-            "{}identity:{}:{}",
-            self.prefix,
-            key_component(issuer),
-            key_component(subject)
-        )
+        self.key("identity", &[Escaped(issuer), Escaped(subject)])
     }
 
     pub(super) fn membership_key(&self, tenant: Uuid, user: Uuid) -> String {
-        format!("{}membership:{tenant}:{user}", self.prefix)
+        self.key("membership", &[Id(tenant), Id(user)])
     }
 
     pub(super) fn device_key(&self, tenant: Uuid, device: Uuid) -> String {
-        format!("{}device:{tenant}:{device}", self.prefix)
+        self.key("device", &[Id(tenant), Id(device)])
     }
 
     /// Ephemeral owner leases are incarnation-scoped and carry a Redis TTL.
     /// The key is deliberately separate from the durable device hash.
     pub(super) fn owner_key(&self, incarnation: &str, tenant: Uuid, device: Uuid) -> String {
-        format!("{}{tenant}:{device}", self.owner_key_prefix(incarnation))
+        self.key(
+            "coord:owner",
+            &[Escaped(incarnation), Id(tenant), Id(device)],
+        )
     }
 
     pub(super) fn owner_key_prefix(&self, incarnation: &str) -> String {
-        format!("{}coord:owner:{}:", self.prefix, key_component(incarnation))
+        self.key("coord:owner", &[Escaped(incarnation), Literal("")])
     }
 
     /// A relay process's liveness beacon (task row E1-14): ephemeral,
     /// incarnation-scoped, always written with a Redis TTL, and never an
     /// input to authorization, ownership, routing or trust.
     pub(super) fn relay_beacon_key(&self, incarnation: &str, node_id: &str) -> String {
-        format!(
-            "{}coord:beacon:{}:{}",
-            self.prefix,
-            key_component(incarnation),
-            key_component(node_id)
-        )
+        self.key("coord:beacon", &[Escaped(incarnation), Escaped(node_id)])
     }
 
     /// A relay node's boot fence (task row M6-C40): ephemeral,
@@ -59,25 +116,41 @@ impl RedisCatalog {
     /// one boot of the node that may write an owner record; it is read only
     /// by the owner scripts and never for authorization, routing or trust.
     pub(super) fn node_fence_key(&self, incarnation: &str, node_id: &str) -> String {
-        format!(
-            "{}coord:fence:{}:{}",
-            self.prefix,
-            key_component(incarnation),
-            key_component(node_id)
-        )
+        self.key("coord:fence", &[Escaped(incarnation), Escaped(node_id)])
     }
 
     /// A relay's graceful-departure marker (task row E1-33): the beacon's
     /// key with a `departed` suffix, so it shares the beacon's family and
     /// incarnation/node scope.  Always written with a Redis TTL.
     pub(super) fn relay_departure_key(&self, incarnation: &str, node_id: &str) -> String {
-        format!("{}:departed", self.relay_beacon_key(incarnation, node_id))
+        self.key(
+            "coord:beacon",
+            &[Escaped(incarnation), Escaped(node_id), Literal("departed")],
+        )
+    }
+
+    pub(super) fn peer_lease_index_key(&self, incarnation: &str) -> String {
+        self.key(
+            "coord:peer-leases",
+            &[Escaped(incarnation), Literal("index")],
+        )
+    }
+
+    pub(super) fn peer_lease_key(&self, incarnation: &str, node_id: &str) -> String {
+        self.key(
+            "coord:peer-lease",
+            &[Escaped(incarnation), Escaped(node_id)],
+        )
+    }
+
+    pub(super) fn peer_lease_revision_key(&self) -> String {
+        self.key("coord:peer-lease-revision", &[])
     }
 
     /// Epoch counters are durable coordination fences.  They have no TTL and
     /// are intentionally independent of deployment incarnation.
     pub(super) fn owner_epoch_key(&self, tenant: Uuid, device: Uuid) -> String {
-        format!("{}coord:epoch:{tenant}:{device}", self.prefix)
+        self.key("coord:epoch", &[Id(tenant), Id(device)])
     }
 
     pub(super) fn attachment_ticket_key(
@@ -87,13 +160,14 @@ impl RedisCatalog {
         device: Uuid,
         digest: &str,
     ) -> String {
-        format!(
-            "{}coord:ticket:{}:{}:{}:{}",
-            self.prefix,
-            key_component(incarnation),
-            tenant,
-            device,
-            digest
+        self.key(
+            "coord:ticket",
+            &[
+                Escaped(incarnation),
+                Id(tenant),
+                Id(device),
+                Literal(digest),
+            ],
         )
     }
 
@@ -103,21 +177,18 @@ impl RedisCatalog {
         tenant: Uuid,
         device: Uuid,
     ) -> String {
-        format!(
-            "{}coord:tickets:{}:{}:{}",
-            self.prefix,
-            key_component(incarnation),
-            tenant,
-            device
+        self.key(
+            "coord:tickets",
+            &[Escaped(incarnation), Id(tenant), Id(device)],
         )
     }
 
     pub(super) fn credential_key(&self, tenant: Uuid, device: Uuid, credential: Uuid) -> String {
-        format!("{}credential:{tenant}:{device}:{credential}", self.prefix)
+        self.key("credential", &[Id(tenant), Id(device), Id(credential)])
     }
 
     pub(super) fn service_key(&self, tenant: Uuid, device: Uuid, service: Uuid) -> String {
-        format!("{}service:{tenant}:{device}:{service}", self.prefix)
+        self.key("service", &[Id(tenant), Id(device), Id(service)])
     }
 
     pub(super) fn grant_key(
@@ -127,61 +198,58 @@ impl RedisCatalog {
         device: Uuid,
         service: Uuid,
     ) -> String {
-        format!(
-            "{}grant:{tenant}:{principal}:{device}:{service}",
-            self.prefix
+        self.key(
+            "grant",
+            &[Id(tenant), Id(principal), Id(device), Id(service)],
         )
     }
 
     pub(super) fn tenants_index(&self) -> String {
-        format!("{}idx:tenants", self.prefix)
+        self.key("idx:tenants", &[])
     }
 
     pub(super) fn users_index(&self) -> String {
-        format!("{}idx:users", self.prefix)
+        self.key("idx:users", &[])
     }
 
     pub(super) fn identities_index(&self) -> String {
-        format!("{}idx:identities", self.prefix)
+        self.key("idx:identities", &[])
     }
 
     pub(super) fn memberships_index(&self, tenant: Uuid) -> String {
-        format!("{}idx:memberships:{tenant}", self.prefix)
+        self.key("idx:memberships", &[Id(tenant)])
     }
 
     pub(super) fn user_tenants_index(&self, user: Uuid) -> String {
-        format!("{}idx:user_tenants:{user}", self.prefix)
+        self.key("idx:user_tenants", &[Id(user)])
     }
 
     pub(super) fn devices_index(&self, tenant: Uuid) -> String {
-        format!("{}idx:devices:{tenant}", self.prefix)
+        self.key("idx:devices", &[Id(tenant)])
     }
 
     pub(super) fn credentials_index(&self, tenant: Uuid, device: Uuid) -> String {
-        format!("{}idx:credentials:{tenant}:{device}", self.prefix)
+        self.key("idx:credentials", &[Id(tenant), Id(device)])
     }
 
     pub(super) fn exit_node_group_key(&self, tenant: Uuid, service: Uuid, group: Uuid) -> String {
-        format!(
-            "{}idx:exit_node_group:{tenant}:{service}:{group}",
-            self.prefix
-        )
+        self.key("idx:exit_node_group", &[Id(tenant), Id(service), Id(group)])
     }
 
     pub(super) fn services_index(&self, tenant: Uuid, device: Uuid) -> String {
-        format!("{}idx:services:{tenant}:{device}", self.prefix)
+        self.key("idx:services", &[Id(tenant), Id(device)])
     }
 
     pub(super) fn grants_device_index(&self, tenant: Uuid, device: Uuid) -> String {
-        format!("{}idx:grants_device:{tenant}:{device}", self.prefix)
+        self.key("idx:grants_device", &[Id(tenant), Id(device)])
     }
 
     pub(super) fn active_incarnation_key(&self) -> String {
-        format!("{}meta:active_incarnation", self.prefix)
+        self.key("meta:active_incarnation", &[])
     }
 
     pub(super) fn redis_run_id_key(&self) -> String {
-        format!("{}meta:redis_run_id", self.prefix)
+        self.key("meta:redis_run_id", &[])
     }
 
     /// The single relay's continuity token (M6-C65): a random value the
@@ -189,25 +257,25 @@ impl RedisCatalog {
     /// Redis restart it can tell whether Redis still holds its last
     /// acknowledged write.
     pub(super) fn continuity_key(&self) -> String {
-        format!("{}meta:continuity", self.prefix)
+        self.key("meta:continuity", &[])
     }
 
     /// Live concurrency fence for recovery and group index completeness.
     /// This is never an external checkpoint or rollback authority.
     pub(super) fn catalog_generation_key(&self) -> String {
-        format!("{}meta:catalog_generation", self.prefix)
+        self.key("meta:catalog_generation", &[])
     }
 
     pub(super) fn fixture_seed_guard_key(&self) -> String {
-        format!("{}meta:fixture_seeded", self.prefix)
+        self.key("meta:fixture_seeded", &[])
     }
 
     pub(super) fn signed_membership_directory_key(&self) -> String {
-        format!("{}membership:operator:directory", self.prefix)
+        self.key("membership:operator:directory", &[])
     }
 
     pub(super) fn fingerprint_index(&self, fingerprint: &str) -> String {
-        format!("{}idx:fingerprint:{fingerprint}", self.prefix)
+        self.key("idx:fingerprint", &[Literal(fingerprint)])
     }
 }
 
@@ -263,19 +331,41 @@ pub(super) fn validate_identifier(value: &str, max_bytes: usize) -> Result<(), C
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn key_component(value: &str) -> String {
-    let mut result = String::with_capacity(value.len());
-    for byte in value.bytes() {
-        // `_` introduces an encoded byte. Encoding it too prevents a literal
-        // sequence such as `a_3a` from colliding with the encoded `a:`.
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-') {
-            result.push(byte as char);
-        } else {
-            result.push('_');
-            result.push_str(&format!("{byte:02x}"));
-        }
-    }
+    let part = Escaped(value);
+    let mut result = String::with_capacity(part.len());
+    part.append_to(&mut result);
     result
+}
+
+#[test]
+fn key_layout_preserves_utf8_escapes_and_literal_fields() {
+    let prefix = "catalog:test_ns:";
+    let id = Uuid::from_u128(0x0123_4567_89ab_cdef_fedc_ba98_7654_3210);
+    let incarnation = Escaped("rc:1_é");
+    let owner_prefix = build_key(prefix, "coord:owner", &[incarnation, Literal("")]);
+    assert_eq!(owner_prefix, "catalog:test_ns:coord:owner:rc_3a1_5f_c3_a9:");
+    assert_eq!(
+        build_key(prefix, "coord:owner", &[incarnation, Id(id), Id(id)]),
+        format!("{owner_prefix}{id}:{id}")
+    );
+    assert_eq!(
+        build_key(
+            prefix,
+            "coord:ticket",
+            &[incarnation, Id(id), Id(id), Literal("123_456")]
+        ),
+        format!("{prefix}coord:ticket:rc_3a1_5f_c3_a9:{id}:{id}:123_456")
+    );
+    assert_eq!(
+        build_key(
+            prefix,
+            "identity",
+            &[Escaped("https://issuer.example"), Escaped("A_2f/z-.")]
+        ),
+        "catalog:test_ns:identity:https_3a_2f_2fissuer.example:A_5f2f_2fz-."
+    );
 }
 
 pub(super) fn bool_string(value: bool) -> &'static str {
