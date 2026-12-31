@@ -79,7 +79,63 @@ pub struct Limits {
     pub stop: Duration,
 }
 
+/// Optional admission policy for the first warmup of a managed relay.
+/// Passing plain [`Limits`] to [`serve`] retains immediate refusal.
+pub struct ServeOptions {
+    limits: Limits,
+    activation: Option<ActivationWait>,
+}
+
+impl From<Limits> for ServeOptions {
+    fn from(limits: Limits) -> Self {
+        Self {
+            limits,
+            activation: None,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ActivationWait {
+    timeout: Duration,
+    permits: Arc<tokio::sync::Semaphore>,
+    eligible: fn(&Method, &str) -> bool,
+}
+
 impl Limits {
+    /// Allow selected application requests to wait for the first activation
+    /// when a load balancer may send traffic before its notification arrives.
+    /// The request body remains unread. No work starts before Active(0).
+    /// Only select known application paths. Health checks never queue.
+    /// Leave room for discovery and origin work in the client timeout.
+    ///
+    /// # Errors
+    /// Refuses a zero wait, more than 30 seconds or a queue that could take
+    /// all connection slots. Later generations and rollback never wait.
+    pub fn with_activation_wait(
+        self,
+        wait: Duration,
+        capacity: usize,
+        eligible: fn(&Method, &str) -> bool,
+    ) -> Result<ServeOptions, &'static str> {
+        if wait.is_zero()
+            || wait > Duration::from_secs(30)
+            || capacity == 0
+            || capacity >= self.connections
+            || capacity > tokio::sync::Semaphore::MAX_PERMITS
+        {
+            return Err("invalid first activation wait");
+        }
+        Ok(ServeOptions {
+            limits: self,
+            activation: Some(ActivationWait {
+                timeout: wait,
+                permits: Arc::new(tokio::sync::Semaphore::new(capacity)),
+                eligible,
+            }),
+        })
+    }
+
     // The actor owns the leave deadline. Allow a final report before timing out.
     fn drain_timeout(self) -> Duration {
         self.leave.saturating_add(Duration::from_secs(1))
@@ -167,7 +223,7 @@ pub async fn serve<T, F, Fut, E>(
     phase: fn(&T) -> Phase,
     start: F,
     stop: impl Future<Output = ()>,
-    limits: Limits,
+    limits: impl Into<ServeOptions>,
     observer: impl Observer,
 ) -> Result<(), E>
 where
@@ -176,10 +232,12 @@ where
     Fut: Future<Output = Result<Generation, E>>,
     E: From<&'static str>,
 {
+    let ServeOptions { limits, activation } = limits.into();
     if !limits.valid() {
         return Err("invalid managed relay limits".into());
     }
     let lifecycle = Lifecycle {
+        activation,
         states,
         phase,
         limits,
@@ -215,9 +273,29 @@ where
 struct Gate {
     phase: Phase,
     current: Arc<dyn Fn() -> bool + Send + Sync>,
+    first: Option<(ActivationWait, AwaitActivation)>,
 }
 
+type AwaitActivation =
+    Arc<dyn Fn() -> std::pin::Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
+
 impl Gate {
+    async fn admit(&self, method: &Method, path: &str) -> bool {
+        if self.allows(method, path) {
+            return true;
+        }
+        let Some((policy, activate)) = &self.first else {
+            return false;
+        };
+        if matches!(path, "/livez" | "/readyz") || !(policy.eligible)(method, path) {
+            return false;
+        }
+        let Ok(_permit) = policy.permits.try_acquire() else {
+            return false;
+        };
+        timeout(policy.timeout, activate()).await.unwrap_or(false)
+    }
+
     fn allows(&self, method: &Method, path: &str) -> bool {
         if path == "/livez" && matches!(*method, Method::GET | Method::HEAD) {
             return true;
@@ -254,6 +332,7 @@ trait Engine {
 }
 
 struct Lifecycle<T, O> {
+    activation: Option<ActivationWait>,
     states: watch::Receiver<T>,
     phase: fn(&T) -> Phase,
     limits: Limits,
@@ -272,6 +351,13 @@ impl<T: Send + Sync + 'static, O: Observer> Lifecycle<T, O> {
         let stop = self.stop.clone();
         let closed = closed.clone();
         Gate {
+            first: if phase == Phase::Warmup {
+                self.activation
+                    .clone()
+                    .map(|policy| (policy, self.activation_waiter(&closed)))
+            } else {
+                None
+            },
             phase,
             current: Arc::new(move || {
                 !stop.is_cancelled()
@@ -280,6 +366,34 @@ impl<T: Send + Sync + 'static, O: Observer> Lifecycle<T, O> {
                     && map(&states.borrow()) == phase
             }),
         }
+    }
+
+    fn activation_waiter(&self, closed: &CancellationToken) -> AwaitActivation {
+        let states = self.states.clone();
+        let map = self.phase;
+        let stop = self.stop.clone();
+        let closed = closed.clone();
+        Arc::new(move || {
+            let mut states = states.clone();
+            let stop = stop.clone();
+            let closed = closed.clone();
+            Box::pin(async move {
+                tokio::select! {
+                    biased;
+                    () = stop.cancelled() => return false,
+                    () = closed.cancelled() => return false,
+                    result = states.wait_for(|s| map(s) != Phase::Warmup) => {
+                        if result.is_err() { return false; }
+                    }
+                }
+                // Re-read after a wake. Coalesced deactivation/reactivation
+                // must never pass a request to the next generation.
+                !stop.is_cancelled()
+                    && !closed.is_cancelled()
+                    && states.has_changed().is_ok()
+                    && map(&states.borrow()) == Phase::Active(0)
+            })
+        })
     }
 
     async fn terminal<E>(&self, result: Result<(), E>) -> Result<(), E> {

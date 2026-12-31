@@ -102,6 +102,7 @@ async fn scenario(
     timeout(Duration::from_secs(3), async {
         let (source, states) = watch::channel(initial);
         let lifecycle = Lifecycle {
+            activation: None,
             states,
             phase: |phase| *phase,
             limits: LIMITS,
@@ -269,6 +270,7 @@ async fn failed_shutdown_fences_rollback_and_defers_terminal_error_until_stop() 
 async fn closed_source_fails_closed_and_only_after_retirement() {
     let (source, states) = watch::channel(Phase::Active(0));
     let lifecycle = Lifecycle {
+        activation: None,
         states,
         phase: |p| *p,
         limits: LIMITS,
@@ -402,4 +404,83 @@ async fn withdrawal_closes_admission_but_preserves_accepted_work_through_rollbac
     })
     .await
     .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_selected_requests_can_wait_for_first_activation() {
+    let build = |capacity, seconds| {
+        LIMITS.with_activation_wait(Duration::from_secs(seconds), capacity, |_, path| {
+            path == "/invoke"
+        })
+    };
+    assert!(build(0, 1).is_err());
+    assert!(build(LIMITS.connections, 1).is_err());
+    assert!(build(1, 0).is_err());
+    assert!(build(1, 31).is_err());
+
+    for phase in [
+        Phase::Active(0),
+        Phase::Active(1),
+        Phase::Inactive,
+        Phase::Terminating,
+    ] {
+        let (source, states) = watch::channel(Phase::Warmup);
+        let lifecycle = Lifecycle {
+            states,
+            phase: |p| *p,
+            activation: build(1, 12).unwrap().activation,
+            limits: LIMITS,
+            observer: (),
+            stop: CancellationToken::new(),
+        };
+        let closed = CancellationToken::new();
+        let gate = lifecycle.gate(Phase::Warmup, &closed);
+        assert!(gate.admit(&Method::GET, "/readyz").await);
+        assert!(!gate.admit(&Method::GET, "/v1/tunnel/data").await);
+        assert!(!gate.admit(&Method::GET, "/other").await);
+        let queued = gate.admit(&Method::POST, "/invoke");
+        tokio::pin!(queued);
+        assert!(timeout(Duration::from_secs(9), &mut queued).await.is_err());
+        assert!(!gate.admit(&Method::GET, "/invoke").await);
+        assert!(gate.admit(&Method::GET, "/livez").await);
+        source.send(phase).unwrap();
+        assert_eq!(queued.await, phase == Phase::Active(0));
+        closed.cancel();
+        assert!(!gate.admit(&Method::POST, "/invoke").await);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn first_activation_wait_is_bounded_and_cancelled_on_control_loss() {
+    for action in 0..4 {
+        let (source, states) = watch::channel(Phase::Warmup);
+        let lifecycle = Lifecycle {
+            states,
+            phase: |p| *p,
+            activation: LIMITS
+                .with_activation_wait(Duration::from_secs(2), 1, |_, _| true)
+                .unwrap()
+                .activation,
+            limits: LIMITS,
+            observer: (),
+            stop: CancellationToken::new(),
+        };
+        let closed = CancellationToken::new();
+        let gate = lifecycle.gate(Phase::Warmup, &closed);
+        let queued = gate.admit(&Method::POST, "/invoke");
+        tokio::pin!(queued);
+        let start = Instant::now();
+        assert!(timeout(Duration::from_secs(1), &mut queued).await.is_err());
+        match action {
+            0 => drop(source),
+            1 => closed.cancel(),
+            2 => lifecycle.stop.cancel(),
+            _ => {}
+        }
+        assert!(!queued.await);
+        assert_eq!(
+            start.elapsed(),
+            Duration::from_secs(if action == 3 { 2 } else { 1 })
+        );
+    }
 }

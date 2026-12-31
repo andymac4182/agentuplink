@@ -442,6 +442,20 @@ The receive deadline is checked in `e1_key_proof_client.rs` (`a_path_that_goes_s
 
 `crates/tunnel-test-harness/tests/e1_embedded_node.rs` runs the whole deployment locally: Envoy terminating TLS with a 15 s idle timeout in front of three Node hosts embedding `relay-napi` in cluster mode, the real `tunnel-authority serve`, Redis behind a TLS forwarder, and a headless device through `client-napi`. See task row E1-10 for the command and its recorded result.
 
+## First activation behind a load balancer
+
+`managed::serve` with plain `Limits` refuses application requests during
+warmup. If traffic can arrive before the first activation signal, pass
+`limits.with_activation_wait(Duration::from_secs(10), 16, |_, path|
+path.starts_with("/invoke/"))?` instead. Choose a capacity below the
+connection count and allow for the wait in the client and service budgets.
+Only select known application routes. Probes bypass the queue.
+
+The wait does not consume the request body or dispatch to an exit. The
+original request goes through the normal filters and authorization only
+after `Active(0)`. Control loss, a later epoch, withdrawal, an exhausted
+queue or a timeout refuses the request. No warmup wait applies on rollback.
+
 ## Planned exit handoff
 
 Retain the running relay and its listener while draining. Call

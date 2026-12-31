@@ -374,6 +374,33 @@ impl EmbeddedIngress {
         self
     }
 
+    /// Gate a request asynchronously before entering any existing filters.
+    /// The gate receives only the method and URI. It cannot consume or change
+    /// the request, and admission still requires the normal authorization.
+    /// Return false to refuse with 503. Bound any wait within the listener
+    /// deadline. The connection permit is held throughout.
+    #[must_use]
+    pub fn with_request_gate<F, Fut>(mut self, gate: F) -> Self
+    where
+        F: Fn(axum::http::Method, axum::http::Uri) -> Fut + Clone + Send + Sync + 'static,
+        Fut: Future<Output = bool> + Send + 'static,
+    {
+        self.router = self.router.layer(axum::middleware::from_fn(
+            move |request: axum::extract::Request, next: axum::middleware::Next| {
+                let admitted = gate(request.method().clone(), request.uri().clone());
+                async move {
+                    use axum::response::IntoResponse as _;
+                    if admitted.await {
+                        next.run(request).await
+                    } else {
+                        axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response()
+                    }
+                }
+            },
+        ));
+        self
+    }
+
     /// Parse the standard RFC 9440 `Client-Cert` and `Client-Cert-Chain`
     /// fields into a bounded, leaf-first DER chain.
     ///
@@ -1813,6 +1840,56 @@ mod embedded_ingress_policy_tests {
             connections: Arc::new(tokio::sync::Semaphore::new(2)),
             timeouts: tunnel_transport::ListenerTimeouts::default(),
         }
+    }
+
+    #[tokio::test]
+    async fn request_gate_preserves_the_inner_filter_and_dispatches_once() {
+        use axum::http::StatusCode;
+        use std::sync::atomic::AtomicUsize;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed = calls.clone();
+        let active = CancellationToken::new();
+        let signal = active.clone();
+        let router = ingress()
+            .with_request_filter(move |parts| {
+                observed.fetch_add(1, Ordering::SeqCst);
+                if parts.headers.contains_key("x-deny") {
+                    Err(StatusCode::FORBIDDEN)
+                } else {
+                    Ok(())
+                }
+            })
+            .with_request_gate(move |_, uri| {
+                let signal = signal.clone();
+                async move {
+                    if uri.query() == Some("reject") {
+                        return false;
+                    }
+                    signal.cancelled().await;
+                    true
+                }
+            })
+            .router();
+        let request = |path| Request::builder().uri(path).body(Body::empty()).unwrap();
+        let refused = router
+            .clone()
+            .oneshot(request("/test?reject"))
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let call = router.clone().oneshot(request("/test"));
+        tokio::pin!(call);
+        assert!(futures_util::poll!(&mut call).is_pending());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        active.cancel();
+        assert_eq!(call.await.unwrap().status(), StatusCode::OK);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let mut denied = request("/test");
+        denied.headers_mut().insert("x-deny", "1".parse().unwrap());
+        assert_eq!(
+            router.oneshot(denied).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
     }
 
     #[tokio::test]

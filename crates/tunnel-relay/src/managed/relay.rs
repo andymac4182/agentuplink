@@ -1,6 +1,5 @@
 use std::time::Duration;
 
-use http::StatusCode;
 use tokio::sync::watch;
 use tokio::time::{Instant, MissedTickBehavior, interval, interval_at, timeout};
 use tracing::Instrument;
@@ -12,10 +11,9 @@ impl Engine for Generation {
     type Route = EmbeddedIngress;
 
     fn route(&self, gate: Gate) -> EmbeddedIngress {
-        self.ingress.clone().with_request_filter(move |parts| {
-            gate.allows(&parts.method, parts.uri.path())
-                .then_some(())
-                .ok_or(StatusCode::SERVICE_UNAVAILABLE)
+        self.ingress.clone().with_request_gate(move |method, uri| {
+            let gate = gate.clone();
+            async move { gate.admit(&method, uri.path()).await }
         })
     }
 
