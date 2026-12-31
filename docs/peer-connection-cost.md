@@ -356,7 +356,10 @@ latency was 1.107 ms at p50 and 2.834 ms at p99.
 
 The active process used 83.58 µs of CPU per verified reply. These are
 single-run values from the hosted Linux runner using four Tokio workers,
-with both endpoints and the load driver on the same host.
+with both endpoints and the load driver on the same host. The
+[archived per-second counts and costs](benchmarks/peer-capacity-6c7c4d410.jsonl)
+were verified against the hosted test log and cost artifact. The peer-fleet
+workflow now verifies these fields and includes them in its JSONL report.
 
 The ignored `sustained_peer_capacity` test keeps one authenticated
 HTTP/3 connection per destination and rotates 1 KiB echoes through all

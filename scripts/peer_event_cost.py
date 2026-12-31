@@ -171,7 +171,19 @@ def main():
                         help="also measure uncapped throughput on the same three revision builds")
     parser.add_argument("--event-throughput", type=Path, metavar="JSONL",
                         help="also compare uncapped event throughput on two Linux CPUs")
+    parser.add_argument("--record-capacity", type=Path, nargs=2, metavar=("SAMPLE", "LOG"),
+                        help="validate and combine one hosted peer capacity sample and its test log")
     args = parser.parse_args()
+    if args.record_capacity:
+        if args.revisions or args.saturation or args.event_throughput:
+            parser.error("--record-capacity does not run a comparison")
+        sample, log = args.record_capacity
+        row = json.loads(sample.read_text())
+        if row.get("test") != "sustained_peer_capacity" or row.get("passed") is not True:
+            raise ValueError("expected a successful peer capacity sample")
+        append_counts(row, log.read_text())
+        print(json.dumps(row), flush=True)
+        return
     if args.event_throughput and args.revisions:
         parser.error("--event-throughput only applies to the two event layouts")
     if args.saturation and not args.revisions:

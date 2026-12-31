@@ -158,8 +158,14 @@ jobs:
                    and item["target"]["name"] == "peer_stalls"]
           [path] = paths
           print(path)' < "$RUNNER_TEMP/peer-build.jsonl")
+          sample="$RUNNER_TEMP/http-load/peer-fleet.jsonl"
+          log="$RUNNER_TEMP/peer-fleet.log"
           python3 -IB scripts/peer-connection-cost.py --capacity peer "$binary" \
-            | tee "$RUNNER_TEMP/http-load/peer-fleet.jsonl"
+            > "$sample" 2> "$log" || { cat "$log" >&2; exit 1; }
+          cat "$log" >&2
+          python3 -IB scripts/peer_event_cost.py --record-capacity "$sample" "$log" \
+            > "$sample.tmp"
+          mv "$sample.tmp" "$sample"
       - name: Verify one relay with 20,000 authenticated exits
         if: inputs.suite == 'relay-fleet' || inputs.suite == 'wake-fleet'
         shell: bash

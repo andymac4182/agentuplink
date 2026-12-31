@@ -510,6 +510,30 @@ class PeerEventCostTests(unittest.TestCase):
         check(row, below)
         self.assertEqual(row["minimum_rps"], 9999)
 
+    def test_record_capacity_keeps_costs_and_verifies_the_full_window(self):
+        import subprocess
+        import sys
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as directory:
+            sample, log = (Path(directory) / name for name in ("sample.jsonl", "peer.log"))
+            sample.write_text(json.dumps(dict(test="sustained_peer_capacity", passed=True,
+                                              links=20000, seconds=60, operations=720000,
+                                              idle_rss_kib_per_pair=120)))
+            summary_line = ("peer issued=720000 unsent=0 errors=0 answered_after_window=0 unique_links=20000 "
+                            "rps=12000.00 slowest_second=12000 scheduled_to_response_us p50=20 p95=30 p99=50 max=91\n")
+            log.write_text(summary_line + f"peer completed_per_second={[12000] * 60}\n")
+            command = [sys.executable, "-IB", str(Path(__file__).with_name("peer_event_cost.py")),
+                       "--record-capacity", str(sample), str(log)]
+            row = json.loads(subprocess.check_output(command, text=True))
+            self.assertEqual((row["minimum_rps"], row["latency_us"]["p99"], row["idle_rss_kib_per_pair"]),
+                             (12000, 50, 120))
+
+            log.write_text(summary_line + f"peer completed_per_second={[12000] * 59}\n")
+            rejected = subprocess.run(command, capture_output=True, text=True)
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertEqual(rejected.stdout, "")
+
 
 if __name__ == "__main__":
     unittest.main()
