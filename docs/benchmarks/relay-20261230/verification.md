@@ -176,3 +176,9 @@ stalled replica-write cancellation. The carrier suite passed all 51
 cases, including asymmetric TCP healing. Both runs used `df444f5ba`.
 On `6c316cff0`, both official ACP client interop cases passed with
 the pinned SSE parser fix.
+
+The deferred doctest run completed at `ab580c9e1` on macOS arm64 with
+Rust 1.100.1. All 20 workspace doctests passed across 52 suites using
+`cargo test --workspace --doc --locked --no-fail-fast`. The
+[manual hosted qualification](https://github.com/andymac4182/agentuplink/actions/runs/52978550885)
+at `8f2772c36` uses a separate concurrency group from ordinary pushes.
