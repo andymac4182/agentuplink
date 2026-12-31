@@ -3309,6 +3309,40 @@ uses the same helper code and runs both startup attribution probes
 at each stream count. The normal release gate still needs both
 workloads on a Mac where the process instruction counter advances.
 
+#### Hosted stack result with the multiplexed helper enabled
+
+The [follow-up job](https://github.com/andymac4182/agentuplink/actions/runs/53012511750)
+at `79835633d` completed successfully. The
+[eight stack samples](hosted-tls-helper-stack-phases.jsonl)
+used the same three binaries in each arm. Only the candidate relay
+enabled the helper. For each probe at 32 and 64 streams the job ran
+one fresh control and one candidate, in that order. All 6,144
+exchanges verified. The [host and binary hashes](hosted-tls-helper-stack-host.txt)
+record the arm64 macOS 26.7.3 virtual runner.
+
+| Phase | Relay control KiB | Relay helper KiB | Combined control KiB | Combined helper KiB |
+| --- | ---: | ---: | ---: | ---: |
+| Listening before the first device | 144 | 144 | | |
+| Verified standalone consumer TLS | 192 | 256 | | |
+| Verified standalone device TLS | 208 | 144 | | |
+| Authenticated ready | 208 | 144 | 272 | 208 |
+| Streams open | 208 | 160 | 272 | 224 |
+| Streams closed | 208 | 160 | 272 | 224 |
+
+The values match at both stream counts. The device TLS-only row
+uses the device probe, and the consumer TLS-only row uses the
+consumer probe. During the standalone consumer handshake the
+helper arm counted an extra 112 KiB stack mapping. That mapping
+was absent at authenticated readiness. The steady open relay
+saved 48 KiB and the exit held at 64 KiB, reducing combined open
+stack 17.6% against the same binary with the helper off.
+
+This result establishes physical stack accounting in the hosted
+fixture. The matched production release gate still requires a
+physical Mac run for instruction and context-switch counts, open
+heap, and touched stack against clean `1b1c6975b`. Verify overload,
+rotation and recovery on the enabled path before retention.
+
 The [multiplexed helper follow-up](experiments/multiplexed-tls-stack.patch)
 removes the single-handshake wait. Apply it after the isolated
 handoff patch or on `c88c88fed`. It uses one stack helper for the

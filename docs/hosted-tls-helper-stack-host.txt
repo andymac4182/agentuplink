@@ -1,0 +1,15 @@
+79835633dced10c6abbe2560210a1e6f55ea7bc1
+ProductName:		macOS
+ProductVersion:		26.7.3
+BuildVersion:		25G342
+arm64
+18:23  up 17 mins, 1 user, load averages: 3.35 7.15 10.21
+VirtualMac2,1
+3
+OpenSSL 3.5.10 1 Dec 2026 (Library: OpenSSL 3.5.10 1 Dec 2026)
+Redis server v=8.12.2 sha=00000000:1 malloc=libc bits=64 build=655009078d4f6ff5
+Python 3.13.17
+c7dce131547b4bec2ece28ba256327f9da9a7b67176649aca45ceadca588c24e  target/release/tunnel-relay
+6cefce17f94ee870b52c9283f3fe9ecaa2979ef80c71274e01e7384f983368e7  target/release/tunnel-exit-node
+ba4bdbc2d9fc1056b2e31fb2f522ae5c79f986e85546f39028c7fe32c8779007  target/release/tunnel-mcp-fixture
+18:25  up 19 mins, 1 user, load averages: 1.75 5.06 8.90
