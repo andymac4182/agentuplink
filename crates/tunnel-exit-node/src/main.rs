@@ -3,6 +3,10 @@ use std::{
     ffi::OsString,
     path::{Path, PathBuf},
     process::ExitCode,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::SystemTime,
 };
 
@@ -201,22 +205,6 @@ impl Serialize for OpenRefusalCountsJson {
 const RUNTIME_SHUTDOWN_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
 
 fn main() -> ExitCode {
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(runtime) => runtime,
-        Err(error) => {
-            eprintln!("tunnel-exit-node: could not start the async runtime: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let status = runtime.block_on(async_main());
-    runtime.shutdown_timeout(RUNTIME_SHUTDOWN_BOUND);
-    status
-}
-
-async fn async_main() -> ExitCode {
     // The process-wide `rustls` provider is chosen here, explicitly, rather
     // than inferred from which provider features happen to be enabled across
     // the whole dependency graph (task row M8-C09). An error means something
@@ -236,11 +224,238 @@ async fn async_main() -> ExitCode {
             return ExitCode::from(error.exit_code());
         }
     };
-    if let Command::Doctor { path, json } = &command {
-        return run_doctor(path.clone(), *json).await;
-    }
     let json_command = diagnostic_command(&command);
-    match run(command).await {
+    let result = match command {
+        Command::Doctor { path, json } => return with_runtime(run_doctor(path, json)),
+        Command::Connect {
+            path,
+            json,
+            no_reconnect,
+        } => return run_connect_command(path, json, no_reconnect, json_command),
+        Command::Connector(action) => {
+            return run_async(|| connector_command::execute(action), json_command);
+        }
+        Command::Join(action) => return run_async(|| join_command::execute(action), json_command),
+        Command::Direct(action) => {
+            return run_async(|| direct_command::execute(action), json_command);
+        }
+        Command::Forward(action) => {
+            return run_async(|| forward_command::execute(action), json_command);
+        }
+        #[cfg(unix)]
+        Command::Demo(action) => return run_async(|| demo_enroll::run(action), json_command),
+        Command::Status { path, json } => {
+            return run_async(|| run_status(&path, json), json_command);
+        }
+        Command::Disconnect {
+            path,
+            json,
+            timeout,
+        } => return run_async(|| run_disconnect(&path, json, timeout), json_command),
+        Command::Help => {
+            println!("{}", usage());
+            Ok(())
+        }
+        Command::Version => {
+            println!("tunnel-exit-node {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        Command::CheckRuntimeConfig { path, json } => check_config(&path, json),
+        Command::CreateCredentials { config, csr_out } => create_credentials(&config, &csr_out),
+        Command::ImportCredentials {
+            config,
+            certificate,
+            server_ca,
+        } => import_credentials(&config, &certificate, &server_ca),
+        Command::RenewCredentials { config, step, json } => run_renew(&config, step, json),
+        Command::Allow(action) => allow_command::execute(&action),
+        Command::Apps(action) => apps_command::execute(action),
+    };
+    report(result, json_command)
+}
+
+fn check_config(path: &Path, json: bool) -> Result<(), CliError> {
+    let _ = load_runtime_config(path)?;
+    if json {
+        print_ok_json("config check", serde_json::json!({"state": "valid"}));
+    } else {
+        println!("Runtime client configuration is valid.");
+    }
+    Ok(())
+}
+
+fn create_credentials(config: &Path, csr_out: &Path) -> Result<(), CliError> {
+    let runtime = load_runtime_config(config)?;
+    let csr_out = resolve_cli_path(config, csr_out);
+    let output = create_csr(&runtime, csr_out).map_err(|error| CliError {
+        cause: Cause::CredentialError,
+        message: error.to_string(),
+        retryable: false,
+    })?;
+    println!(
+        "Created local credential request at {} and {} at {}.",
+        output.csr_path.display(),
+        if output.hardware_backed {
+            "hardware key reference"
+        } else {
+            "private key"
+        },
+        output.key_path.display()
+    );
+    Ok(())
+}
+
+fn import_credentials(config: &Path, certificate: &Path, server_ca: &Path) -> Result<(), CliError> {
+    let runtime = load_runtime_config(config)?;
+    let certificate = resolve_cli_path(config, certificate);
+    let server_ca = resolve_cli_path(config, server_ca);
+    let output =
+        import_certificate(&runtime, certificate, server_ca).map_err(|error| CliError {
+            cause: Cause::CredentialError,
+            message: error.to_string(),
+            retryable: false,
+        })?;
+    println!(
+        "Imported {} client certificate(s) and {} server CA certificate(s).",
+        output.certificate_count, output.ca_certificate_count
+    );
+    // M6-C54: imported, because a host clock behind the issuer's sees
+    // every fresh certificate this way, but not a plain success.
+    if let Some(not_before) = output.not_yet_valid_until {
+        eprintln!(
+            "tunnel-exit-node: warning: the imported client certificate is not valid \
+                     until unix time {not_before} on this host's clock; `doctor` reports \
+                     CREDENTIAL_NOT_YET_VALID and `connect` retries until then (check this \
+                     host's clock if the issuer's is correct)"
+        );
+    }
+    Ok(())
+}
+
+// Construct only the selected future, after entering the async path. Avoid
+// reserving a frame for the largest command on every invocation.
+#[inline(never)]
+fn run_async<F: Future<Output = Result<(), CliError>>>(
+    start: impl FnOnce() -> F,
+    json_command: Option<&'static str>,
+) -> ExitCode {
+    // Keep the construction cost of large commands off the polling stack.
+    const MAX_INLINE_COMMAND: usize = 4 * 1024;
+    if std::mem::size_of::<F>() > MAX_INLINE_COMMAND {
+        with_runtime(async move { report(box_command(start).await, json_command) })
+    } else {
+        with_runtime(async move { report(start().await, json_command) })
+    }
+}
+
+// Drop the construction frame before polling a large command. Otherwise
+// its temporary stays on the stack through the first connection handshake.
+#[inline(never)]
+fn box_command<F: Future>(start: impl FnOnce() -> F) -> std::pin::Pin<Box<F>> {
+    Box::pin(start())
+}
+
+#[inline(never)]
+fn run_connect_command(
+    path: PathBuf,
+    json: bool,
+    no_reconnect: bool,
+    json_command: Option<&'static str>,
+) -> ExitCode {
+    #[cfg(unix)]
+    {
+        let startup_path = path.clone();
+        if let Ok(startup) = std::thread::Builder::new()
+            .name("tunnel-exit-node-connect-bootstrap".to_owned())
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || start_connect(startup_path, json, no_reconnect))
+        {
+            let (runtime, startup) = match startup.join() {
+                Ok(Ok(startup)) => startup,
+                Ok(Err(error)) => return runtime_error(&error),
+                Err(panic) => std::panic::resume_unwind(panic),
+            };
+            let result = match startup {
+                ConnectStartup::Ready(task) => runtime.block_on(task),
+                ConnectStartup::Finished(result) => result,
+            };
+            let status = report(result, json_command);
+            runtime.shutdown_timeout(RUNTIME_SHUTDOWN_BOUND);
+            return status;
+        }
+    }
+    run_async(|| run_connect(path, json, no_reconnect, None), json_command)
+}
+
+#[cfg(unix)]
+type ConnectTask = std::pin::Pin<Box<dyn Future<Output = Result<(), CliError>> + Send>>;
+
+#[cfg(unix)]
+enum ConnectStartup {
+    Ready(ConnectTask),
+    Finished(Result<(), CliError>),
+}
+
+/// Free the bootstrap thread's stack after the first authenticated session.
+/// The pinned supervisor and its runtime keep the same state across the move.
+#[cfg(unix)]
+fn start_connect(
+    path: PathBuf,
+    json: bool,
+    no_reconnect: bool,
+) -> std::io::Result<(tokio::runtime::Runtime, ConnectStartup)> {
+    use std::task::Poll;
+
+    let runtime = build_runtime()?;
+    let ready = Arc::new(AtomicBool::new(false));
+    let mut task: ConnectTask = Box::pin(run_connect(
+        path,
+        json,
+        no_reconnect,
+        Some(Arc::clone(&ready)),
+    ));
+    let result = runtime.block_on(std::future::poll_fn(|context| {
+        match task.as_mut().poll(context) {
+            Poll::Ready(result) => Poll::Ready(Some(result)),
+            Poll::Pending if ready.load(Ordering::Acquire) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
+    }));
+    let startup = match result {
+        Some(result) => ConnectStartup::Finished(result),
+        None => ConnectStartup::Ready(task),
+    };
+    Ok((runtime, startup))
+}
+
+fn build_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    // Match the relay when the operator explicitly selects one worker.
+    // Leave automatic sizing and other overrides to Tokio.
+    let mut builder = if env::var("TOKIO_WORKER_THREADS").as_deref() == Ok("1") {
+        tokio::runtime::Builder::new_current_thread()
+    } else {
+        tokio::runtime::Builder::new_multi_thread()
+    };
+    builder.enable_all().build()
+}
+
+fn runtime_error(error: &std::io::Error) -> ExitCode {
+    eprintln!("tunnel-exit-node: could not start the async runtime: {error}");
+    ExitCode::FAILURE
+}
+
+fn with_runtime(task: impl Future<Output = ExitCode>) -> ExitCode {
+    let runtime = match build_runtime() {
+        Ok(runtime) => runtime,
+        Err(error) => return runtime_error(&error),
+    };
+    let status = runtime.block_on(task);
+    runtime.shutdown_timeout(RUNTIME_SHUTDOWN_BOUND);
+    status
+}
+
+fn report(result: Result<(), CliError>, json_command: Option<&'static str>) -> ExitCode {
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             if let Some(command) = json_command {
@@ -250,99 +465,6 @@ async fn async_main() -> ExitCode {
             }
             ExitCode::from(error.exit_code())
         }
-    }
-}
-
-async fn run(command: Command) -> Result<(), CliError> {
-    match command {
-        Command::Help => {
-            println!("{}", usage());
-            Ok(())
-        }
-        Command::Version => {
-            println!("tunnel-exit-node {}", env!("CARGO_PKG_VERSION"));
-            Ok(())
-        }
-        Command::CheckRuntimeConfig { path, json } => {
-            let _ = load_runtime_config(&path)?;
-            if json {
-                print_ok_json("config check", serde_json::json!({"state": "valid"}));
-            } else {
-                println!("Runtime client configuration is valid.");
-            }
-            Ok(())
-        }
-        Command::Connect {
-            path,
-            json,
-            no_reconnect,
-        } => run_connect(path, json, no_reconnect).await,
-        Command::Connector(action) => connector_command::execute(action).await,
-        Command::Join(action) => join_command::execute(action).await,
-        Command::Direct(action) => direct_command::execute(action).await,
-        Command::Allow(action) => allow_command::execute(&action),
-        Command::Forward(action) => forward_command::execute(action).await,
-        Command::Apps(action) => apps_command::execute(action),
-        #[cfg(unix)]
-        Command::Demo(action) => demo_enroll::run(action).await,
-        Command::CreateCredentials { config, csr_out } => {
-            let runtime = load_runtime_config(&config)?;
-            let csr_out = resolve_cli_path(&config, &csr_out);
-            let output = create_csr(&runtime, csr_out).map_err(|error| CliError {
-                cause: Cause::CredentialError,
-                message: error.to_string(),
-                retryable: false,
-            })?;
-            println!(
-                "Created local credential request at {} and {} at {}.",
-                output.csr_path.display(),
-                if output.hardware_backed {
-                    "hardware key reference"
-                } else {
-                    "private key"
-                },
-                output.key_path.display()
-            );
-            Ok(())
-        }
-        Command::ImportCredentials {
-            config,
-            certificate,
-            server_ca,
-        } => {
-            let runtime = load_runtime_config(&config)?;
-            let certificate = resolve_cli_path(&config, &certificate);
-            let server_ca = resolve_cli_path(&config, &server_ca);
-            let output =
-                import_certificate(&runtime, certificate, server_ca).map_err(|error| CliError {
-                    cause: Cause::CredentialError,
-                    message: error.to_string(),
-                    retryable: false,
-                })?;
-            println!(
-                "Imported {} client certificate(s) and {} server CA certificate(s).",
-                output.certificate_count, output.ca_certificate_count
-            );
-            // M6-C54: imported, because a host clock behind the issuer's sees
-            // every fresh certificate this way, but not a plain success.
-            if let Some(not_before) = output.not_yet_valid_until {
-                eprintln!(
-                    "tunnel-exit-node: warning: the imported client certificate is not valid \
-                     until unix time {not_before} on this host's clock; `doctor` reports \
-                     CREDENTIAL_NOT_YET_VALID and `connect` retries until then (check this \
-                     host's clock if the issuer's is correct)"
-                );
-            }
-            Ok(())
-        }
-        Command::RenewCredentials { config, step, json } => run_renew(&config, step, json),
-        Command::Doctor { .. } => unreachable!("doctor is handled before the async command runner"),
-        Command::Status { path, json } => run_status(&path, json).await,
-        Command::Disconnect {
-            path,
-            json,
-            timeout,
-        } => run_disconnect(&path, json, timeout).await,
     }
 }
 
@@ -931,7 +1053,12 @@ impl Serialize for ReconnectEvent<'_> {
 /// stop requests and stdout/stderr as its observer. Everything else -- the
 /// profile lock and socket, credential pinning (M0-07), reconnect and
 /// backoff (M6-C23) -- is the loop's, shared with embedding hosts (E1-07).
-async fn run_connect(path: PathBuf, json: bool, no_reconnect: bool) -> Result<(), CliError> {
+async fn run_connect(
+    path: PathBuf,
+    json: bool,
+    no_reconnect: bool,
+    first_ready: Option<Arc<AtomicBool>>,
+) -> Result<(), CliError> {
     // First, before any file is read or socket opened: from here on a stop
     // request in any phase reaches the orderly path below instead of the
     // inherited disposition.
@@ -958,7 +1085,7 @@ async fn run_connect(path: PathBuf, json: bool, no_reconnect: bool) -> Result<()
             "tunnel-exit-node: warning: tcp_slow_start=until-loss cannot work on this system; device sockets are left alone"
         );
     }
-    connect_profile(config, json, no_reconnect, stop).await
+    connect_profile(config, json, no_reconnect, stop, first_ready).await
 }
 
 async fn connect_profile(
@@ -966,6 +1093,7 @@ async fn connect_profile(
     json: bool,
     no_reconnect: bool,
     mut stop: StopSignals,
+    first_ready: Option<Arc<AtomicBool>>,
 ) -> Result<(), CliError> {
     let options = SupervisorOptions {
         config,
@@ -988,7 +1116,8 @@ async fn connect_profile(
         // unvalidated relay certificate is `CREDENTIAL_ERROR`, exit 3.
         resilience: supervisor::Resilience::Published,
     };
-    supervisor::run(options, &mut stop, &mut ConnectOutput { json }).await
+    let mut output = ConnectOutput { json, first_ready };
+    box_command(|| supervisor::run(options, &mut stop, &mut output)).await
 }
 
 /// `connect`'s output: each supervisor event as the line(s) this command
@@ -998,6 +1127,7 @@ async fn connect_profile(
 /// individual reconnect steps.
 struct ConnectOutput {
     json: bool,
+    first_ready: Option<Arc<AtomicBool>>,
 }
 
 impl supervisor::Observer for ConnectOutput {
@@ -1022,6 +1152,9 @@ impl supervisor::Observer for ConnectOutput {
                 generation,
                 failure_policy,
             } => {
+                if let Some(first_ready) = &self.first_ready {
+                    first_ready.store(true, Ordering::Release);
+                }
                 if json {
                     print_ok_json(
                         "connect",
@@ -1660,6 +1793,30 @@ RELAY_CONNECTOR_TOKEN and RELAY_CONNECTOR_STATE_DIR and writes JSON events."
 mod tests {
     use super::*;
     use tunnel_exit_node::ClientError;
+
+    #[test]
+    fn commands_start_inside_the_runtime_and_finish_after_yielding() {
+        fn check<const N: usize>() {
+            let status = run_async(
+                || {
+                    let handle = tokio::runtime::Handle::current();
+                    let data = std::hint::black_box([7u8; N]);
+                    async move {
+                        handle
+                            .spawn(async { tokio::task::yield_now().await })
+                            .await
+                            .unwrap();
+                        assert!(data.iter().all(|byte| *byte == 7));
+                        Ok(())
+                    }
+                },
+                None,
+            );
+            assert_eq!(status, ExitCode::SUCCESS);
+        }
+        check::<1>();
+        check::<8192>();
+    }
 
     /// The reconnect loop's `--json` events, pinned as literal JSON.
     #[test]

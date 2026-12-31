@@ -182,7 +182,7 @@ pub(super) async fn run(action: Action) -> Result<(), CliError> {
     let device = config.device_id.clone();
     tokio::select! {
         result = status.serve(&device) => result.map_err(|s| failure(Cause::SupervisorFailed, s)),
-        result = connect_profile(config, false, false, stop) => result,
+        result = connect_profile(config, false, false, stop, None) => result,
     }
 }
 
