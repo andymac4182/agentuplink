@@ -403,3 +403,25 @@ Do not strip the macOS libraries with Xcode's `strip` (Cargo does this when a pr
 The receive deadline is checked in `e1_key_proof_client.rs` (`a_path_that_goes_silent_ends_the_session_by_the_receive_deadline`): a TCP path is frozen under a live key-proof session and the session ends within 25 s as a retryable `TRANSPORT_ERROR`, counted in `socket_receive_timeouts`.
 
 `crates/tunnel-test-harness/tests/e1_embedded_node.rs` runs the whole deployment locally: Envoy terminating TLS with a 15 s idle timeout in front of three Node hosts embedding `relay-napi` in cluster mode, the real `tunnel-authority serve`, Redis behind a TLS forwarder, and a headless device through `client-napi`. See task row E1-10 for the command and its recorded result.
+
+## Planned exit handoff
+
+Retain the running relay and its listener while draining. Call
+`RunningRelay::drain_exits(window)` once with a positive window of at most
+30 seconds. The first poll withdraws readiness and closes device admission
+on existing embedded routers. The relay staggers LET_GO while active streams
+have time to finish. Watch `drain_progress()` for idle releases, forced cuts
+and remaining exits. For a cluster, configure a positive
+`cluster.leave_seconds` on startup for peer response tracking.
+
+Inspect the report's `all_gone`, peer writers and failures. A timeout is
+incomplete. Always call `shutdown()` afterward, even when the drain future was
+cancelled. Reserve `RunningRelay::SHUTDOWN_BUDGET` in addition to the window,
+listener teardown and telemetry flushing. Keep the necessary peer links
+alive for the ordered release. A rollback must create a fresh relay and
+ingress after this generation has stopped.
+
+Enable the `rolling-update` feature in both relay and client builds. Use
+distinct node IDs and verify healthy replacement capacity before moving
+traffic. A released connection does not establish that its last operation
+completed. Never retry an ambiguous side effect.

@@ -5,6 +5,7 @@ use super::*;
 pub struct RelayHandle {
     pub(super) tx: mpsc::Sender<Command>,
     pub(super) actor_load: Arc<ActorLoad>,
+    pub(crate) drain: Arc<DrainState>,
     pub(super) cancel: CancellationToken,
     pub(super) terminal_cleanup: TerminalCleanupDispatcher,
     pub(super) consumer_chunk_reads: Arc<AtomicU64>,
@@ -406,6 +407,7 @@ impl RelayHandle {
         let mut handle = Self {
             tx: tx.clone(),
             actor_load: actor_load.clone(),
+            drain: Arc::default(),
             cancel: options.shutdown.clone(),
             terminal_cleanup: terminal_cleanup.clone(),
             consumer_chunk_reads: consumer_chunk_reads.clone(),
@@ -502,6 +504,7 @@ impl RelayHandle {
             maintenance_tick_pending: maintenance_tick_pending.clone(),
             lifecycle: ActorLifecycle::Running,
             leaving: None,
+            drain: handle.drain.clone(),
             freeze_hold: freeze_hold::FreezeHold::default(),
             deadline_wakes: deadline_wake::DeadlineWakes::default(),
             scheduled_rotation_refill: fleet_rotation::ScheduledRotationRefill::default(),
@@ -1631,10 +1634,20 @@ impl RelayHandle {
     /// Let the exits go one by one for up to `window`, each when nothing is
     /// open on it. The relay takes no new exit from then on. What is left at
     /// the end is closed by [`Self::shutdown`].
+    #[cfg(test)]
     pub(crate) async fn let_exits_go(&self, window: Duration) -> Option<ExitsLetGo> {
+        self.drain.start();
+        self.let_exits_go_since(tokio::time::Instant::now(), window)
+            .await
+    }
+
+    pub(super) async fn let_exits_go_since(
+        &self,
+        began: tokio::time::Instant,
+        window: Duration,
+    ) -> Option<ExitsLetGo> {
         // Queueing the command, pacing the exits and awaiting the last
         // response all consume the same leave window.
-        let began = tokio::time::Instant::now();
         let deadline = began.checked_add(window)?;
         let (done, gone) = oneshot::channel();
         let command = Command::LetExitsGo {

@@ -760,6 +760,35 @@ async fn leaving_peer_writers_must_finish_before_the_original_deadline() {
     }
 }
 
+/// Timing out before the actor even sees the drain must leave the relay
+/// closed to ownership claims, including work arriving from a peer.
+#[tokio::test(start_paused = true)]
+async fn leaving_refuses_new_owners_after_a_full_mailbox_consumes_the_window() {
+    let (catalog, tenant, device, identity) = prepared_lifecycle_catalog().await;
+    let handle = test_handle_with_catalog(
+        CancellationToken::new(),
+        Arc::new(catalog.clone()),
+        Duration::from_secs(30),
+    );
+    let full = handle
+        .tx
+        .reserve_many(handle.tx.max_capacity())
+        .await
+        .unwrap();
+    assert_eq!(handle.let_exits_go(Duration::from_secs(1)).await, None);
+    assert!(
+        handle.drain.progress().is_none(),
+        "no drain command arrived"
+    );
+    drop(full);
+    let attempt = handle
+        .register_forwarded_control(identity, LIFECYCLE_SPKI.to_owned(), lifecycle_hello(device))
+        .await;
+    assert!(matches!(attempt, Err(RelayError::Shutdown)));
+    assert_eq!(still_claimed(&catalog, tenant, &[device]).await, 0);
+    handle.shutdown().await.expect("ordered stop after timeout");
+}
+
 /// A registration already in Redis is absent from the drain snapshot.
 #[tokio::test]
 async fn leaving_releases_an_owner_claim_that_finishes_after_the_drain() {
