@@ -810,10 +810,17 @@ impl Deployment {
 
     /// Start `serve` in its own process group and wait until it listens.
     fn serve(&self, name: &str) -> Relay {
+        self.serve_with_status(name, None)
+    }
+
+    fn serve_with_status(&self, name: &str, socket: Option<&Path>) -> Relay {
+        let mut command = Command::new(&self.relay_bin);
+        command.args(["serve", "--config"]).arg(&self.relay_config);
+        if let Some(socket) = socket {
+            command.arg("--status-socket").arg(socket);
+        }
         let mut process = Running(
-            Command::new(&self.relay_bin)
-                .args(["serve", "--config"])
-                .arg(&self.relay_config)
+            command
                 .env("RUST_LOG", "warn")
                 .process_group(0)
                 .stdout(Stdio::null())
@@ -1568,4 +1575,77 @@ async fn m606_sigterm_during_retained_recovery() {
     run_recovery_case(Side::Client).await;
     run_recovery_case(Side::Relay).await;
     println!("m606-shutdown recovery matrix ok cases=2");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires TEST_REDIS_URL and TUNNEL_EXIT_NODE_BIN; run by scripts/m6-shutdown-phases-verify.sh"]
+async fn m606_relay_status_socket_reports_a_live_session_and_unlinks_on_shutdown() {
+    let deployment = Deployment::provision("relay-status").await;
+    let socket = deployment._socket_dir.0.join("relay.sock");
+    let mut relay = deployment.serve_with_status("status socket", Some(&socket));
+    let mut client = deployment.connect("");
+    deployment.echo("status-socket").await;
+
+    let report = step(
+        "relay status",
+        Command::new(&deployment.relay_bin)
+            .args(["status", "--socket"])
+            .arg(&socket),
+    );
+    assert!(report.stdout.len() <= 64 * 1024 + 1);
+    let status: Value = serde_json::from_slice(&report.stdout).expect("relay status JSON");
+    assert_eq!(status["schema_version"], 1);
+    assert_eq!(status["sessions_total"], 1);
+    assert_eq!(status["sessions_truncated"], false);
+    let sessions = status["sessions"].as_array().expect("status sessions");
+    let [session] = sessions.as_slice() else {
+        panic!("status must contain the only live session");
+    };
+    assert!(
+        session["session_id"]
+            .as_str()
+            .is_some_and(|value| !value.is_empty())
+    );
+    assert!(session["epoch"].as_u64().is_some());
+    assert!(
+        session["session_budget_bytes_limit"]
+            .as_u64()
+            .is_some_and(|value| value > 0)
+    );
+    assert!(!stdout(&report).contains(CANARY));
+    assert_eq!(
+        fs::symlink_metadata(&socket).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    let client_pid = client.pid();
+    let client_signal = Instant::now();
+    sigterm(client_pid);
+    assert!(
+        wait_exit(&mut client.process, client_signal, "connect")
+            .0
+            .success()
+    );
+    assert_group_empty(client_pid, "connect after status");
+    let relay_pid = relay.process.0.id();
+    let relay_signal = Instant::now();
+    sigterm(relay_pid);
+    assert!(
+        wait_exit(&mut relay.process, relay_signal, "serve")
+            .0
+            .success()
+    );
+    assert_group_empty(relay_pid, "serve after status");
+    assert_eq!(
+        fs::symlink_metadata(&socket).unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
+    let after = Command::new(&deployment.relay_bin)
+        .args(["status", "--socket"])
+        .arg(&socket)
+        .output()
+        .expect("status after shutdown");
+    assert!(!after.status.success());
+    assert!(after.stdout.is_empty());
+    println!("m606-shutdown relay status socket ok");
 }

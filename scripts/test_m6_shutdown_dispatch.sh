@@ -49,13 +49,14 @@ case "$1" in
       fi
     done
     echo "m606-shutdown recovery matrix ok cases=2"
-    echo "test result: ok. 3 passed"
+    if [ "$FAULT" != status ]; then echo "m606-shutdown relay status socket ok"; fi
+    echo "test result: ok. 4 passed"
     ;;
   *) exit 1 ;;
 esac
 STUB
 chmod +x "$work/cargo"
-for fault in none build missing duplicate client relay; do
+for fault in none build missing duplicate client relay status; do
   if FAULT="$fault" sh "$repo/scripts/m6-shutdown-phases-verify.sh" >"$work/log" 2>&1; then
     test "$fault" = none || { echo "accepted $fault" >&2; exit 1; }
     grep -Fx 'm6-shutdown-phases-verify: ok' "$work/log"
@@ -67,6 +68,7 @@ for fault in none build missing duplicate client relay; do
       missing) grep -Fq "expected one m606-shutdown-client executable, found 0" "$work/log" ;;
       duplicate) grep -Fq "expected one m606-shutdown-client executable, found 2" "$work/log" ;;
       client|relay) grep -Fq "no bilateral recovering witness for $fault" "$work/log" ;;
+      status) grep -Fq "output lacks 'm606-shutdown relay status socket ok'" "$work/log" ;;
     esac
   fi
   grep -qx ordinary "$ordinary"

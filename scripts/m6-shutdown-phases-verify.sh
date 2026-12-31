@@ -17,7 +17,7 @@
 #    in its group, release the device's owner slot, and give the echo in flight
 #    an explicit outcome.
 #
-# All three tests are `#[ignore]`d in the ordinary workspace run. A filtered or
+# All four tests are `#[ignore]`d in the ordinary workspace run. A filtered or
 # skipped test prints `0 passed` and exits 0, so this script requires the
 # run's own pass count, every case's `m606-shutdown ok` line and all summary
 # lines, and exits 1 when any is missing: green here means the tests ran.
@@ -43,10 +43,10 @@ echo "m6-shutdown-phases-verify: shutdown matrix" >&2
 cargo test -p tunnel-relay --test m6_shutdown_phases_process --locked -- --ignored --nocapture --test-threads=1 \
   > "$scratch/shutdown.log" 2>&1 || { cat "$scratch/shutdown.log" >&2; exit 1; }
 cat "$scratch/shutdown.log"
-for needle in "test result: ok. 3 passed" \
+for needle in "test result: ok. 4 passed" \
   "m606-shutdown matrix ok side=client cases=7" "m606-shutdown matrix ok side=relay cases=7" \
   "m606-shutdown recovery matrix ok cases=2" \
-  "client=$TUNNEL_EXIT_NODE_BIN"; do
+  "m606-shutdown relay status socket ok" "client=$TUNNEL_EXIT_NODE_BIN"; do
   if ! grep -Fq -- "$needle" "$scratch/shutdown.log"; then
     echo "m6-shutdown-phases-verify: FAILED: output lacks '$needle'" >&2
     exit 1
