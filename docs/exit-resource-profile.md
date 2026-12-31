@@ -1433,6 +1433,17 @@ The clones occurred before timed traffic. Attribute only the consistent
 ready heap saving to this change. Large differences in switch counts
 and timings on this shared host need separate confirmation.
 
+The published exit still clones `ConnectConfig` in `run_supervised`,
+even though its caller owns the pinned configuration throughout that
+await. The [current port](experiments/supervisor-config-borrow.patch)
+removes the retained clone and passes the caller's borrow to the
+ordinary session and retry paths. The separate host credential
+provider still creates its own copy when it needs to install a
+fresh credential snapshot. The patch leaves the public options and
+the transient session setup copy in place. It passed source
+formatting and patch checks. A release build and matched ready-state
+and open-state measurements are pending.
+
 #### Stack before serving traffic
 
 [Command snapshots](command-stack-resource-samples.csv) used the
@@ -3144,7 +3155,7 @@ relay queues and replay before and after this snapshot.
 | 64 × 1 KiB | 1,759.8 | 3,142.5 | 1,198.4 | 561.4 |
 
 Even if stream handling added zero heap, the measured ready state would
-exceed each workload's open-heap limit by 562–582 KiB. The goal needs
+exceed each workload's open-heap limit by 561–582 KiB. The goal needs
 reductions in both the authenticated ready state and allocations that
 grow with consumer connections.
 

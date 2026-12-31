@@ -1,0 +1,41 @@
+diff --git a/crates/tunnel-exit-node/src/supervisor.rs b/crates/tunnel-exit-node/src/supervisor.rs
+index ca2780c9f..90492bc4f 100644
+--- a/crates/tunnel-exit-node/src/supervisor.rs
++++ b/crates/tunnel-exit-node/src/supervisor.rs
+@@ -1668,8 +1668,7 @@ async fn run_supervised<S: StopSource, O: Observer>(
+     tolerance: Tolerance,
+     inputs: &SessionInputs<'_>,
+ ) -> Result<(), SupervisorError> {
+-    let config = config.clone();
+-    let stop_bound = stop_join_bound(&config);
++    let stop_bound = stop_join_bound(config);
+     let policy = ReconnectPolicy::new(&config.reconnect, no_reconnect, tolerance);
+     let mut state = ReconnectState {
+         started: Some(tokio::time::Instant::now()),
+@@ -1683,7 +1682,7 @@ async fn run_supervised<S: StopSource, O: Observer>(
+         let before = follows.then(tunnel_protocol::network::here);
+         let end = if inputs.extensions.device_credentials.is_none() {
+             run_one_session(
+-                &config,
++                config,
+                 stop,
+                 stop_bound,
+                 inputs,
+@@ -1694,7 +1693,7 @@ async fn run_supervised<S: StopSource, O: Observer>(
+             )
+             .await?
+         } else {
+-            match prepare_attempt_credentials(&config, inputs.extensions) {
++            match prepare_attempt_credentials(config, inputs.extensions) {
+                 Ok((attempt_config, attempt_extensions)) => {
+                     let attempt_services = SessionInputs {
+                         viewer_transport: None,
+@@ -1714,7 +1713,7 @@ async fn run_supervised<S: StopSource, O: Observer>(
+                     .await?
+                 }
+                 Err(error) => SessionEnd::Failed {
+-                    error: attempt_error(error, &config, unix_now()),
++                    error: attempt_error(error, config, unix_now()),
+                     ready: None,
+                     retry_after: None,
+                     hello_sent: false,
