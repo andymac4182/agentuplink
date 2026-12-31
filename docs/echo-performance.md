@@ -678,6 +678,17 @@ the same compiled inputs passed all ten OG-02 cases. The full M7 invocation
 remains open, and this evidence belongs to the measured working tree and
 its fixture revisions.
 
+## Qualification of the published changes
+
+M7 was rerun at `7652b7417`, which updates its fixture to construct
+relay configuration through the schema defaults. The online authority
+case hit an offline-command deadline on the first run and passed its
+isolated rerun in 115.10 seconds. The full retry passed its first 11
+gates, including the Redis Cluster tests, restricted membership TLS
+and the online authority case. On its twelfth gate, Cargo could not
+write the Redis build artifact because the shared volume was full.
+The combined live qualification remains open.
+
 ## Reproduction
 
 Use the repository toolchain, a local Redis executable, OpenSSL and Python
