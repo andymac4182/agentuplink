@@ -210,3 +210,15 @@ passed the three-relay older-backup recovery drill and all 94 gates in
 also passed the held-port and exact listener release regression. The earlier
 [failed recovery attempt](https://github.com/andymac4182/agentuplink/actions/runs/52985333489/job/164054330130)
 reported only the temporary evidence directory.
+
+On macOS arm64 at `24f32dd93`, the two queued macOS acceptance paths
+were also exercised locally with Rust 1.100.1, Redis 8.10.3 and Node
+24.24.0. The locked workspace binary build and all 28 Redis catalog
+tests passed. M1 reported five clients, 22 verified echo requests, four
+authorization rejections and successful revocation. The cluster
+configuration check, all ten fixture tests and the six-node TLS Redis
+Cluster run passed, including partition routing, slot movement and
+primary failover. Both N-API addons built and loaded under Node 24 while
+ignoring a planted alternate binary path. These results describe the
+local run while the [hosted macOS acceptance jobs](https://github.com/andymac4182/agentuplink/actions/runs/52994400209)
+wait for runners.
