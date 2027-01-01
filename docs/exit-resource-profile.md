@@ -4677,6 +4677,49 @@ in one call, the subsequent shrink, an oversized allocation and
 coalesced small records. The matched resource comparison is pending.
 
 
+### Exit status snapshot construction
+
+The [experiment](experiments/exit-status-projection.patch) builds
+the status snapshot while publishing it. The status update holds
+the prepared cursor report, retained-byte total and provider
+counters. The watch still publishes one snapshot and reuses the
+strings and lists. Formatting and the focused test for buffer reuse,
+latest counters and journal contents passed.
+
+The two optimized exit binaries reserve the following fixed arm64
+stack sizes in their prologues. These reservations describe the
+selected call path. The open-stack measurements below capture
+touched pages across each process.
+
+| Function | Published bytes | Candidate bytes |
+| --- | ---: | ---: |
+| Prepare status update | 3,808 | 1,984 |
+| Publish status | 2,576 | 1,984 |
+| Watch update | 5,008 | 2,800 |
+
+The [16 alternating matched trials](exit-status-projection-samples.csv)
+verified 393,216 exchanges. Both arms use the published
+`2e0aef37d` relay and fixture binaries, with one configured worker
+per server. The [host and binary record](exit-status-projection-host.txt)
+includes the counter preflight.
+
+| Workload | Instructions/exchange | Switches/exchange | Open heap KiB | Touched stack KiB | Exchanges/s | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 × 16 KiB | 644,710 → 643,442 | 0.778 → 0.766 | 2,105.3 → 2,099.5 | 240 → 240 | 17,234 → 17,289 | 1.83 → 1.91 |
+| 64 × 1 KiB | 179,958 → 178,730 | 0.937 → 0.954 | 2,619.6 → 2,615.6 | 240 → 240 | 28,947 → 28,814 | 2.09 → 2.17 |
+
+Measured open stack remained 240 KiB with the smaller fixed
+reservations. Small-message instructions fell in all four pairs,
+with a 0.68% median reduction. Small-message switches rose in
+all four pairs, and median p99 rose on both workloads. Keep the
+published status construction.
+
+Apply the patch to `2e0aef37d` in a separate worktree and build
+the exit through MBX with
+`cargo build --locked --release -p tunnel-exit-node --bin tunnel-exit-node`.
+Use the published relay and MCP fixture for both arms of the
+paired resource runner.
+
 ### Checking the fivefold goal
 
 Before building or reserving a runner for the full comparison, verify

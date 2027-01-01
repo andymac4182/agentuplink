@@ -1,0 +1,214 @@
+diff --git a/crates/tunnel-exit-core/src/m2_runtime/session_loop.rs b/crates/tunnel-exit-core/src/m2_runtime/session_loop.rs
+index 0db090e41..d2c2e0b13 100644
+--- a/crates/tunnel-exit-core/src/m2_runtime/session_loop.rs
++++ b/crates/tunnel-exit-core/src/m2_runtime/session_loop.rs
+@@ -1114,7 +1114,7 @@ impl M2Actor {
+     }
+
+-    /// Compute the projection before entering the watch writer. Only the
+-    /// short, bounded fields that can reuse the last snapshot's storage
+-    /// need to be filled during publication.
++    /// Compute the cursor report, retained-byte total and provider counters
++    /// before entering the watch writer. Assemble the snapshot during
++    /// publication so the update carries only its prepared fields.
+     fn status_update(&self) -> impl FnOnce(&mut ConnectionStatus) + '_ {
+         let attempt = self.rotation.attempt_status();
+@@ -1185,5 +1185,5 @@ impl M2Actor {
+             .map(|recovery| recovery.deadline_ms)
+             .or_else(|| completed_recovery.map(|recovery| recovery.deadline_ms));
+-        let recovery_closed_connection_ids = self
++        let closed_connections = self
+             .recovery
+             .as_ref()
+@@ -1242,66 +1242,13 @@ impl M2Actor {
+             }
+         }
+-        let mut next = ConnectionStatus {
+-            phase: String::new(),
+-            session_id: None,
+-            owner_id: Some(Arc::clone(&self.owner_id)),
+-            epoch: Some(self.session.epoch),
+-            active_generation: Some(self.rotation.active_generation()),
+-            active_connection_id: None,
+-            candidate_generation: candidate.as_ref().map(|(generation, _)| *generation),
+-            candidate_connection_id: None,
+-            rotation_id: None,
+-            streams: self.streams.len(),
+-            open_journal_entries: self.open_journal.entry_count(),
+-            open_journal_stream_ids: Vec::new(),
+-            open_streams_retired: self.retired_streams.retired_count(),
+-            open_retired_ranges_coalesced: self.retired_streams.coalesced_gaps,
+-            emitted_sequences: emitted,
+-            received_sequences: received,
+-            stream_auth: crate::StreamAuthCounters {
+-                unconfirmed_streams: unconfirmed,
+-                refreshes_in_flight: refreshing,
+-                buffered_inputs,
+-                expired_streams: self.auth_expired_streams,
+-            },
+-            drain_fences: attempt
+-                .map_or(0, |a| a.writers_frozen.into_iter().filter(|b| *b).count()),
+-            drain_acks: attempt.map_or(0, |a| a.drain_proofs.into_iter().filter(|b| *b).count()),
+-            drain_wait_unknown_streams,
+-            drain_wait_unknown_nonzero_streams,
+-            drain_wait_below_fence_streams,
+-            stream_cursors: self.stream_cursor_report(
+-                attempt.map_or([false; 2], |a| a.writers_frozen),
+-                attempt.map_or([false; 2], |a| a.drain_proofs),
+-            ),
+-            replay_frames,
+-            replay_bytes,
+-            queue_frames: self.pending_outputs.len(),
+-            queue_bytes: self.aggregate_retained_bytes(),
+-            rotations_completed: self.rotations_completed,
+-            recoveries_completed: self.recoveries_completed,
+-            socket_receive_timeouts: self.socket_receive_timeouts,
+-            late_candidate_readiness_ignored: self.late_candidate_readiness_ignored,
+-            unneeded_resets: self.unneeded_resets,
+-            candidate_warm: self.warm_totals.snapshot(),
+-            control_queue: self.control_queue_counts,
+-            http_body_zstd: self.http_body_zstd.snapshot(),
+-            tcp_start: self.config.connection.tcp_start_counts(),
+-            fs: self.status_projection.snapshot(),
+-            open_refusals_sent: self.open_refusals_sent,
+-            recovery_attempt,
+-            recovery_attempt_started_at_ms,
+-            recovery_attempt_deadline_ms,
+-            recovery_episode_deadline_ms,
+-            recovery_closed_connection_ids: Vec::new(),
+-            recovery_reset_reason: self.last_recovery_reset_reason,
+-            recovery_old_generation: recovery_identity.map(|a| a.old_generation),
+-            recovery_old_connection_id: None,
+-            recovery_successor_generation: recovery_identity.map(|a| a.new_generation),
+-            recovery_successor_connection_id: None,
+-            control_local_addr: self.control_local_addr,
+-            active_local_addr: self.active.local_addr,
+-            candidate_local_addr,
+-        };
++        let stream_cursors = self.stream_cursor_report(
++            attempt.map_or([false; 2], |a| a.writers_frozen),
++            attempt.map_or([false; 2], |a| a.drain_proofs),
++        );
++        let queue_bytes = self.aggregate_retained_bytes();
++        let candidate_warm = self.warm_totals.snapshot();
++        let http_body_zstd = self.http_body_zstd.snapshot();
++        let tcp_start = self.config.connection.tcp_start_counts();
++        let fs = self.status_projection.snapshot();
+         let session_id = self.session.session_id.as_str();
+         let active_id = self.rotation.active_connection_id();
+@@ -1317,33 +1264,88 @@ impl M2Actor {
+             .stream_ids(crate::OPEN_JOURNAL_STREAM_IDS_REPORTED);
+         move |previous| {
+-            next.phase = std::mem::take(&mut previous.phase);
+-            phase.clone_into(&mut next.phase);
+-            next.session_id = refresh_string(&mut previous.session_id, Some(session_id));
+-            next.active_connection_id =
+-                refresh_string(&mut previous.active_connection_id, Some(active_id));
+-            next.candidate_connection_id = refresh_string(
+-                &mut previous.candidate_connection_id,
+-                candidate.map(|(_, id)| id),
+-            );
+-            next.rotation_id = refresh_string(
+-                &mut previous.rotation_id,
+-                attempt.map(|a| a.identity.rotation_id.as_str()),
+-            );
+-            next.recovery_old_connection_id = refresh_string(
+-                &mut previous.recovery_old_connection_id,
+-                recovery_identity.map(|a| a.old_connection_id.as_str()),
+-            );
+-            next.recovery_successor_connection_id = refresh_string(
+-                &mut previous.recovery_successor_connection_id,
+-                recovery_identity.map(|a| a.new_connection_id.as_str()),
+-            );
++            let mut phase_buffer = std::mem::take(&mut previous.phase);
++            phase.clone_into(&mut phase_buffer);
+             // The closure roster has at most two entries.
+-            next.recovery_closed_connection_ids =
++            let mut recovery_closed_connection_ids =
+                 std::mem::take(&mut previous.recovery_closed_connection_ids);
+-            recovery_closed_connection_ids.clone_into(&mut next.recovery_closed_connection_ids);
+-            next.open_journal_stream_ids = std::mem::take(&mut previous.open_journal_stream_ids);
+-            next.open_journal_stream_ids.clear();
+-            next.open_journal_stream_ids.extend(stream_ids);
+-            *previous = next;
++            closed_connections.clone_into(&mut recovery_closed_connection_ids);
++            let mut open_journal_stream_ids = std::mem::take(&mut previous.open_journal_stream_ids);
++            open_journal_stream_ids.clear();
++            open_journal_stream_ids.extend(stream_ids);
++            *previous = ConnectionStatus {
++                phase: phase_buffer,
++                session_id: refresh_string(&mut previous.session_id, Some(session_id)),
++                owner_id: Some(Arc::clone(&self.owner_id)),
++                epoch: Some(self.session.epoch),
++                active_generation: Some(self.rotation.active_generation()),
++                active_connection_id: refresh_string(
++                    &mut previous.active_connection_id,
++                    Some(active_id),
++                ),
++                candidate_generation: candidate.as_ref().map(|(generation, _)| *generation),
++                candidate_connection_id: refresh_string(
++                    &mut previous.candidate_connection_id,
++                    candidate.map(|(_, id)| id),
++                ),
++                rotation_id: refresh_string(
++                    &mut previous.rotation_id,
++                    attempt.map(|a| a.identity.rotation_id.as_str()),
++                ),
++                streams: self.streams.len(),
++                open_journal_entries: self.open_journal.entry_count(),
++                open_journal_stream_ids,
++                open_streams_retired: self.retired_streams.retired_count(),
++                open_retired_ranges_coalesced: self.retired_streams.coalesced_gaps,
++                emitted_sequences: emitted,
++                received_sequences: received,
++                stream_auth: crate::StreamAuthCounters {
++                    unconfirmed_streams: unconfirmed,
++                    refreshes_in_flight: refreshing,
++                    buffered_inputs,
++                    expired_streams: self.auth_expired_streams,
++                },
++                drain_fences: attempt
++                    .map_or(0, |a| a.writers_frozen.into_iter().filter(|b| *b).count()),
++                drain_acks: attempt
++                    .map_or(0, |a| a.drain_proofs.into_iter().filter(|b| *b).count()),
++                drain_wait_unknown_streams,
++                drain_wait_unknown_nonzero_streams,
++                drain_wait_below_fence_streams,
++                stream_cursors,
++                replay_frames,
++                replay_bytes,
++                queue_frames: self.pending_outputs.len(),
++                queue_bytes,
++                rotations_completed: self.rotations_completed,
++                recoveries_completed: self.recoveries_completed,
++                socket_receive_timeouts: self.socket_receive_timeouts,
++                late_candidate_readiness_ignored: self.late_candidate_readiness_ignored,
++                unneeded_resets: self.unneeded_resets,
++                candidate_warm,
++                control_queue: self.control_queue_counts,
++                http_body_zstd,
++                tcp_start,
++                fs,
++                open_refusals_sent: self.open_refusals_sent,
++                recovery_attempt,
++                recovery_attempt_started_at_ms,
++                recovery_attempt_deadline_ms,
++                recovery_episode_deadline_ms,
++                recovery_closed_connection_ids,
++                recovery_reset_reason: self.last_recovery_reset_reason,
++                recovery_old_generation: recovery_identity.map(|a| a.old_generation),
++                recovery_old_connection_id: refresh_string(
++                    &mut previous.recovery_old_connection_id,
++                    recovery_identity.map(|a| a.old_connection_id.as_str()),
++                ),
++                recovery_successor_generation: recovery_identity.map(|a| a.new_generation),
++                recovery_successor_connection_id: refresh_string(
++                    &mut previous.recovery_successor_connection_id,
++                    recovery_identity.map(|a| a.new_connection_id.as_str()),
++                ),
++                control_local_addr: self.control_local_addr,
++                active_local_addr: self.active.local_addr,
++                candidate_local_addr,
++            };
+         }
+     }
