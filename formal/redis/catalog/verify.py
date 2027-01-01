@@ -15,7 +15,7 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 BATCH = ROOT / "crates/tunnel-catalog/src/redis/batch.rs"
-# Historical snapshots are opt-in. A stale checkout must fail the default audit.
+CARRIER_DIGEST = "81b32c72085ca6d5ae6f5ba36d21930406950dba985135134122f549f6e4696b"
 ORIGINAL_REV = "d7223d51e97c7a339e48133238dc8ccabb2412cc"
 DIGEST = "4e5f3abb58c4c52562589e178a386e9237fd45a513acff3892f76434fd30b699"
 COUNT_REV = "356dab1429b0587a0c7efb08dc681a870ade3ca8"
@@ -35,6 +35,7 @@ PINS = {
 }
 
 HARNESSES = {
+    "live_carrier": 2,
     "ticket": 4,
     "admission": 6,
     "fifo::boundary": 3,
@@ -47,12 +48,14 @@ HARNESSES = {
     "atomic_pipeline": 2,
     "ordinary_pipeline": 2,
     "coalesced": 2,
-    "follower": 3,
+    "fifo::follower": 3,
     "fifo::live_pipeline": 2,
     "fifo::refused_pipeline": 2,
 }
 PIPELINE_READ = ".send_packed_commands(pipeline, *offset, *count)\n                .await?;"
 MUTATIONS = [
+    ("live_carrier", "self.shared.run(request, deadline).await",
+     "self.shared.run(request, deadline ^ 1).await", "carrier forwarding"),
     ("ticket", "Self::WAITING, outcome,", "Self::WAITING, Self::WAITING,",
      "ticket trace diverged"),
     ("ticket", "== Ticket::SENT", "== Ticket::GIVEN_UP",
@@ -88,7 +91,7 @@ MUTATIONS = [
     ("first_poll", "Poll::Ready(future.as_mut().poll(context))",
      "let _ = future.as_mut().poll(context); Poll::Ready(future.as_mut().poll(context))",
      "repolled the handoff"),
-    ("follower", "if leaves(&next) {", "if next.ticket.settle(Ticket::SENT) {",
+    ("fifo::follower", "if leaves(&next) {", "if next.ticket.settle(Ticket::SENT) {",
      "wrong second admission"),
     ("fifo::live_pipeline", "let mut bytes = first.work.size();", "let mut bytes = Some(0);",
      "pipeline went with successor"),
@@ -101,6 +104,7 @@ DEADLINES = "both_adapter_deadlines_refuse_at_the_sample"
 # Reuse the Kani mutations for cheap executable checks. Each must fail the
 # specified test at the intended assertion, even after a future source repin.
 REGRESSIONS = {
+    "carrier forwarding": ("live_carrier", "carrier forwarding"),
     "single adapter deadline": (DEADLINES, "single adapter deadline"),
     "pipeline adapter deadline": (DEADLINES, "pipeline adapter deadline"),
     "pipeline adapter offset": (ATOMIC, "pipeline adapter offset"),
@@ -151,18 +155,22 @@ def script(work, name):
     return module
 
 
+def carrier_source():
+    # Keep all executable bytes, dropping only the inner module doc comment.
+    source = pinned(BATCH, CARRIER_DIGEST)
+    print(f"Checked current carrier SHA-256 {CARRIER_DIGEST}", flush=True)
+    return ('\nmod carrier { include!("carrier.rs"); mod adapter {\n'
+            'use super::{redis_transport, tokio};\n' + source.split("\n", 1)[1] + '\n} }\n')
+
+
 def batch_source(revision):
-    if revision:
-        commit, expected = HISTORICAL[revision]
-        raw = subprocess.check_output(["git", "show", f"{commit}:{BATCH.relative_to(ROOT)}"],
-                                      cwd=ROOT, timeout=10, env=dict(os.environ, GIT_NO_LAZY_FETCH="1"))
-    else:
-        expected = SCAN_DIGEST
-        raw = BATCH.read_bytes()
+    commit, expected = HISTORICAL[revision]
+    raw = subprocess.check_output(["git", "show", f"{commit}:{BATCH.relative_to(ROOT)}"],
+                                  cwd=ROOT, timeout=10, env=dict(os.environ, GIT_NO_LAZY_FETCH="1"))
     digest = hashlib.sha256(raw).hexdigest()
     if digest != expected:
         raise SystemExit(f"Unexpected batch.rs SHA-256 {digest}. Review before updating the pin.")
-    print(f"Checked batch.rs SHA-256 {digest}", flush=True)
+    print(f"Checked historical batch.rs SHA-256 {digest}", flush=True)
     return raw.decode("utf-8"), digest != DIGEST, digest == SCAN_DIGEST
 
 
@@ -432,7 +440,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("work", type=Path)
     parser.add_argument("--source", choices=list(HISTORICAL),
-                        help="Read a pinned historical batcher from local Git instead of the checkout")
+                        help="Select the historical batcher alongside the required checkout carrier")
     parser.add_argument("--only", choices=["audit", "rust", "kani", "lean", "compare"])
     parser.add_argument("--harness", choices=list(HARNESSES), action="append")
     parser.add_argument("--negative", action="store_true")
@@ -456,8 +464,9 @@ def main():
                       CARGO_NET_OFFLINE="true", CARGO_INCREMENTAL="0", CARGO_PROFILE_DEV_DEBUG="0",
                       CARGO_PROFILE_TEST_DEBUG="0", CARGO_PROFILE_TEST_STRIP="none")
     runner = script(work, "verify-kani")
-    source, checks_counts, bounded_scan = batch_source(opt.source)
-    original = excerpts(source, runner.item, checks_counts, bounded_scan)
+    carrier = carrier_source()
+    source, checks_counts, bounded_scan = batch_source(opt.source or SCAN_REV[:8])
+    original = excerpts(source, runner.item, checks_counts, bounded_scan) + carrier
     audit(runner, original, checks_counts, bounded_scan)
     if opt.only == "audit":
         return

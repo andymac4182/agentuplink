@@ -353,3 +353,13 @@ fn reply_three() {
     kani::cover!(cover_cancelled_middle, "cancelled middle of three");
     kani::cover!(cover_three_live_receivers, "three live receivers");
 }
+
+#[kani::proof]
+#[kani::unwind(5)]
+fn live_carrier() {
+    let lost = kani::any();
+    let trace = carrier::trace(kani::any(), lost);
+    assert!(trace == [true; 4], "carrier forwarding");
+    kani::cover!(lost, "transport error");
+    kani::cover!(!lost, "transport reply");
+}

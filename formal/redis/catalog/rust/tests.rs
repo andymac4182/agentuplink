@@ -572,3 +572,13 @@ fn both_adapter_deadlines_refuse_at_the_sample() {
     assert_eq!(ready(fp), Err(RedisError::Timeout));
     assert!(!a.has_sent() && !p.has_sent());
 }
+
+#[test]
+fn live_carrier() {
+    for deadline in 0..=u8::MAX {
+        for lost in [false, true] {
+            let trace = carrier::trace([1, 2, 3, 4, deadline, 5], lost);
+            assert_eq!(trace, [true; 4], "carrier forwarding");
+        }
+    }
+}

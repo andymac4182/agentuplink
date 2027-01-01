@@ -220,14 +220,6 @@ macro_rules! proof_vec {
         }
     };
 }
-#[cfg(not(kani))]
-macro_rules! proof_vec {
-    ($($item:expr),* $(,)?) => {{
-        let mut result = Vec::new();
-        $(result.push($item);)*
-        result
-    }};
-}
 #[cfg(kani)]
 macro_rules! proof_vec_std {
     ($($item:expr),* $(,)?) => {

@@ -1,14 +1,21 @@
-# Default catalog batcher proofs
+# Catalog adapter and historical batcher proofs
 
-[AU-CATALOG-PROOF-01](../../../docs/tasks.md#switchyard-connection-and-adapter-checks)
-covers the `Carrier::Batches` path in
-[batch.rs](../../../crates/tunnel-catalog/src/redis/batch.rs)
-at `629b89f40f49675ed06aeb7ce0b0b6be63740af7`. Run
-`verify.py --source 629b89f4 WORK_DIR` to reproduce the previous batcher
-proof using the pinned Git source. The checkout guard still checks the
-reviewed source digest. The current `redis-transport` catalog carrier needs
-a new source review before its proof can be pinned. See
-[local evidence](#local-evidence) for the scope of each previous run.
+Every run pins the checked-out [catalog adapter](../../../crates/tunnel-catalog/src/redis/batch.rs)
+to SHA-256 `81b32c72085ca6d5ae6f5ba36d21930406950dba985135134122f549f6e4696b`.
+The runner includes its complete implementation in a private module with
+a deterministic stand-in for `redis_transport::Shared`. The Rust test
+exercises all byte deadlines. Kani chooses independent bytes for the
+request, script, single key, single argument, deadline and diagnostics,
+and either a reply or error. Both check forwarding, loss state and
+diagnostics. Both must detect a changed deadline. This boundary model
+does not verify scheduling, real time, batching inside Shared or Redis I/O.
+
+The remaining [AU-CATALOG-PROOF-01](../../../docs/tasks.md#switchyard-connection-and-adapter-checks)
+checks cover the retired `Carrier::Batches` implementation. The default
+reference is `629b89f40f49675ed06aeb7ce0b0b6be63740af7`. The `--source`
+option changes only that reference. The Lean tables and the batching
+properties below apply to historical code. See [local evidence](#local-evidence)
+for the scope of previous runs.
 
 | Source | Check reply counts before delivery | Candidates examined per gather |
 | --- | --- | --- |
@@ -143,14 +150,15 @@ The bounded queue holds two items behind the first. The three
 inline atomic tickets and always-open recipients. The other selection checks
 and Rust regressions keep `Waiting` and real `Arc<Ticket>` sharing.
 
-The Kani inventory has 15 harnesses, 43 cover sites and 20 mutations.
+The Kani inventory has 16 harnesses, 45 cover sites and 21 mutations.
 
 | Kani harness | Domain | Unwind | Covers |
 | --- | --- | ---: | ---: |
+| `live_carrier` | Current adapter, independent byte inputs and transport result | 5 | 2 |
 | `ticket` | Four independent dispatch or cancellation choices on one word | 5 | 4 |
 | `reset` | Prior sent or waiting, arbitrary new deadline | 4 | 2 |
 | `admission` | Open/closed, cancellation, optional byte deadline at tick 1 | 3 | 6 |
-| `follower` | Accepted single then independently cancelled or timed single | 3 | 3 |
+| `fifo::follower` | Accepted single then independently cancelled or timed single | 3 | 3 |
 | `fifo::boundary` | A, deferred pipeline with arbitrary `usize` offset and count, B. Includes both real shapes. | 2 | 3 |
 | `fifo::live_pipeline` | Transaction due after tick 1, then B | 2 | 2 |
 | `fifo::refused_pipeline` | Ordinary pipeline due at 0 or 1, timeout observed, then B | 2 | 2 |
@@ -240,7 +248,9 @@ The reader and installation scripts come from commit `541dd60d` on
 `codex/switchyard-formal`. A single-branch or shallow checkout may need
 that object fetched from origin before the offline steps. For example,
 `git fetch --no-tags origin 541dd60d651e31a79238f4a0b97217e0e3cbc25f`
-obtains the exact revision without changing the checkout.
+obtains the exact revision without changing the checkout. Fetch the
+default historical reference too if it is missing from a shallow clone
+with `git fetch --no-tags origin 629b89f40f49675ed06aeb7ce0b0b6be63740af7`.
 
 ```sh
 set -eu
@@ -345,7 +355,7 @@ include preserving the scan budget on refusal, admitting a 257th item and
 reducing the budget only for a closed head. These checks complement
 the production refill test, which exercises the real Tokio channel.
 
-The checkout pin is SHA-256
+The historical batcher pin at `629b89f4` was SHA-256
 `a13e2b1b849fd8c047f329cdf118bd61837212dfc6d9041c6cdeab4ede1a0279`.
 The `4fe466bd` source audit passed on all three inputs, including 52 synthetic report
 checks per input. As separate negative checks, the default refused both

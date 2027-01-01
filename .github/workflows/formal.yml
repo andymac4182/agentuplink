@@ -41,6 +41,7 @@ jobs:
         run: |
           set -eu
           pin=541dd60d651e31a79238f4a0b97217e0e3cbc25f
+          git fetch --no-tags --depth=1 https://github.com/andymac4182/agentuplink.git 629b89f40f49675ed06aeb7ce0b0b6be63740af7
           mkdir -p "$GITHUB_WORKSPACE/work"
           catalog=$(mktemp -d "$GITHUB_WORKSPACE/work/catalog.XXXXXXXX")
           ln -s "$RUNNER_TEMP/proof-tools" "$catalog/tools"
