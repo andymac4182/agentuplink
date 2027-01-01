@@ -6142,3 +6142,23 @@ relay through MBX. Pass a directory containing that relay and the
 pinned exit and fixture to the
 [current-thread event runner](experiments/compare-io-event-capacities.py).
 Only the patched relay reads the experiment setting.
+
+The [512-event follow-up](evidence/mesh/relay-io-capacity-512/paired.csv)
+uses the same pinned relay, exit and fixture, with 1,024 as the control.
+All 16 arms verified 393,216 exchanges. One 32-stream warm-up saw 461
+queued bytes and passed its zero-queue recheck before counters began.
+The [host and binary record](evidence/mesh/relay-io-capacity-512/host.txt)
+pins the binaries and positive instruction-counter check.
+
+| Workload | Instructions/exchange | Switches/exchange | Open heap KiB | Touched stack KiB | Exchanges/s | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 × 16 KiB | 641,548 → 642,716 | 0.720 → 0.723 | 1,991.6 → 1,978.8 | 240 → 240 | 17,411 → 17,369 | 1.797 → 1.818 |
+| 64 × 1 KiB | 179,359 → 178,414 | 0.960 → 0.947 | 2,505.6 → 2,493.0 | 240 → 240 | 28,947 → 29,192 | 2.126 → 2.048 |
+
+Median ready heap fell 16 KiB in both workloads. Median open heap
+fell about 13 KiB. The [checker](evidence/mesh/relay-io-capacity-512/comparison.txt)
+reports 0.53% fewer instructions and 1.40% fewer switches on the
+small workload. Bulk instructions and switches rose by 0.18% and
+0.45%, with all four pairs higher on both counters. Touched stack
+held at 240 KiB. The 512-event setting remains experimental. To
+repeat this comparison, pass `--capacity 512` to the event runner.

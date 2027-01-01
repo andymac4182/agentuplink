@@ -16,10 +16,13 @@ CAPACITY = "AGENTUPLINK_PROFILE_IO_EVENTS"
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binaries", type=Path)
+    parser.add_argument("--capacity", type=int, default=256)
     args = parser.parse_args()
     if CAPACITY in os.environ:
         parser.error(f"unset {CAPACITY} before running the comparison")
-    builds = (("base", "default"), ("candidate", "256"))
+    if not 0 < args.capacity < 1024:
+        parser.error("--capacity must be between 1 and 1023")
+    builds = (("base", "default"), ("candidate", str(args.capacity)))
     writer = None
     for pair in range(1, 5):
         order = 1 if pair % 2 else -1
