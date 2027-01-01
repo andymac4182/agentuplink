@@ -6162,3 +6162,24 @@ small workload. Bulk instructions and switches rose by 0.18% and
 0.45%, with all four pairs higher on both counters. Touched stack
 held at 240 KiB. The 512-event setting remains experimental. To
 repeat this comparison, pass `--capacity 512` to the event runner.
+
+### Give local consumer upgrades the buffered TLS stream directly
+
+The [candidate](experiments/direct-buffered-consumer.patch) passes
+the concrete buffered TLS stream to Hyper after the existing macOS
+loopback consumer accept and identity check. The quiet TLS variant
+continues through the existing selectable stream. The arm64 layout
+probe measured 1,304 bytes for the selectable stream and 1,216 bytes
+for the buffered stream it contains. This 88-byte difference describes
+the Rust layout before allocator size classes and does not establish
+a change in open heap or touched stack.
+
+Workspace formatting, strict transport Clippy and all four socketless
+loopback tests passed at `ae712f18c`. The matched release comparison
+is pending.
+
+Apply the patch on detached `fb2fc37fb`. The
+`direct_consumer_tls_layout_probe` transport library test prints the
+three sizes on macOS. Build a release through MBX with
+`cargo build --release --locked --offline -p tunnel-relay` and pair
+the relay with the unchanged pinned exit and fixture.

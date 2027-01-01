@@ -1,0 +1,71 @@
+diff --git a/crates/tunnel-transport/src/server.rs b/crates/tunnel-transport/src/server.rs
+index 43694eb46..0bfc916aa 100644
+--- a/crates/tunnel-transport/src/server.rs
++++ b/crates/tunnel-transport/src/server.rs
+@@ -1458,16 +1458,35 @@ async fn serve_connection(
+             return Ok(());
+         }
+         let credit = credit.connection(tls.get_ref().1.alpn_protocol());
+-        return serve_authenticated_io(
+-            tls,
+-            router,
+-            HttpPeer::Direct(identity, credit),
+-            cancel,
+-            timeouts,
+-            turnover,
+-            ServeIoOptions::default(),
+-        )
+-        .await;
++        let peer = HttpPeer::Direct(identity, credit);
++        return match tls {
++            // Hyper retains the upgraded I/O for the entire consumer
++            // connection. Keep only the transport actually negotiated.
++            TlsStream::Usual(tls) => {
++                serve_authenticated_io(
++                    tls,
++                    router,
++                    peer,
++                    cancel,
++                    timeouts,
++                    turnover,
++                    ServeIoOptions::default(),
++                )
++                .await
++            }
++            tls => {
++                serve_authenticated_io(
++                    tls,
++                    router,
++                    peer,
++                    cancel,
++                    timeouts,
++                    turnover,
++                    ServeIoOptions::default(),
++                )
++                .await
++            }
++        };
+     }
+     let stream = tcp_start.wrap(socket.0);
+     let accepted = Box::pin(accept_tls(stream, acceptor, &cancel, timeouts, listener));
+@@ -2930,3 +2949,20 @@ mod accept_error_tests {
+         );
+     }
+ }
++
++#[cfg(all(test, target_os = "macos"))]
++#[test]
++fn direct_consumer_tls_layout_probe() {
++    use std::mem::size_of;
++
++    type Wire = loopback::Loopback<TcpStream>;
++    println!("selectable_tls_bytes={}", size_of::<TlsStream<Wire>>());
++    println!(
++        "buffered_tls_bytes={}",
++        size_of::<tokio_rustls::server::TlsStream<Wire>>()
++    );
++    println!(
++        "quiet_tls_bytes={}",
++        size_of::<crate::quiet_tls::QuietTlsStream<Wire>>()
++    );
++}
