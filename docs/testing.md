@@ -4497,6 +4497,14 @@ passed at `81170ad33` on Linux with Redis. Both early-response cases
 passed without a recorded interruption. The job emitted no pressure
 warning or actor write refusal. The original reset remains open.
 
+The [registered credit replay with the new witness](evidence/mesh/m3-owner-pressure-control.json)
+added the three Rust file changes from `81170ad33` to `7ac5b51c7`.
+The resulting binary at `319fe438f` passed all three negotiated-credit
+tests against a disposable Redis. The rotation case completed nine
+rotations, held 983,280 bytes at freeze and peaked at three device
+sockets. It emitted no early-response interruption or pressure warning.
+The replay completed and its Redis fixture shut down.
+
 ## MCP through the real cluster (`verify-m3-mcp-cloud-client`)
 
 ```sh

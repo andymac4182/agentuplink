@@ -32,7 +32,31 @@
     ],
     "workflow_run_id": 53113872234
   },
-  "original_replay_ran": false,
+  "original_source_registered_credit_replay": {
+    "base_revision": "b6967e341d4b8d9c5b70108b438c5e9636748235",
+    "completed_at": "2027-01-01T10:43:43Z",
+    "credit_bytes_held_at_freeze": 983280,
+    "diagnostic_parent": "7ac5b51c7",
+    "diagnostic_revision": "319fe438fdd68ed00ab82ae5a5ca4367a2cf53fe",
+    "early_response_stream_terminals": [],
+    "exit_status": 0,
+    "harness_sha256": "b1f56226507ea2d4af38c4bff3bde85005243f8fc282895b32960c145ae0c79c",
+    "peak_device_sockets": 3,
+    "phase_event_counts": {
+      "http_forward_actor_carrier_reset": 2,
+      "http_forward_owner_request_ingress_ended": 2
+    },
+    "phase_event_counts_during_early_response": {},
+    "pressure_witness_revision": "81170ad33bc1a285a1d35266bd9a88749463cb03",
+    "redis_shutdown_logged": true,
+    "registered_credit_tests_passed": 3,
+    "reserved_cpus": 4,
+    "rotations_completed": 9,
+    "schema_version": 1,
+    "scope": "registered-credit",
+    "started_at": "2027-01-01T10:41:59Z",
+    "suite_log_sha256": "36e3910302d4f7493399ac24cbe451ef44ce1a42dd7f47eee2f11e4ff3254163"
+  },
   "positive_control": {
     "borrowed_replay_bytes": 0,
     "ordinary_charge_bytes": 4063232,
