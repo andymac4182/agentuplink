@@ -980,8 +980,12 @@ async fn start_cluster_inner(
     let peer_capacity = peer_limits
         .max_connections
         .min(peer_limits.max_streams_per_connection);
-    let peer_readiness =
-        Arc::new(PeerReadiness::new(1)?.tolerating(cluster.tolerated_unreachable_peers));
+    let readiness = PeerReadiness::new(1)?.tolerating(cluster.tolerated_unreachable_peers);
+    let peer_readiness = Arc::new(if config.embedded_peer_join_grace {
+        readiness.with_join_grace()
+    } else {
+        readiness
+    });
     if cluster.even_out_per_second != 0 {
         membership.track_settling(&peer_readiness);
     }

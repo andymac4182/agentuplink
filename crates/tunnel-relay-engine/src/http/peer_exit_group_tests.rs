@@ -265,6 +265,26 @@ async fn revoke(ingress: &ProxyIngress) {
         .expect("revoke");
 }
 
+async fn accept_open(relays: &TwoRelays, open: &tunnel_protocol::Open) {
+    let key = relays.key.clone();
+    let opened = tunnel_protocol::Opened::new(
+        "taken",
+        &open.message_id,
+        &key.session_id,
+        key.epoch,
+        open.stream_id,
+        &open.operation_id,
+        open.initial_receive_window,
+        open.initial_send_window,
+    );
+    relays
+        .fixture
+        .handle
+        .inbound_control(key, tunnel_protocol::ControlMessage::Opened(opened))
+        .await
+        .expect("OPENED is delivered");
+}
+
 /// With `local-first` at both relays, the owner says how busy its exit is when
 /// it takes a call. The ingress takes its own calls out of that.
 #[tokio::test]
@@ -302,21 +322,7 @@ async fn an_owner_says_how_busy_its_exit_is_only_when_both_relays_count() {
             "the exit is told nothing: {:?}",
             open.metadata
         );
-        let key = ingress.relays.key.clone();
-        let opened = tunnel_protocol::Opened::new(
-            "taken",
-            &open.message_id,
-            &key.session_id,
-            key.epoch,
-            open.stream_id,
-            &open.operation_id,
-            open.initial_receive_window,
-            open.initial_send_window,
-        );
-        owner
-            .inbound_control(key, tunnel_protocol::ControlMessage::Opened(opened))
-            .await
-            .expect("OPENED is delivered");
+        accept_open(&ingress.relays, &open).await;
         if kind == LocalFirst {
             let mine = mine.expect("it counts");
             until(|| async {
@@ -1022,16 +1028,8 @@ async fn a_call_moves_only_to_where_it_may_go_now() {
     }
 }
 
-/// A new pool can need longer than movement of one exit. The host already
-/// opted this group into a longer, bounded search for its first usable route.
 #[cfg(feature = "rolling-update")]
-#[tokio::test]
-async fn a_fixed_group_waits_for_a_joining_pool_before_its_first_open() {
-    let ways = Ways::new(true).await;
-    ways.back().await;
-    let ingress = ProxyIngress::with_ways("peer-group-join", &ways.readiness).await;
-    let group = Uuid::new_v4();
-    let mut active = ingress.second_exit(Uuid::new_v4(), group).await;
+async fn add_joining_pool(ways: &Ways) -> [PeerRouteTarget; 3] {
     let new = ["joining-a", "joining-b", "joining-c"].map(|node| {
         PeerRouteTarget::for_test(node, "127.0.0.1:2", "localhost", vec!["b".repeat(64)])
     });
@@ -1042,6 +1040,20 @@ async fn a_fixed_group_waits_for_a_joining_pool_before_its_first_open() {
         .replace_required_routes(routes)
         .await
         .expect("routes");
+    new
+}
+
+/// A new pool can need longer than movement of one exit. The host already
+/// opted this group into a longer, bounded search for its first usable route.
+#[cfg(feature = "rolling-update")]
+#[tokio::test]
+async fn a_fixed_group_waits_for_a_joining_pool_before_its_first_open() {
+    let ways = Ways::new(true).await;
+    ways.back().await;
+    let ingress = ProxyIngress::with_ways("peer-group-join", &ways.readiness).await;
+    let group = Uuid::new_v4();
+    let mut active = ingress.second_exit(Uuid::new_v4(), group).await;
+    let new = add_joining_pool(&ways).await;
     assert!(!ways.readiness.is_ready());
     let call = mounted_post(&ingress, group, Duration::from_secs(10));
     let default = mounted_post(&ingress, group, Duration::ZERO);
@@ -1061,4 +1073,50 @@ async fn a_fixed_group_waits_for_a_joining_pool_before_its_first_open() {
     assert!(ways.readiness.is_ready());
     arrive_once(&mut active, vec![call]).await;
     ingress.relays.shutdown().await;
+}
+
+/// An established owner can finish a binary POST during join grace. None
+/// of the newcomers answers a probe or becomes eligible for forwarding.
+#[cfg(feature = "rolling-update")]
+#[tokio::test]
+async fn a_fixed_group_serves_once_on_a_proven_route_during_join_grace() {
+    use crate::peer_runtime::peer_readiness::RouteRefusal;
+
+    let readiness = PeerReadiness::new(1)
+        .expect("readiness")
+        .tolerating(1)
+        .with_join_grace();
+    let ways = Ways::watching(readiness).await;
+    ways.back().await;
+    let mut ingress = ProxyIngress::with_ways("peer-group-join-grace", &ways.readiness).await;
+    let group = Uuid::new_v4();
+    ingress.join(group).await;
+    ingress.gate.read_groups_together();
+    let new = add_joining_pool(&ways).await;
+    assert!(ways.readiness.is_ready());
+    for peer in &new {
+        assert_eq!(ways.readiness.route_refusal(peer), Some(RouteRefusal::Gone));
+    }
+
+    let call = mounted_post(&ingress, group, Duration::from_secs(10));
+    let reply = timeout(Duration::from_secs(2), async {
+        let open = ingress.relays.next_open().await;
+        accept_open(&ingress.relays, &open).await;
+        let (ack, request) = ingress.receive_request(&open).await;
+        let mut body = Vec::new();
+        tunnel_http_forward::encode_body(&[0, 255, 1], &mut body);
+        body.extend_from_slice(&tunnel_http_forward::END_RECORD);
+        assert!(request.ends_with(&body));
+        ingress.answer_read(&open, ack).await;
+        call.await.expect("reply")
+    })
+    .await
+    .expect("the established owner does not wait for joining peers");
+    assert_eq!(reply, (200, serde_json::json!({"survived": true})));
+    let record = ingress.relays.recorded().await;
+    assert_eq!(record.role, "ingress_remote");
+    assert_eq!(record.response_outcome, "complete");
+    assert_eq!(ingress.relays.more_opens(), 0, "no replay");
+    assert_eq!(ways.readiness.snapshot().reachable_routes, 2);
+    ingress.finish_all(WaitOutcome::Admitted, 0).await;
 }

@@ -1196,6 +1196,12 @@ async fn ready_with_two_routes_tolerating(
     let readiness = PeerReadiness::new_with_probe_ttl(1, probe_ttl)
         .expect("capacity floor")
         .tolerating(tolerated);
+    prove_two_routes(readiness).await
+}
+
+async fn prove_two_routes(
+    readiness: PeerReadiness,
+) -> (PeerReadiness, PeerRouteTarget, PeerRouteTarget) {
     readiness.set_listener_state(PeerListenerState::Bound);
     readiness.set_available_capacity(1).await;
     let alive = target("peer-a", "a");
@@ -2299,4 +2305,94 @@ async fn joining_peers_do_not_gain_proof_or_extend_the_wait_on_refresh() {
     assert!(!ready.can_wait_for_routes());
     ready.withdraw_trust().await;
     assert!(!ready.can_wait_for_routes());
+}
+
+#[tokio::test]
+async fn a_burst_of_joins_has_one_deadline_and_cannot_mask_established_loss() {
+    let ready = PeerReadiness::new(1)
+        .unwrap()
+        .tolerating(1)
+        .with_join_grace();
+    let (ready, a, b) = prove_two_routes(ready).await;
+    let c = target("peer-ccc", "c");
+    let d = target("peer-dddd", "d");
+    let mut routes = vec![a.clone(), b, c.clone()];
+    ready.replace_required_routes(routes.clone()).await.unwrap();
+    let JoinGrace::Started(first) = ready.current_table().join_grace else {
+        panic!("missing deadline")
+    };
+    routes.push(d.clone());
+    assert!(ready.is_ready_for(&routes));
+    ready.replace_required_routes(routes.clone()).await.unwrap();
+    ready
+        .record_probe(&d, PeerProbeState::Unreachable)
+        .await
+        .unwrap();
+    assert!(ready.is_ready());
+    assert_eq!(ready.route_refusal(&d), Some(RouteRefusal::Gone));
+    let mut expired = ready.current_table().as_ref().clone();
+    assert!(matches!(expired.join_grace,JoinGrace::Started(at) if at == first));
+    expired.join_grace = JoinGrace::Started(Instant::now() - WAY_LOST_LATELY);
+    expired.replace_routes(routes.clone());
+    assert!(!expired.routes_ready());
+    ready.set_available_capacity(0).await;
+    assert!(!ready.is_ready());
+    ready.set_available_capacity(1).await;
+    assert!(ready.is_ready());
+    ready
+        .record_probe(&a, PeerProbeState::Unreachable)
+        .await
+        .unwrap();
+    assert!(!ready.is_ready());
+    ready
+        .record_probe(&a, PeerProbeState::Reachable)
+        .await
+        .unwrap();
+    assert!(ready.is_ready());
+    ready
+        .record_probe(&c, PeerProbeState::Reachable)
+        .await
+        .unwrap();
+    ready
+        .record_probe(&c, PeerProbeState::Unreachable)
+        .await
+        .unwrap();
+    assert!(!ready.is_ready(), "an answered peer is no longer joining");
+}
+
+#[tokio::test]
+async fn join_grace_requires_a_proven_table_and_preserved_routes() {
+    for tolerance in [0, 1] {
+        let ready = PeerReadiness::new(1)
+            .unwrap()
+            .tolerating(tolerance)
+            .with_join_grace();
+        let (ready, a, b) = prove_two_routes(ready).await;
+        let mut routes = vec![a, b, target("peer-ccc", "c"), target("peer-dddd", "d")];
+        ready.replace_required_routes(routes.clone()).await.unwrap();
+        assert_eq!(ready.is_ready(), tolerance > 0);
+        let mut changed = ready.current_table().as_ref().clone();
+        changed.replace_routes(routes[1..].to_vec());
+        assert!(!changed.routes_ready());
+        routes[0] = target("peer-a", "e");
+        assert!(!ready.is_ready_for(&routes));
+        ready.reset_route_probes().await;
+        assert!(!ready.is_ready());
+        assert!(matches!(ready.current_table().join_grace, JoinGrace::Idle));
+        ready.withdraw_trust().await;
+        assert!(!ready.is_ready());
+        let cold = PeerReadiness::new(1)
+            .unwrap()
+            .tolerating(tolerance)
+            .with_join_grace();
+        cold.set_listener_state(PeerListenerState::Bound);
+        cold.set_available_capacity(1).await;
+        cold.replace_required_routes(routes.clone()).await.unwrap();
+        for route in &routes[..2] {
+            cold.record_probe(route, PeerProbeState::Reachable)
+                .await
+                .unwrap();
+        }
+        assert!(!cold.is_ready(), "first probes are mandatory at startup");
+    }
 }

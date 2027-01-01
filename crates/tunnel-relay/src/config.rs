@@ -225,6 +225,9 @@ pub struct ServeConfig {
     /// membership/readiness starts.
     #[serde(skip)]
     pub(crate) embedded_peer_tunnel_connector: Option<Arc<dyn PeerTunnelConnector>>,
+    /// Opt-in readiness policy for additive joins in embedded clusters.
+    #[serde(skip)]
+    pub(crate) embedded_peer_join_grace: bool,
     #[serde(default)]
     pub redis_tls_root_ca_path: Option<PathBuf>,
     #[serde(default)]
@@ -787,6 +790,7 @@ impl EmbeddedConfig {
 pub struct EmbeddedRedisClusterBuilder {
     namespace_cluster: Option<RedisClusterNamespaceConfig>,
     peer_tunnel_connector: Option<Arc<dyn PeerTunnelConnector>>,
+    peer_join_grace: bool,
     redis_url: String,
     redis_namespace: String,
     deployment_incarnation: String,
@@ -839,6 +843,7 @@ impl EmbeddedRedisClusterBuilder {
         Self {
             namespace_cluster: None,
             peer_tunnel_connector: None,
+            peer_join_grace: false,
             redis_url: redis_url.into(),
             redis_namespace: redis_namespace.into(),
             deployment_incarnation: deployment_incarnation.into(),
@@ -909,6 +914,17 @@ impl EmbeddedRedisClusterBuilder {
     #[must_use]
     pub fn with_peer_tunnel_connector(mut self, connector: Arc<dyn PeerTunnelConnector>) -> Self {
         self.peer_tunnel_connector = Some(connector);
+        self
+    }
+
+    /// Keep serving an already proven set of peers while new peers join.
+    /// For up to twelve seconds from the first addition, missing first
+    /// probes alone do not withdraw readiness. Unproven peers still refuse
+    /// traffic. Startup, strict readiness and established peer loss keep
+    /// their normal checks.
+    #[must_use]
+    pub fn with_peer_join_grace(mut self) -> Self {
+        self.peer_join_grace = true;
         self
     }
 
@@ -1066,6 +1082,7 @@ impl EmbeddedRedisClusterBuilder {
         .map_err(invalid)?;
         config.embedded_namespace_cluster = self.namespace_cluster;
         config.embedded_peer_tunnel_connector = self.peer_tunnel_connector;
+        config.embedded_peer_join_grace = self.peer_join_grace;
         config.redis_url = self.redis_url;
         config.node_id = self.node_id;
         config.deployment_incarnation = self.deployment_incarnation;
@@ -3628,6 +3645,7 @@ advertise = "10.0.0.2:8788"
             .build()
             .unwrap();
         assert!(config.validate().is_err());
+        assert!(!config.embedded_peer_join_grace);
         config.redis_url_path = Some("redis.txt".into());
         assert!(config.validate_embedded_inputs().is_err());
         for invalid in [
@@ -3656,11 +3674,13 @@ advertise = "10.0.0.2:8788"
         .with_peer_bind("0.0.0.0:8788".parse().unwrap())
         .with_peer_advertise("10.0.0.2:8788".parse().unwrap())
         .with_allowed_peer_ports(vec![8788, 8789, 8790])
+        .with_peer_join_grace()
         .with_relay_hostnames(vec!["relay.example.test".into()])
         .with_device_ca_path("device-ca.pem")
         .with_drop_request_headers(vec!["x-forwarded-for".into(), "traceparent".into()])
         .build()
         .expect("typed embedded cluster config");
+        assert!(config.embedded_peer_join_grace);
 
         assert!(
             config.validate().is_err(),

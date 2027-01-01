@@ -1738,6 +1738,15 @@ struct Ways {
 impl Ways {
     async fn new(owner_answered: bool) -> Self {
         let readiness = PeerReadiness::new(1).expect("readiness").tolerating(1);
+        let ways = Self::watching(readiness).await;
+        if owner_answered {
+            ways.back().await;
+        }
+        ways.found(&ways.owner, PeerProbeState::Unreachable).await;
+        ways
+    }
+
+    async fn watching(readiness: PeerReadiness) -> Self {
         readiness.set_listener_state(PeerListenerState::Bound);
         readiness.set_available_capacity(1).await;
         let [owner, other] = [DESTINATION_NODE, "another-relay"].map(|node| {
@@ -1751,10 +1760,6 @@ impl Ways {
             other,
         };
         ways.found(&ways.other, PeerProbeState::Reachable).await;
-        if owner_answered {
-            ways.back().await;
-        }
-        ways.found(&ways.owner, PeerProbeState::Unreachable).await;
         ways
     }
 

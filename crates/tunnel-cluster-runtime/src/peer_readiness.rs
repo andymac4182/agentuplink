@@ -553,6 +553,15 @@ struct Stamp {
     route_marks: Option<u64>,
 }
 
+/// A burst of additive membership changes shares one deadline. A route
+/// change or removal ends the exception for the entire burst.
+#[derive(Clone, Copy, Debug)]
+enum JoinGrace {
+    Disabled,
+    Idle,
+    Started(Instant),
+}
+
 /// The route, probe and capacity table.  Exactly one task owns the mutable
 /// copy; every reader samples an immutable published snapshot of it.
 #[derive(Clone, Debug)]
@@ -563,6 +572,7 @@ struct RouteTable {
     required_capacity: usize,
     /// See [`PeerReadiness::tolerating`].
     tolerated_unreachable: usize,
+    join_grace: JoinGrace,
     probe_ttl: Duration,
     revision: PeerReadinessRevision,
     /// See [`PeerReadinessSnapshot::route_installs`].
@@ -709,6 +719,9 @@ impl RouteTable {
         }
         if issued.withdrawals.probe_resets != self.folded.probe_resets {
             self.revision = self.revision.saturating_add(1);
+            if matches!(self.join_grace, JoinGrace::Started(_)) {
+                self.join_grace = JoinGrace::Idle;
+            }
             self.available_capacity = None;
             // Counted one by one: a reader may have folded some of them.
             self.news = self
@@ -1078,6 +1091,20 @@ impl RouteTable {
                 looking,
             });
         }
+        if !matches!(self.join_grace, JoinGrace::Disabled) {
+            let preserved = self.routes.iter().all(|(key, old)| {
+                next.get(key)
+                    .is_some_and(|route| old.survives(&route.target))
+            });
+            if !preserved || !serving {
+                self.join_grace = JoinGrace::Idle;
+            } else if let Some(now) = joined
+                && next.len() > self.routes.len()
+                && self.routes.values().all(|route| self.proves(route))
+            {
+                self.join_grace = JoinGrace::Started(now);
+            }
+        }
         if !next.is_empty() {
             self.route_installs = self.route_installs.saturating_add(1);
         }
@@ -1173,8 +1200,11 @@ impl RouteTable {
     /// work to, so losing that one stops nothing here.
     fn routes_ready(&self) -> bool {
         let (mut there, mut missing) = (0_usize, 0_usize);
+        let mut joining_only = matches!(self.join_grace, JoinGrace::Started(since)
+            if since.elapsed() < WAY_LOST_LATELY);
         for route in self.routes.values() {
             if route.excused(self.probe_ttl) {
+                joining_only = false;
                 continue;
             }
             let fresh = route
@@ -1182,8 +1212,16 @@ impl RouteTable {
                 .is_some_and(|last_probe| last_probe.elapsed() <= self.probe_ttl);
             match self.refuses(route) {
                 _ if self.proves(route) => there += 1,
-                Some(RouteRefusal::Full) if fresh => there += 1,
-                Some(RouteRefusal::Gone) => missing += 1,
+                Some(RouteRefusal::Full) if fresh => {
+                    joining_only = false;
+                    there += 1;
+                }
+                Some(RouteRefusal::Gone) => {
+                    // Every established route must still be proven. A loss
+                    // or exhausted peer uses the normal policy on the full set.
+                    joining_only = joining_only && route.joining_at(Instant::now());
+                    missing += 1;
+                }
                 // Not probed yet, or with an old proof: a request would
                 // still be sent there.
                 _ => return false,
@@ -1191,6 +1229,7 @@ impl RouteTable {
         }
         self.routes_known
             && (missing == 0
+                || (joining_only && there > 0)
                 || (missing <= self.tolerated_unreachable
                     && (missing <= there || missing + there == 1)))
             && self
@@ -1360,6 +1399,19 @@ impl PeerReadiness {
         self
     }
 
+    /// Keep serving proven routes during an additive join for at most
+    /// twelve seconds. Requires positive loss tolerance and a previously
+    /// ready table of fresh, usable peers. Until a newcomer answers it is
+    /// still refused. The first addition sets the deadline for the burst.
+    /// Configure before installing routes. Strict mode is unchanged.
+    #[must_use]
+    pub fn with_join_grace(self) -> Self {
+        self.shared.table.send_modify(|table| {
+            Arc::make_mut(table).join_grace = JoinGrace::Idle;
+        });
+        self
+    }
+
     /// Construct readiness with an explicit monotonic probe freshness bound.
     pub fn new_with_probe_ttl(
         required_capacity: usize,
@@ -1377,6 +1429,7 @@ impl PeerReadiness {
             available_capacity: None,
             required_capacity,
             tolerated_unreachable: 0,
+            join_grace: JoinGrace::Disabled,
             probe_ttl,
             revision: 0,
             route_installs: 0,
