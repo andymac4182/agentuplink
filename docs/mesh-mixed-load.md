@@ -847,6 +847,9 @@ formatting, strict Clippy across all targets, and 7,291 active locked
 tests on arm64 macOS. The run had zero failures and 479 ignored tests.
 The production checks included native H2 byte accounting and GOAWAY
 handling, mutual TLS, and both caller-tunnel cases.
+All 24 jobs in [hosted CI](https://github.com/andymac4182/agentuplink/actions/runs/53209381490)
+passed on `a6863e760` after retrying the macOS Electron job, which
+the first attempt had canceled before any steps ran.
 
 ### Recheck lazy H2 capacity deadlines with the TCP context
 
