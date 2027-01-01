@@ -2591,8 +2591,9 @@ All four paired candidate totals were lower for each metric at
 each workload. The existing checker exited 1 with `--require-ratio 5`.
 All eight comparisons still fall short of that threshold. The combined
 instruction count needs a further 76% reduction in both workloads.
-The local-source candidate passed split M7 acceptance. Validation
-of the vendored integration is in progress.
+The local-source candidate passed split M7 acceptance. The
+[vendored integration checks](#hosted-vendored-candidate-checks)
+record the separate workspace, packaging, and hosted evidence.
 
 #### Hosted vendored candidate checks
 
@@ -2603,9 +2604,16 @@ the crypto-provider check because the vendored archive included
 rustls's separate development lockfile. That standalone graph
 selects Ring when all features are enabled. The corrected
 integration omits the auxiliary lockfile and retains the application
-workspace lock. Its crypto-provider check, formatting, and strict
-Clippy passed on the physical Mac. The locked workspace suite is
-in progress on the rebased, corrected commit.
+workspace lock. On the physical Mac, corrected commit
+`da180a50c` passed the provider check, formatting, strict
+Clippy, and the locked workspace suite with 7,296 passed and
+479 ignored. Local dependency, provenance, and packaging
+checks also passed. The rebased code at `12cfe9c47` repeated
+formatting, provider validation, and strict Clippy and passed
+16 focused managed-relay tests and 6 focused CUA harness
+tests for the intervening changes. The 107 vendored rustls runtime
+source files match the locally qualified override byte for byte.
+The 5× check remains open.
 
 ### Shared exit writer and replay storage
 
