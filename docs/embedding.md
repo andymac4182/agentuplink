@@ -468,7 +468,11 @@ addition to the leave window. Default withdrawal is immediate.
 During this grace period the previously active generation refuses readiness
 and new device connections. Matching requests still use normal authorization
 and request limits. The first observation of Inactive starts a single deadline
-of at most three seconds. At expiry, the ordinary exit drain starts. A stop,
+bounded by the configured leave window (at most 30 seconds). Size this
+interval from observed routing propagation, including delayed changes. It
+adds time before the first exit can move. The managed Inactive event marks
+the end of this interval when the generation stops accepting work.
+At expiry, the ordinary exit drain starts. A stop,
 termination, rollback or loss of control ends the allowance early. This
 cannot mask arbitrary routing delays. It never resubmits an operation.
 

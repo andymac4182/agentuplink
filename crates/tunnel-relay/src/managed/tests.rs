@@ -108,7 +108,13 @@ async fn scenario_with_grace(
     grace: Option<Grace>,
     test: impl AsyncFnOnce(&mut Scenario),
 ) -> Result<(), &'static str> {
-    timeout(Duration::from_secs(3), async {
+    let budget = Duration::from_secs(3)
+        + if grace.is_some() {
+            LIMITS.leave
+        } else {
+            Duration::ZERO
+        };
+    timeout(budget, async {
         let (source, states) = watch::channel(initial);
         let lifecycle = Lifecycle {
             grace,
@@ -506,8 +512,9 @@ async fn late_routed_requests_use_the_original_generation_with_one_bounded_deadl
         })
     };
     assert!(policy(Duration::ZERO).is_err());
-    assert!(policy(Duration::from_secs(4)).is_err());
-    let grace = policy(Duration::from_secs(1)).unwrap().grace;
+    assert!(policy(LIMITS.leave + Duration::from_nanos(1)).is_err());
+    assert!(policy(LIMITS.leave).is_ok());
+    let grace = policy(Duration::from_secs(10)).unwrap().grace;
     scenario_with_grace(Phase::Active(0), Startup::Normal, grace, async |s| {
         let gate = s.route(1).await;
         s.set(Phase::Inactive);
@@ -521,6 +528,12 @@ async fn late_routed_requests_use_the_original_generation_with_one_bounded_deadl
         assert!(late.admit(&Method::GET, "/invoke").await);
         s.set(Phase::Inactive);
         assert!(gate.admit(&Method::POST, "/invoke").await);
+        // Requests may keep arriving on the old route for several seconds.
+        // A second notification or request must never reset the clock.
+        tokio::time::sleep(Duration::from_secs(9)).await;
+        assert!(late.admit(&Method::GET, "/invoke").await);
+        assert!(!gate.admit(&Method::GET, "/v1/tunnel/control").await);
+        s.set(Phase::Inactive);
         tokio::time::sleep(Duration::from_millis(710)).await;
         assert!(!late.admit(&Method::GET, "/invoke").await);
         s.retirement(1).await.send(true).unwrap();

@@ -22,13 +22,16 @@ impl ServeOptions {
     /// host's withdrawal budget. Plain limits retain immediate refusal.
     ///
     /// # Errors
-    /// Refuses zero, more than three seconds, or more than the leave period.
+    /// Refuses zero or more than the configured leave period (at most 30 seconds).
     pub fn with_routing_grace(
         mut self,
         duration: Duration,
         eligible: fn(&Method, &str) -> bool,
     ) -> Result<Self, &'static str> {
-        if duration.is_zero() || duration > Duration::from_secs(3) || duration > self.limits.leave {
+        if duration.is_zero()
+            || duration > self.limits.leave
+            || duration > Duration::from_secs(tunnel_cluster_runtime::config::MAX_LEAVE_SECONDS)
+        {
             return Err("invalid routing grace");
         }
         self.grace = Some(Grace { duration, eligible });
