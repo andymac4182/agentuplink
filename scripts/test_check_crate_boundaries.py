@@ -147,6 +147,20 @@ class PersistentTargetTests(unittest.TestCase):
             with persistent_target(root / "new", {}):
                 self.assertEqual(tag.read_text(encoding="utf-8"), "custom")
 
+    def test_independent_patches_match_workspace_sources_and_versions(self):
+        root = GATE["ROOT"]
+        patches = tomllib.loads((root / "Cargo.toml").read_text())["patch"]["crates-io"]
+        for fixture in (*GATE["FIXTURES"], *GATE["MESH_FIXTURES"]):
+            with self.subTest(name=fixture.name):
+                manifest = tomllib.loads(GATE["manifest"](fixture))
+                actual = manifest.get("patch", {}).get("crates-io", {})
+                self.assertEqual(actual.keys(), fixture.patches.keys())
+                for name, version in fixture.patches.items():
+                    source = root / patches[name]["path"]
+                    self.assertEqual(Path(actual[name]["path"]), source)
+                    package = tomllib.loads((source / "Cargo.toml").read_text())["package"]
+                    self.assertEqual((package["name"], package["version"]), (name, version))
+
     def test_consumer_manifests_use_stable_inputs_outside_the_target(self):
         root = GATE["ROOT"]
         for fixture in (*GATE["FIXTURES"], *GATE["MESH_FIXTURES"]):

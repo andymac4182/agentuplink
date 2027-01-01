@@ -43,10 +43,10 @@ TOOLCHAIN_FILE = ROOT / "rust-toolchain.toml"
 VENDOR = ROOT / "vendor"
 # Our patched copies in `vendor/`, each with its exact version.
 PATCHES = {"h3": "0.0.9", "h3-quinn": "0.0.12", "quinn-proto": "0.11.19"}
+TLS_PATCH = {"rustls": "0.23.49"}
 # A relay's WebSocket. `tokio-tungstenite` 0.30 brings its own beside it.
 WEBSOCKET_PATCH = {"tungstenite": "0.29.0"}
-# Relay and cluster-runtime consumers reach the patched Redis client via tunnel-catalog.
-RELAY_PATCHES = PATCHES | WEBSOCKET_PATCH | {"redis": "1.8.6"}
+RELAY_PATCHES = PATCHES | TLS_PATCH | WEBSOCKET_PATCH
 TREE_LINE = re.compile(r"^(\d+)([A-Za-z0-9_-]+) v\S+")
 TARGET_CONTEXT = ".check-crate-boundaries-context.json"
 TARGET_LOCK = ".check-crate-boundaries.lock"
@@ -166,6 +166,7 @@ def cache_fixture(
         {"mesh-cache-distributed": names("bytes", "mesh-cache", "tokio")},
         {"mesh-cache-distributed": present},
         {"mesh-cache-distributed": forbidden},
+        patches=TLS_PATCH if "redis" in features else {},
         features=dependency_features,
         no_default_features=(names("mesh-cache-distributed") if no_default_features else frozenset()),
         enabled_features=enabled_features,
@@ -268,7 +269,7 @@ MESH_FIXTURES = (
         "mesh-transport-default-consumer",
         present=names("h3", "h3-quinn", "quinn", "rustls"),
         forbidden=MESH_TLS_FORBIDDEN,
-        patches=PATCHES,
+        patches=PATCHES | TLS_PATCH,
         enabled_features={"mesh-transport": names("http3", "quic")},
     ),
     transport_fixture(
@@ -285,6 +286,7 @@ MESH_FIXTURES = (
         features=("http2",),
         no_default_features=True,
         present=names("h2"),
+        patches=TLS_PATCH,
         forbidden=MESH_TLS_FORBIDDEN | names(*PATCHES, "quinn"),
         direct=names("bytes", "h2", "http", "mesh-http", "rustls", "thiserror", "tokio", "tokio-rustls", "tokio-util"),
         pending_features=(("mesh-transport", "http2"),),
@@ -305,7 +307,7 @@ MESH_FIXTURES = (
         present=names("h3", "h3-quinn", "quinn", "rustls"),
         forbidden=MESH_TLS_FORBIDDEN,
         direct=names("bytes", "h3", "h3-quinn", "http", "mesh-http", "quinn", "rustls", "thiserror", "tokio", "tokio-util"),
-        patches=PATCHES,
+        patches=PATCHES | TLS_PATCH,
         enabled_features={"mesh-transport": names("http3", "quic")},
         source=CONSUMERS / "mesh_http3.rs",
     ),
@@ -316,7 +318,7 @@ MESH_FIXTURES = (
         present=names("h2", "h3", "h3-quinn", "quinn", "rustls"),
         forbidden=MESH_TLS_FORBIDDEN,
         direct=names("bytes", "h2", "h3", "h3-quinn", "http", "mesh-http", "quinn", "rustls", "thiserror", "tokio", "tokio-rustls", "tokio-util"),
-        patches=PATCHES,
+        patches=PATCHES | TLS_PATCH,
         pending_features=(("mesh-transport", "http2"),),
         enabled_features={"mesh-transport": names("http2", "http3", "quic")},
         source=CONSUMERS / "mesh_http3.rs",
@@ -346,6 +348,7 @@ FIXTURES = (
             "tunnel-identity": RELAY_STACK | names("tokio", "tunnel-device-key"),
             "tunnel-device-key": RELAY_STACK | names("tokio", "tunnel-exit-node", "tunnel-identity", "tunnel-catalog"),
         },
+        patches=TLS_PATCH,
     ),
     Fixture(
         "m0-20-cua-device-consumer",
@@ -355,6 +358,7 @@ FIXTURES = (
         {},
         {"tunnel-exit-node": RELAY_STACK | names("tunnel-cua-fixture")},
         features={"tunnel-exit-node": ("cua",)},
+        patches=TLS_PATCH,
     ),
     Fixture(
         "m0-23-masque-consumer",
@@ -366,7 +370,7 @@ FIXTURES = (
             package: names("axum", "tunnel-relay", "tunnel-relay-engine", "tunnel-transport", "tunnel-cua-fixture")
             for package in ("tunnel-exit-node", "tunnel-masque")
         },
-        patches=PATCHES,
+        patches=PATCHES | TLS_PATCH,
         features={"tunnel-exit-node": ("masque",)},
     ),
     Fixture(
@@ -425,6 +429,7 @@ FIXTURES = (
                 "tunnel-fs-provider",
             ),
         },
+        patches=TLS_PATCH,
     ),
     Fixture(
         "m0-25-child-process-consumer",
@@ -543,6 +548,7 @@ FIXTURES = (
                 "tunnel-masque",
             ),
         },
+        patches=TLS_PATCH,
     ),
 )
 
