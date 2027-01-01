@@ -129,6 +129,40 @@ waiting for the paused application. All four prefetch pairs cleared
 the 95% paused-download floor. Bulk uploads, unpaused downloads, mixed
 work and the original full holdout remain to be tested on this candidate.
 
+### Bounded prefetch against the full frozen workload
+
+The [full holdout](evidence/mesh-mixed/bounded-prefetch-holdout.json)
+reapplied all 14 frozen per-profile limits to a single pinned release
+binary on the shared Mac. The shared arm and the isolated arm used the
+same offered workload, connection limits and runtime thread count.
+Only the isolated arm enabled the 32-chunk prefetch queue. All 112
+windows validated, with 993,522 verified RPCs and 2,900,695 verified
+bulk operations during their measurement windows.
+
+| Workload | Throughput floors missed | RPC p99 limits missed |
+| --- | ---: | ---: |
+| H2 bulk upload | 4 | — |
+| H2 bulk download | 4 | — |
+| H2 mixed download | 1 | 1 |
+| H3 mixed download | 1 | 0 |
+| H3 RPC-only | — | 2 |
+| All other profiles | 0 | 0 |
+
+Both carriers met each paused download floor. Bulk-only paused downloads
+reached 98.59–100% of the paired baseline on H2 and 98.60–100% on H3.
+Paused mixed downloads reached 108.51–110.87% on H2 and 106.99–109.48%
+on H3. For plain H2 transfers, the corresponding ranges were only
+88.92–92.55% for upload and 90.73–92.59% for download.
+
+Peak charged body bytes were 262,144 in the shared arm and 690,528 in
+the isolated arm under the same 8 MiB ceiling. Every window drained
+its body charges, queued work and active streams. The focused H2 and
+H3 checks also verified that request FIN precedes prefetch reads and
+that a queued response can keep its byte charge after releasing the
+stream slot. The frozen gate still failed 10 of 48 throughput checks
+and 3 of 32 RPC p99 checks. Keep isolation opt-in.
+
+
 ## Eight-stream holdout
 
 The split pool missed **1 of 32 latency limits** and

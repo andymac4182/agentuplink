@@ -1,0 +1,748 @@
+{
+  "binary_sha256": "0422a98241c0abb08c2ede88e3954cd8585cd39830febedcc22196cf8655fe79",
+  "completed_at": "2027-01-01T03:39:40Z",
+  "high_water": {
+    "baseline": {
+      "active_streams": 8,
+      "charged_bytes": 262144,
+      "queued_work": 9
+    },
+    "candidate": {
+      "active_streams": 8,
+      "charged_bytes": 690528,
+      "queued_work": 8
+    }
+  },
+  "matched_trials": [
+    {
+      "bulk_throughput_bytes_per_second": {
+        "baseline": 657973248.0,
+        "candidate": 596967424.0
+      },
+      "bulk_throughput_ratio": 0.9072822121789365,
+      "mode": "h2",
+      "profile": "bulk-down",
+      "repeat": 1
+    },
+    {
+      "bulk_throughput_bytes_per_second": {
+        "baseline": 656416768.0,
+        "candidate": 607780864.0
+      },
+      "bulk_throughput_ratio": 0.9259069750028079,
+      "mode": "h2",
+      "profile": "bulk-down",
+      "repeat": 2
+    },
+    {
+      "bulk_throughput_bytes_per_second": {
+        "baseline": 660463616.0,
+        "candidate": 609443840.0
+      },
+      "bulk_throughput_ratio": 0.9227515721320219,
+      "mode": "h2",
+      "profile": "bulk-down",
+      "repeat": 3
+    },
+    {
+      "bulk_throughput_bytes_per_second": {
+        "baseline": 663052288.0,
+        "candidate": 608174080.0
+      },
+      "bulk_throughput_ratio": 0.9172339663203153,
+      "mode": "h2",
+      "profile": "bulk-down",
+      "repeat": 4
+    },
+    {
+      "bulk_throughput_bytes_per_second": {
+        "baseline": 9306112.0,
+        "candidate": 9175040.0
+      },
+      "bulk_throughput_ratio": 0.9859154929577465,
+      "mode": "h2",
+      "profile": "bulk-down-paused",
+      "repeat": 1
+    },
+    {
+      "bulk_throughput_bytes_per_second": {
+        "baseline": 9125888.0,
+        "candidate": 9109504.0
+      },
+      "bulk_throughput_ratio": 0.9982046678635548,
+      "mode": "h2",
+      "profile": "bulk-down-paused",
+      "repeat": 2
+    },
+    {
+      "bulk_throughput_bytes_per_second": {
+        "baseline": 9109504.0,
+        "candidate": 9109504.0
+      },
+      "bulk_throughput_ratio": 1.0,
+      "mode": "h2",
+      "profile": "bulk-down-paused",
+      "repeat": 3
+    },
+    {
+      "bulk_throughput_bytes_per_second": {
+        "baseline": 9175040.0,
+        "candidate": 9109504.0
+      },
+      "bulk_throughput_ratio": 0.9928571428571429,
+      "mode": "h2",
+      "profile": "bulk-down-paused",
+      "repeat": 4
+    },
+    {
+      "bulk_throughput_bytes_per_second": {
+        "baseline": 651321344.0,
+        "candidate": 602824704.0
+      },
+      "bulk_throughput_ratio": 0.9255411473203617,
+      "mode": "h2",
+      "profile": "bulk-up",
+      "repeat": 1
+    },
+    {
+      "bulk_throughput_bytes_per_second": {
+        "baseline": 655302656.0,
+        "candidate": 582672384.0
+      },
+      "bulk_throughput_ratio": 0.8891653019639219,
+      "mode": "h2",
+      "profile": "bulk-up",
+      "repeat": 2
+    },
+    {
+      "bulk_throughput_bytes_per_second": {
+        "baseline": 655613952.0,
+        "candidate": 599326720.0
+      },
+      "bulk_throughput_ratio": 0.9141457685147005,
+      "mode": "h2",
+      "profile": "bulk-up",
+      "repeat": 3
+    },
+    {
+      "bulk_throughput_bytes_per_second": {
+        "baseline": 657375232.0,
+        "candidate": 600743936.0
+      },
+      "bulk_throughput_ratio": 0.9138524038581363,
+      "mode": "h2",
+      "profile": "bulk-up",
+      "repeat": 4
+    },
+    {
+      "bulk_throughput_bytes_per_second": {
+        "baseline": 582393856.0,
+        "candidate": 568885248.0
+      },
+      "bulk_throughput_ratio": 0.9768050300310861,
+      "mode": "h2",
+      "profile": "mixed-down",
+      "repeat": 1,
+      "rpc_p99_ms": {
+        "baseline": 0.709333,
+        "candidate": 0.627666
+      }
+    },
+    {
+      "bulk_throughput_bytes_per_second": {
+        "baseline": 573849600.0,
+        "candidate": 573308928.0
+      },
+      "bulk_throughput_ratio": 0.9990578158458244,
+      "mode": "h2",
+      "profile": "mixed-down",
+      "repeat": 2,
+      "rpc_p99_ms": {
+        "baseline": 0.747125,
+        "candidate": 0.612416
+      }
+    },
+    {
+      "bulk_throughput_bytes_per_second": {
+        "baseline": 585859072.0,
+        "candidate": 570048512.0
+      },
+      "bulk_throughput_ratio": 0.9730130320487723,
+      "mode": "h2",
+      "profile": "mixed-down",
+      "repeat": 3,
+      "rpc_p99_ms": {
+        "baseline": 0.68775,
+        "candidate": 0.618208
+      }
+    },
+    {
+      "bulk_throughput_bytes_per_second": {
+        "baseline": 581189632.0,
+        "candidate": 543776768.0
+      },
+      "bulk_throughput_ratio": 0.9356270966650692,
+      "mode": "h2",
+      "profile": "mixed-down",
+      "repeat": 4,
+      "rpc_p99_ms": {
+        "baseline": 0.688875,
+        "candidate": 0.826209
+      }
+    },
+    {
+      "bulk_throughput_bytes_per_second": {
+        "baseline": 9043968.0,
+        "candidate": 10027008.0
+      },
+      "bulk_throughput_ratio": 1.108695652173913,
+      "mode": "h2",
+      "profile": "mixed-down-paused",
+      "repeat": 1,
+      "rpc_p99_ms": {
+        "baseline": 34.307792,
+        "candidate": 0.203792
+      }
+    },
+    {
+      "bulk_throughput_bytes_per_second": {
+        "baseline": 9240576.0,
+        "candidate": 10027008.0
+      },
+      "bulk_throughput_ratio": 1.0851063829787233,
+      "mode": "h2",
+      "profile": "mixed-down-paused",
+      "repeat": 2,
+      "rpc_p99_ms": {
+        "baseline": 34.078875,
+        "candidate": 0.254125
+      }
+    },
+    {
+      "bulk_throughput_bytes_per_second": {
+        "baseline": 9060352.0,
+        "candidate": 10027008.0
+      },
+      "bulk_throughput_ratio": 1.1066907775768535,
+      "mode": "h2",
+      "profile": "mixed-down-paused",
+      "repeat": 3,
+      "rpc_p99_ms": {
+        "baseline": 39.17675,
+        "candidate": 0.207167
+      }
+    },
+    {
+      "bulk_throughput_bytes_per_second": {
+        "baseline": 9109504.0,
+        "candidate": 10027008.0
+      },
+      "bulk_throughput_ratio": 1.1007194244604317,
+      "mode": "h2",
+      "profile": "mixed-down-paused",
+      "repeat": 4,
+      "rpc_p99_ms": {
+        "baseline": 34.484542,
+        "candidate": 0.215583
+      }
+    },
+    {
+      "bulk_throughput_bytes_per_second": {
+        "baseline": 582393856.0,
+        "candidate": 569630720.0
+      },
+      "bulk_throughput_ratio": 0.9780850435345252,
+      "mode": "h2",
+      "profile": "mixed-up",
+      "repeat": 1,
+      "rpc_p99_ms": {
+        "baseline": 0.6855,
+        "candidate": 0.592917
+      }
+    },
+    {
+      "bulk_throughput_bytes_per_second": {
+        "baseline": 586301440.0,
+        "candidate": 569901056.0
+      },
+      "bulk_throughput_ratio": 0.9720273857761632,
+      "mode": "h2",
+      "profile": "mixed-up",
+      "repeat": 2,
+      "rpc_p99_ms": {
+        "baseline": 0.678708,
+        "candidate": 0.603625
+      }
+    },
+    {
+      "bulk_throughput_bytes_per_second": {
+        "baseline": 568115200.0,
+        "candidate": 569991168.0
+      },
+      "bulk_throughput_ratio": 1.0033020908435473,
+      "mode": "h2",
+      "profile": "mixed-up",
+      "repeat": 3,
+      "rpc_p99_ms": {
+        "baseline": 0.759625,
+        "candidate": 0.596625
+      }
+    },
+    {
+      "bulk_throughput_bytes_per_second": {
+        "baseline": 585523200.0,
+        "candidate": 559169536.0
+      },
+      "bulk_throughput_ratio": 0.9549912556838055,
+      "mode": "h2",
+      "profile": "mixed-up",
+      "repeat": 4,
+      "rpc_p99_ms": {
+        "baseline": 0.688208,
+        "candidate": 0.635125
+      }
+    },
+    {
+      "mode": "h2",
+      "profile": "rpc-only",
+      "repeat": 1,
+      "rpc_p99_ms": {
+        "baseline": 0.184583,
+        "candidate": 0.164875
+      }
+    },
+    {
+      "mode": "h2",
+      "profile": "rpc-only",
+      "repeat": 2,
+      "rpc_p99_ms": {
+        "baseline": 0.176916,
+        "candidate": 0.151542
+      }
+    },
+    {
+      "mode": "h2",
+      "profile": "rpc-only",
+      "repeat": 3,
+      "rpc_p99_ms": {
+        "baseline": 0.154083,
+        "candidate": 0.156084
+      }
+    },
+    {
+      "mode": "h2",
+      "profile": "rpc-only",
+      "repeat": 4,
+      "rpc_p99_ms": {
+        "baseline": 0.162375,
+        "candidate": 0.147417
+      }
+    },
+    {
+      "bulk_throughput_bytes_per_second": {
+        "baseline": 148553728.0,
+        "candidate": 145670144.0
+      },
+      "bulk_throughput_ratio": 0.9805889489357009,
+      "mode": "h3",
+      "profile": "bulk-down",
+      "repeat": 1
+    },
+    {
+      "bulk_throughput_bytes_per_second": {
+        "baseline": 148357120.0,
+        "candidate": 145096704.0
+      },
+      "bulk_throughput_ratio": 0.978023191606847,
+      "mode": "h3",
+      "profile": "bulk-down",
+      "repeat": 2
+    },
+    {
+      "bulk_throughput_bytes_per_second": {
+        "baseline": 147726336.0,
+        "candidate": 145350656.0
+      },
+      "bulk_throughput_ratio": 0.983918371873787,
+      "mode": "h3",
+      "profile": "bulk-down",
+      "repeat": 3
+    },
+    {
+      "bulk_throughput_bytes_per_second": {
+        "baseline": 142016512.0,
+        "candidate": 144687104.0
+      },
+      "bulk_throughput_ratio": 1.018804799261652,
+      "mode": "h3",
+      "profile": "bulk-down",
+      "repeat": 4
+    },
+    {
+      "bulk_throughput_bytes_per_second": {
+        "baseline": 9306112.0,
+        "candidate": 9240576.0
+      },
+      "bulk_throughput_ratio": 0.9929577464788732,
+      "mode": "h3",
+      "profile": "bulk-down-paused",
+      "repeat": 1
+    },
+    {
+      "bulk_throughput_bytes_per_second": {
+        "baseline": 9240576.0,
+        "candidate": 9240576.0
+      },
+      "bulk_throughput_ratio": 1.0,
+      "mode": "h3",
+      "profile": "bulk-down-paused",
+      "repeat": 2
+    },
+    {
+      "bulk_throughput_bytes_per_second": {
+        "baseline": 9371648.0,
+        "candidate": 9240576.0
+      },
+      "bulk_throughput_ratio": 0.986013986013986,
+      "mode": "h3",
+      "profile": "bulk-down-paused",
+      "repeat": 3
+    },
+    {
+      "bulk_throughput_bytes_per_second": {
+        "baseline": 9306112.0,
+        "candidate": 9306112.0
+      },
+      "bulk_throughput_ratio": 1.0,
+      "mode": "h3",
+      "profile": "bulk-down-paused",
+      "repeat": 4
+    },
+    {
+      "bulk_throughput_bytes_per_second": {
+        "baseline": 117399552.0,
+        "candidate": 128245760.0
+      },
+      "bulk_throughput_ratio": 1.0923871327890586,
+      "mode": "h3",
+      "profile": "bulk-up",
+      "repeat": 1
+    },
+    {
+      "bulk_throughput_bytes_per_second": {
+        "baseline": 124198912.0,
+        "candidate": 125452288.0
+      },
+      "bulk_throughput_ratio": 1.0100916826066881,
+      "mode": "h3",
+      "profile": "bulk-up",
+      "repeat": 2
+    },
+    {
+      "bulk_throughput_bytes_per_second": {
+        "baseline": 121159680.0,
+        "candidate": 127246336.0
+      },
+      "bulk_throughput_ratio": 1.050236646382691,
+      "mode": "h3",
+      "profile": "bulk-up",
+      "repeat": 3
+    },
+    {
+      "bulk_throughput_bytes_per_second": {
+        "baseline": 116154368.0,
+        "candidate": 117161984.0
+      },
+      "bulk_throughput_ratio": 1.00867480076169,
+      "mode": "h3",
+      "profile": "bulk-up",
+      "repeat": 4
+    },
+    {
+      "bulk_throughput_bytes_per_second": {
+        "baseline": 144007168.0,
+        "candidate": 134963200.0
+      },
+      "bulk_throughput_ratio": 0.9371977928209796,
+      "mode": "h3",
+      "profile": "mixed-down",
+      "repeat": 1,
+      "rpc_p99_ms": {
+        "baseline": 2.896959,
+        "candidate": 2.97675
+      }
+    },
+    {
+      "bulk_throughput_bytes_per_second": {
+        "baseline": 140124160.0,
+        "candidate": 139378688.0
+      },
+      "bulk_throughput_ratio": 0.9946799181525869,
+      "mode": "h3",
+      "profile": "mixed-down",
+      "repeat": 2,
+      "rpc_p99_ms": {
+        "baseline": 3.150291,
+        "candidate": 2.654542
+      }
+    },
+    {
+      "bulk_throughput_bytes_per_second": {
+        "baseline": 139608064.0,
+        "candidate": 137871360.0
+      },
+      "bulk_throughput_ratio": 0.987560145522826,
+      "mode": "h3",
+      "profile": "mixed-down",
+      "repeat": 3,
+      "rpc_p99_ms": {
+        "baseline": 3.074875,
+        "candidate": 2.831083
+      }
+    },
+    {
+      "bulk_throughput_bytes_per_second": {
+        "baseline": 141156352.0,
+        "candidate": 139649024.0
+      },
+      "bulk_throughput_ratio": 0.9893215715860948,
+      "mode": "h3",
+      "profile": "mixed-down",
+      "repeat": 4,
+      "rpc_p99_ms": {
+        "baseline": 3.141125,
+        "candidate": 2.641541
+      }
+    },
+    {
+      "bulk_throughput_bytes_per_second": {
+        "baseline": 9158656.0,
+        "candidate": 10027008.0
+      },
+      "bulk_throughput_ratio": 1.0948121645796065,
+      "mode": "h3",
+      "profile": "mixed-down-paused",
+      "repeat": 1,
+      "rpc_p99_ms": {
+        "baseline": 31.18475,
+        "candidate": 0.4645
+      }
+    },
+    {
+      "bulk_throughput_bytes_per_second": {
+        "baseline": 9371648.0,
+        "candidate": 10027008.0
+      },
+      "bulk_throughput_ratio": 1.06993006993007,
+      "mode": "h3",
+      "profile": "mixed-down-paused",
+      "repeat": 2,
+      "rpc_p99_ms": {
+        "baseline": 29.793416,
+        "candidate": 0.4685
+      }
+    },
+    {
+      "bulk_throughput_bytes_per_second": {
+        "baseline": 9371648.0,
+        "candidate": 10027008.0
+      },
+      "bulk_throughput_ratio": 1.06993006993007,
+      "mode": "h3",
+      "profile": "mixed-down-paused",
+      "repeat": 3,
+      "rpc_p99_ms": {
+        "baseline": 28.895833,
+        "candidate": 0.451083
+      }
+    },
+    {
+      "bulk_throughput_bytes_per_second": {
+        "baseline": 9371648.0,
+        "candidate": 10027008.0
+      },
+      "bulk_throughput_ratio": 1.06993006993007,
+      "mode": "h3",
+      "profile": "mixed-down-paused",
+      "repeat": 4,
+      "rpc_p99_ms": {
+        "baseline": 28.757458,
+        "candidate": 0.454167
+      }
+    },
+    {
+      "bulk_throughput_bytes_per_second": {
+        "baseline": 121708544.0,
+        "candidate": 122093568.0
+      },
+      "bulk_throughput_ratio": 1.0031634919566534,
+      "mode": "h3",
+      "profile": "mixed-up",
+      "repeat": 1,
+      "rpc_p99_ms": {
+        "baseline": 3.724375,
+        "candidate": 3.367459
+      }
+    },
+    {
+      "bulk_throughput_bytes_per_second": {
+        "baseline": 120209408.0,
+        "candidate": 122232832.0
+      },
+      "bulk_throughput_ratio": 1.016832492844487,
+      "mode": "h3",
+      "profile": "mixed-up",
+      "repeat": 2,
+      "rpc_p99_ms": {
+        "baseline": 3.76125,
+        "candidate": 3.471083
+      }
+    },
+    {
+      "bulk_throughput_bytes_per_second": {
+        "baseline": 119570432.0,
+        "candidate": 114212864.0
+      },
+      "bulk_throughput_ratio": 0.9551932036174294,
+      "mode": "h3",
+      "profile": "mixed-up",
+      "repeat": 3,
+      "rpc_p99_ms": {
+        "baseline": 3.85525,
+        "candidate": 3.975584
+      }
+    },
+    {
+      "bulk_throughput_bytes_per_second": {
+        "baseline": 122232832.0,
+        "candidate": 121790464.0
+      },
+      "bulk_throughput_ratio": 0.9963809396153073,
+      "mode": "h3",
+      "profile": "mixed-up",
+      "repeat": 4,
+      "rpc_p99_ms": {
+        "baseline": 3.583583,
+        "candidate": 3.301625
+      }
+    },
+    {
+      "mode": "h3",
+      "profile": "rpc-only",
+      "repeat": 1,
+      "rpc_p99_ms": {
+        "baseline": 0.170375,
+        "candidate": 0.209208
+      }
+    },
+    {
+      "mode": "h3",
+      "profile": "rpc-only",
+      "repeat": 2,
+      "rpc_p99_ms": {
+        "baseline": 0.182875,
+        "candidate": 0.231625
+      }
+    },
+    {
+      "mode": "h3",
+      "profile": "rpc-only",
+      "repeat": 3,
+      "rpc_p99_ms": {
+        "baseline": 0.198,
+        "candidate": 0.199208
+      }
+    },
+    {
+      "mode": "h3",
+      "profile": "rpc-only",
+      "repeat": 4,
+      "rpc_p99_ms": {
+        "baseline": 0.167875,
+        "candidate": 0.16425
+      }
+    }
+  ],
+  "policy_sha256": "f863aa1d3f0ad02caf49e84c1166b1aab9770b8fa5c75b5f13d4e041709fd99e",
+  "raw_trial_sha256": {
+    "baseline": "b01c12499c18bc2b64c133e4287b5cdc6da0c756ce4559f13983435433dd6ab8",
+    "candidate": "d02d185bbd46b385675e3f5dd4e25738447a49aa9e7d8e950af1e5f88f8255d3"
+  },
+  "replay_of_policy_sha256": "77c66769c99bb97a83f8ccce9646ea39f0835c025c18251b4176d856aa4fc1e0",
+  "schema_version": 1,
+  "scope": "full",
+  "source_revision": "6d5fdd80d4dffd80819e1e1d7d55cf28ccb49a79",
+  "started_at": "2027-01-01T03:31:58Z",
+  "threshold_failures": [
+    "h2/bulk-down/repeat=1: useful bulk throughput ratio 0.9073 is below reviewed floor 0.95",
+    "h2/bulk-down/repeat=2: useful bulk throughput ratio 0.9259 is below reviewed floor 0.95",
+    "h2/bulk-down/repeat=3: useful bulk throughput ratio 0.9228 is below reviewed floor 0.95",
+    "h2/bulk-down/repeat=4: useful bulk throughput ratio 0.9172 is below reviewed floor 0.95",
+    "h2/bulk-up/repeat=1: useful bulk throughput ratio 0.9255 is below reviewed floor 0.95",
+    "h2/bulk-up/repeat=2: useful bulk throughput ratio 0.8892 is below reviewed floor 0.95",
+    "h2/bulk-up/repeat=3: useful bulk throughput ratio 0.9141 is below reviewed floor 0.95",
+    "h2/bulk-up/repeat=4: useful bulk throughput ratio 0.9139 is below reviewed floor 0.95",
+    "h2/mixed-down/repeat=4: candidate RPC p99 0.826 ms exceeds reviewed limit 0.758 ms",
+    "h2/mixed-down/repeat=4: useful bulk throughput ratio 0.9356 is below reviewed floor 0.95",
+    "h3/mixed-down/repeat=1: useful bulk throughput ratio 0.9372 is below reviewed floor 0.95",
+    "h3/rpc-only/repeat=1: candidate RPC p99 0.209 ms exceeds reviewed limit 0.204 ms",
+    "h3/rpc-only/repeat=2: candidate RPC p99 0.232 ms exceeds reviewed limit 0.219 ms"
+  ],
+  "validated_windows": 112,
+  "verified_in_window_operations": {
+    "bulk": 2900695,
+    "call": 993522
+  },
+  "workload": {
+    "baseline_revision": "6d5fdd80d4dffd80819e1e1d7d55cf28ccb49a79",
+    "binary_sha256": {
+      "baseline": "0422a98241c0abb08c2ede88e3954cd8585cd39830febedcc22196cf8655fe79",
+      "candidate": "0422a98241c0abb08c2ede88e3954cd8585cd39830febedcc22196cf8655fe79"
+    },
+    "buffer_ms": null,
+    "bulk_bytes": 32768,
+    "bulk_k": 8,
+    "bulk_slots": 7,
+    "call_c": 1,
+    "call_in": 256,
+    "call_out": 1024,
+    "candidate_bulk_prefetch_chunks": 32,
+    "candidate_revision": "6d5fdd80d4dffd80819e1e1d7d55cf28ccb49a79",
+    "conn_window": 8388608,
+    "duration_s": 4,
+    "host": {
+      "arch": "arm64",
+      "cpus": 10,
+      "release": "27.0.0",
+      "system": "Darwin"
+    },
+    "link": "loopback",
+    "min_samples": 100,
+    "modes": [
+      "h2",
+      "h3"
+    ],
+    "mtu": null,
+    "pause_ms": 25,
+    "peer_measure": true,
+    "pin": false,
+    "profiles": [
+      "rpc-only",
+      "bulk-up",
+      "bulk-down",
+      "bulk-down-paused",
+      "mixed-up",
+      "mixed-down",
+      "mixed-down-paused"
+    ],
+    "queue_slots": 64,
+    "rate_mbit": null,
+    "rounds": 4,
+    "rpc_slots": 1,
+    "seed": 741,
+    "streams": 8,
+    "toolchain": "rustc-1.100.1",
+    "warm_ms": 0,
+    "workers": 2
+  }
+}
