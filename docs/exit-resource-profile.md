@@ -6674,3 +6674,34 @@ Run the same driver with `--pairs 4 --rounds 512` and leave the helper
 option off to reproduce this comparison. For the synthetic control,
 build `known-allocations.c` and pass its executable along with the
 reporter dylib to [calibrate.py](experiments/process-local-heap/calibrate.py).
+
+### Keep narrow echo write inputs while awaiting mailbox capacity
+
+The [mailbox patch](experiments/compact-echo-mailbox-wait.patch)
+keeps each caller's input shape until the actor mailbox grants a slot.
+It only builds the target and body enums after the existing reservation
+succeeds. Pacing, closure, expiry, the command delivered to the actor, and
+the response semantics are preserved. Formatting, strict focused
+Clippy, six pacing tests and 19 task-closure tests passed at
+`b36d29e2e`. The optimized release task cell requests 2,816 bytes,
+down from 2,944 bytes in production.
+[Linked task sizes](evidence/mesh/compact-echo-mailbox/task-allocation.txt)
+
+All 16 independent heap fixtures verified 393,216 exchanges. The
+same pinned exit and MCP fixture ran in both arms with the same
+process-local reporter. Median open heap rose from 2,038,992 to
+2,042,736 bytes at 32 streams and from 2,561,216 to 2,566,512 at
+64 streams. The lower-heap count was zero of four and two of four,
+respectively. There were no warm-up retries.
+[Paired samples](evidence/mesh/compact-echo-mailbox/paired.jsonl)
+[Summary](evidence/mesh/compact-echo-mailbox/summary.csv)
+[Host and pins](evidence/mesh/compact-echo-mailbox/host-and-pins.txt)
+
+A [synthetic allocator probe](experiments/compact-mailbox-aligned-allocations.c)
+requested 128 live allocations at each tested size with 128-byte
+alignment, matching the linked task layout. On this Mac, a 2,944-byte
+request and a 2,816-byte request both had a 3,072-byte `malloc_size`.
+The next smaller class in this probe is 2,560 bytes. This explains
+why the nominal reduction need not reduce the per-task live heap
+charge. Whole-process heap did not improve in the instrumented screen.
+[Allocator results](evidence/mesh/compact-echo-mailbox/aligned-allocation-sizes.csv)

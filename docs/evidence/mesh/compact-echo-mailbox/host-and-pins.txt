@@ -1,0 +1,14 @@
+Fri Jan  1 20:06:40 UTC 2027
+fb2fc37fbfa0dfc06ee04a564ad1cbd61d3a9b5d
+b36d29e2e1f85cdfffb2bbafd873178c75a7cb2a
+arm64
+27.0
+OpenSSL 3.6.4 25 Aug 2026 (Library: OpenSSL 3.6.4 25 Aug 2026)
+ad656fc02f6c1112e8bd76e0e050a8dcb83c85bc829a6441e68bb8eb3a0ac285  zone-reporter.dylib
+Fri Jan  1 20:07:49 UTC 2027
+677b39da710acbf53e55da0b1c6e2cca74aa448a4e6c0f1cf041b07162ed03dd tunnel-exit-node
+fd4c3ee2704121ccb900972907389f2bf13e5680bec2f71733308e5a6421d81e tunnel-mcp-fixture
+2164dd2c5e7d6fdec21225a81d8e4aaa81a8ba787cf866d8ba61314956976328 tunnel-relay
+677b39da710acbf53e55da0b1c6e2cca74aa448a4e6c0f1cf041b07162ed03dd tunnel-exit-node
+fd4c3ee2704121ccb900972907389f2bf13e5680bec2f71733308e5a6421d81e tunnel-mcp-fixture
+9e58b66badba2f5a229cde11e73ecfde8b367fad3220947815e02c65e89db94f tunnel-relay

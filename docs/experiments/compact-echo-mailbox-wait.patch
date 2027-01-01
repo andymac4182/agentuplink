@@ -1,0 +1,59 @@
+diff --git a/crates/tunnel-relay-engine/src/actor/handle.rs b/crates/tunnel-relay-engine/src/actor/handle.rs
+index 02c5ab4df..cae0d4116 100644
+--- a/crates/tunnel-relay-engine/src/actor/handle.rs
++++ b/crates/tunnel-relay-engine/src/actor/handle.rs
+@@ -950,10 +950,12 @@ impl RelayHandle {
+         operation_id: String,
+         body: Vec<u8>,
+     ) -> Result<Vec<u8>, EchoOutcome> {
+-        self.write_echo_stream_body(
+-            StreamWriteTarget::Owned(key, stream_id, operation_id),
+-            StreamWriteBody::Vector(body),
+-        )
++        self.write_echo_stream_body(move || {
++            (
++                StreamWriteTarget::Owned(key, stream_id, operation_id),
++                StreamWriteBody::Vector(body),
++            )
++        })
+         .await
+     }
+
+@@ -969,10 +971,12 @@ impl RelayHandle {
+             .as_ref()
+             .expect("echo registration");
+         let len = record.body().len();
+-        let send = self.write_echo_stream_body(
+-            StreamWriteTarget::Echo(Arc::clone(registration)),
+-            StreamWriteBody::Echo(record),
+-        );
++        let send = self.write_echo_stream_body(move || {
++            (
++                StreamWriteTarget::Echo(Arc::clone(registration)),
++                StreamWriteBody::Echo(record),
++            )
++        });
+         // Pace a borrowed operation so the timeout and both send paths
+         // share one copy of the pending mailbox write.
+         window.pace(len, std::pin::pin!(send)).await
+@@ -980,16 +984,15 @@ impl RelayHandle {
+
+     async fn write_echo_stream_body(
+         &self,
+-        target: StreamWriteTarget,
+-        body: StreamWriteBody,
++        into_command_parts: impl FnOnce() -> (StreamWriteTarget, StreamWriteBody),
+     ) -> Result<Vec<u8>, EchoOutcome> {
+-        // A socket can remain parked here under pressure. Reserve first:
+-        // its future need not store the entire command or a reply allocation
+-        // while waiting for an actor mailbox slot.
++        // Hold each caller's concrete inputs while waiting for a mailbox slot.
++        // Materialize the command and reply only after reserving capacity.
+         let permit = self.tx.reserve().await.map_err(|_| EchoOutcome::Failure {
+             code: "REVERSE_CHANNEL_UNAVAILABLE",
+             execution: "not_dispatched",
+         })?;
++        let (target, body) = into_command_parts();
+         let (response, receiver) = oneshot::channel();
+         permit.send(Command::WriteEchoStream {
+             target,

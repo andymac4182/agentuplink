@@ -1,0 +1,38 @@
+control task cell 0x101239dc8
+101239e34: aa1303e0    	mov	x0, x19
+101239e38: 52817001    	mov	w1, #0xb80              ; =2944
+101239e3c: 52801002    	mov	w2, #0x80               ; =128
+101239e40: a9417bfd    	ldp	x29, x30, [sp, #0x10]
+101239e44: a8c24ff4    	ldp	x20, x19, [sp], #0x20
+101239e48: 17da25a4    	b	0x1008c34d8 <__RNvCs6dWlJzLIJ2Z_7___rustc14___rust_dealloc>
+101239e48: 17da25a4    	b	0x1008c34d8 <__RNvCs6dWlJzLIJ2Z_7___rustc14___rust_dealloc>
+101239e4c: aa0003f4    	mov	x20, x0
+101239e50: aa1303e0    	mov	x0, x19
+101239e54: 52817001    	mov	w1, #0xb80              ; =2944
+101239e58: 52801002    	mov	w2, #0x80               ; =128
+101239e5c: 97da259f    	bl	0x1008c34d8 <__RNvCs6dWlJzLIJ2Z_7___rustc14___rust_dealloc>
+101239eb0: 912bc260    	add	x0, x19, #0xaf0
+101239eb4: 9400c14a    	bl	0x10126a3dc <__RINvNtCsaHfKWZq67oM_4core3ptr9drop_glueNtNtNtNtCsaJWRprU7XsL_5tokio7runtime4task4core7TrailerECs3JePHd3W5FT_19tunnel_relay_engine>
+101239eb8: aa1303e0    	mov	x0, x19
+101239ebc: 52817001    	mov	w1, #0xb80              ; =2944
+101239ec0: 52801002    	mov	w2, #0x80               ; =128
+101239ec4: 97da2585    	bl	0x1008c34d8 <__RNvCs6dWlJzLIJ2Z_7___rustc14___rust_dealloc>
+compact_mailbox task cell 0x101223478
+1012234e4: aa1303e0    	mov	x0, x19
+1012234e8: 52816001    	mov	w1, #0xb00              ; =2816
+1012234ec: 52801002    	mov	w2, #0x80               ; =128
+1012234f0: a9417bfd    	ldp	x29, x30, [sp, #0x10]
+1012234f4: a8c24ff4    	ldp	x20, x19, [sp], #0x20
+1012234f8: 17da7046    	b	0x1008bf610 <__RNvCs6dWlJzLIJ2Z_7___rustc14___rust_dealloc>
+1012234f8: 17da7046    	b	0x1008bf610 <__RNvCs6dWlJzLIJ2Z_7___rustc14___rust_dealloc>
+1012234fc: aa0003f4    	mov	x20, x0
+101223500: aa1303e0    	mov	x0, x19
+101223504: 52816001    	mov	w1, #0xb00              ; =2816
+101223508: 52801002    	mov	w2, #0x80               ; =128
+10122350c: 97da7041    	bl	0x1008bf610 <__RNvCs6dWlJzLIJ2Z_7___rustc14___rust_dealloc>
+101223560: 912b4260    	add	x0, x19, #0xad0
+101223564: 9400c26e    	bl	0x101253f1c <__RINvNtCsaHfKWZq67oM_4core3ptr9drop_glueNtNtNtNtCshDV6OPSRnco_5tokio7runtime4task4core7TrailerECs5MFrn5g21PP_19tunnel_relay_engine>
+101223568: aa1303e0    	mov	x0, x19
+10122356c: 52816001    	mov	w1, #0xb00              ; =2816
+101223570: 52801002    	mov	w2, #0x80               ; =128
+101223574: 97da7027    	bl	0x1008bf610 <__RNvCs6dWlJzLIJ2Z_7___rustc14___rust_dealloc>
