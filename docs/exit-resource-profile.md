@@ -4519,6 +4519,39 @@ through MBX. Place that exit beside the pinned published relay and MCP
 fixture. Use the matched runner for four pairs, with the pinned
 published binary directory as the control.
 
+### Running-stack attribution
+
+Time Profiler records running threads and their call stacks. The
+summary reports sample weights in nanoseconds for the selected
+fixture process. The combined relay and exit retired-instruction
+totals still come from the separate uninstrumented paired gate.
+[Apple’s Instruments profiling guidance](https://developer.apple.com/videos/play/wwdc2025/308/)
+
+On the physical M1 Pro, the synthetic CPU control produced 3,429
+running Time Profiler stacks, all mapped to its known hot function.
+The same recording configured CPU Counters to sample after every
+one million retired instructions with `INST_ALL`. The selected
+process had 10,981 hardware counter samples with no exported stacks.
+The Time Profiler capture therefore reports running-stack time
+weights independently of the retired-instruction count.
+
+Run the existing authenticated fixture with the Time Profiler
+template. Each workload records the relay and exit separately while
+verifying the same application exchanges. Export and summarize only
+the PID recorded by that fixture.
+
+```sh
+PYTHONPATH=scripts mbx reserve --cpus 2 -- python3 -B \
+  docs/experiments/capture-auth-scheduler.py PINNED_BINARIES /tmp/auth-running \
+  --template 'Time Profiler'
+capture=/tmp/auth-running/64x1024-relay
+xcrun xctrace export --input "$capture/profile.trace" \
+  --xpath "/trace-toc/run[@number='1']/data/table[@schema='time-profile']" \
+  --output "$capture/time-profile.xml"
+pid=$(python3 -Bc 'import json,sys; print(json.load(open(sys.argv[1]))["pid"])' "$capture/profile.json")
+python3 -B docs/experiments/summarize-auth-scheduler.py "$capture" "$pid" --time-profile
+```
+
 ### Checking the fivefold goal
 
 Before building or reserving a runner for the full comparison, verify
