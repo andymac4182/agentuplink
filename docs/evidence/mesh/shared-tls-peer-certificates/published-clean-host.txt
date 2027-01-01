@@ -1,0 +1,28 @@
+Fri Jan  1 13:45:58 UTC 2027
+arm64
+27.0
+23:45  up 58 days,  8:37, 1 user, load averages: 1.92 5.01 5.34
+OpenSSL 3.6.4 25 Aug 2026 (Library: OpenSSL 3.6.4 25 Aug 2026)
+Redis server v=8.10.3 sha=00000000:1 malloc=libc bits=64 build=8322dd68b29d6d09
+OpenSSL 3.5.8 25 Aug 2026 16.1.1
+{"instructions": 224004223, "mach_calls": 0, "switches": 1, "threads": 1, "unix_calls": 2}
+Fri Jan  1 13:50:11 UTC 2027
+23:50  up 58 days,  8:42, 1 user, load averages: 1.75 3.07 4.37
+
+Clean baseline source 1b1c6975bbc033f16440bd6552bf8f170c7e2607
+1bf35151c299b8f39f9734485a08a750b64aa283c725ec5674f1f5e44723dd81  baseline/tunnel-exit-node
+fd4c3ee2704121ccb900972907389f2bf13e5680bec2f71733308e5a6421d81e  baseline/tunnel-mcp-fixture
+0f4bb8a592b6d0c205f12dfb93ba822e8af0ec8d703f52810f0bf9bc5fc801e7  baseline/tunnel-relay
+
+Published certificate source 153c96ff1dc623e4d67ebd041325bf0f2b71876e
+1f0d5362fe431fbcd5fb95fb5e91769a00c4882e89082bbeaf6fc24d9a747aa2  published/tunnel-exit-node
+fd4c3ee2704121ccb900972907389f2bf13e5680bec2f71733308e5a6421d81e  published/tunnel-mcp-fixture
+a80f4f4485b97d67f392d442336f6f3c043b4f32dcf03e845992fd7ce161a6d4  published/tunnel-relay
+
+Scored samples 16
+
+Verified exchanges 393216
+
+Warm-up queue rechecks 0
+
+Fivefold comparisons passed 0/8

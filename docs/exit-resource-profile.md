@@ -5264,8 +5264,36 @@ and recovery, and the Linux Redis M7 suite.
 
 The certificate change is on `origin/main` at `153c96ff1`. The
 published source and registered test inputs match the qualified
-revision. A fresh release comparison against clean `1b1c6975b`
-will measure this integration's four resource ratios on both workloads.
+revision.
+
+#### Published certificate release versus clean baseline
+
+The [physical Mac release samples](evidence/mesh/shared-tls-peer-certificates/published-clean-paired.csv)
+compare published `153c96ff1` with clean `1b1c6975b`. Four alternating
+pairs per workload with one worker per server verified all 393,216
+exchanges with zero warm-up rechecks. Both builds used the same MCP
+fixture. The
+[host and binary record](evidence/mesh/shared-tls-peer-certificates/published-clean-host.txt)
+includes the positive process-counter preflight.
+
+| Workload | Resource | Clean | Published | Reduction | Lower pairs |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 32 × 16 KiB | Instructions/exchange | 763,054 | 643,566 | 1.19× | 4/4 |
+| 32 × 16 KiB | Kernel switches/exchange | 1.504 | 0.728 | 2.07× | 4/4 |
+| 32 × 16 KiB | Open heap KiB | 5,887.3 | 2,005.2 | 2.94× | 4/4 |
+| 32 × 16 KiB | Touched stack KiB | 544 | 240 | 2.27× | 4/4 |
+| 64 × 1 KiB | Instructions/exchange | 210,968 | 178,288 | 1.18× | 4/4 |
+| 64 × 1 KiB | Kernel switches/exchange | 1.057 | 0.941 | 1.12× | 4/4 |
+| 64 × 1 KiB | Open heap KiB | 5,986.5 | 2,523.3 | 2.37× | 4/4 |
+| 64 × 1 KiB | Touched stack KiB | 544 | 240 | 2.27× | 4/4 |
+
+Median throughput rose from 2,261 to 17,297 exchanges/s at 32 streams
+and from 26,584 to 29,002 at 64 streams. Median p99 fell from 80.77
+to 1.98 ms and from 2.21 to 2.08 ms, respectively.
+The [fivefold checker](evidence/mesh/shared-tls-peer-certificates/published-clean-fivefold.txt)
+passed zero of eight criteria. Further reductions required from the
+published measurements are about 76% in instructions, 59–78% in
+switches, 41–53% in open heap and 55% in touched stack.
 
 ### Reuse the local consumer cancellation future
 
