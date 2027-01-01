@@ -4620,6 +4620,40 @@ CARGO_PROFILE_RELEASE_LTO=thin cargo build --locked --release \
 Use the same fixture binary and invoke the authenticated paired runner
 with four pairs, passing the pinned published release as the control.
 
+### Longer single-thread exit scheduler interval
+
+The [experiment patch](experiments/scheduler-event-interval.patch)
+sets the Tokio event interval to 127 task polls for a one-worker
+runtime, from the default of 61 at `2e0aef37d`. The paired
+comparison uses only the rebuilt exit. Both arms use the pinned
+published relay and MCP fixture. The multi-worker exit keeps the
+ordinary runtime settings.
+
+The first attempt reached the 32-stream candidate warm-up with
+461 bytes still present in the relay queue gauge. The settled
+stream assertion stopped that attempt. A fresh run used the same
+binaries and the same warm-up and settled checks. Its
+[16 samples](exit-scheduler-event-interval-samples.csv) verified
+393,216 exchanges. The [host record](exit-scheduler-event-interval-host.txt)
+includes the counter preflight and binary checksums.
+
+| Workload | Instructions/exchange | Switches/exchange | Open heap KiB | Touched stack KiB | Exchanges/s | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 × 16 KiB | 644,303 → 649,335 | 0.774 → 0.812 | 2,098.8 → 2,098.8 | 240 → 240 | 17,193 → 16,590 | 1.87 → 2.04 |
+| 64 × 1 KiB | 180,433 → 179,098 | 0.9614 → 0.9616 | 2,620.5 → 2,626.6 | 240 → 240 | 28,533 → 28,252 | 2.16 → 2.35 |
+
+Exit Unix calls per exchange moved from 3.402 to 3.603 at 16 KiB
+and from 1.694 to 1.653 at 1 KiB. Combined median switches rose
+4.95% on the larger messages and held within 0.02% on the smaller
+messages. Median p99 rose 9.4% and 8.9%. Keep the default Tokio
+event interval in production.
+
+Apply the patch in a detached `2e0aef37d` worktree. Build the
+exit through MBX using
+`cargo build --locked --release -p tunnel-exit-node --bin tunnel-exit-node`.
+Create the candidate binary directory with that exit and the two
+pinned executables. Run the authenticated four-pair comparison.
+
 ### Checking the fivefold goal
 
 Before building or reserving a runner for the full comparison, verify
