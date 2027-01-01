@@ -10,9 +10,10 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("samples", type=Path)
 parser.add_argument("--composition", action="store_true")
 parser.add_argument("--factorial", action="store_true")
+parser.add_argument("--fixed-profile", action="store_true")
 args = parser.parse_args()
-if args.factorial and not args.composition:
-    parser.error("--factorial requires --composition")
+if (args.factorial or args.fixed_profile) and not args.composition:
+    parser.error("--factorial and --fixed-profile require --composition")
 with args.samples.open() as source:
     rows = list(csv.DictReader(source))
 arms = ("default", "split", "flat")
@@ -21,6 +22,8 @@ settings = {
     "split": ("64", "8"),
     "flat": ("64", "same"),
 }
+if args.fixed_profile:
+    settings["default"] = settings["split"]
 sizes = {"32": 16384, "64": 1024}
 orders = tuple(permutations(arms))
 if args.composition:
@@ -60,7 +63,10 @@ for n, size in sizes.items():
         if (r["idle_events"], r["busy_events"]) != settings[arm]:
             raise RuntimeError("wrong exit event limits")
         if args.composition:
-            relay = ("default", "same") if arm == "default" else ("512", "32")
+            enabled = arm == "split" or args.fixed_profile
+            relay = ("512", "32") if enabled else ("default", "same")
+            if args.fixed_profile and r["tls_helper"] != "True":
+                raise RuntimeError("expected the helper setting in both arms")
             if (r["relay_idle_events"], r["relay_busy_events"]) != relay:
                 raise RuntimeError("wrong relay event limits")
         count = int(r["count"])

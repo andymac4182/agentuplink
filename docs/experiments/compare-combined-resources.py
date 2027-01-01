@@ -21,6 +21,8 @@ def main():
     parser.add_argument("candidate", type=Path)
     parser.add_argument("--factorial", action="store_true",
                         help="run each workload-order and arm-order combination twice")
+    parser.add_argument("--fixed-profile", action="store_true",
+                        help="enable the same profiling settings in both binary sets")
     args = parser.parse_args()
     helper = "AGENTUPLINK_PROFILE_TLS_HELPER"
     if any(name in os.environ for name in (IDLE, BUSY, EXIT_IDLE, EXIT_BUSY, helper)):
@@ -29,7 +31,8 @@ def main():
     from auth_resource_pair import CASES, ROUNDS
 
     writer = None
-    arms = (("default", {}), ("split", {**SPLIT_LIMITS, helper: "1"}))
+    settings = {**SPLIT_LIMITS, helper: "1"}
+    arms = (("default", settings if args.fixed_profile else {}), ("split", settings))
     directions = ((1, 1), (-1, -1), (1, 1), (-1, -1))
     if args.factorial:
         first_half = ((1, 1), (-1, -1), (1, -1), (-1, 1))

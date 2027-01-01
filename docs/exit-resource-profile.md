@@ -7049,3 +7049,21 @@ an owned disposable child. No new official score was obtained.
 [Order summarizer](experiments/summarize-balanced-order.py)
 [Host and binary pins](evidence/mesh/combined-resource-experiment/balanced-host.txt)
 [Non-corpse preflight](evidence/mesh/combined-resource-experiment/non-corpse-preflight.txt)
+
+Per-process medians identify where the combined heap savings
+appeared and where the balanced counter rerun spent more work.
+
+| Workload | Server | Open heap bytes | Instructions/exchange | Switches/exchange |
+| --- | --- | ---: | ---: | ---: |
+| 32 × 16 KiB | Relay | 1,334,096 → 1,264,144 | 412,179 → 412,247 | 0.3051 → 0.3016 |
+| 32 × 16 KiB | Exit | 707,328 → 673,824 | 231,532 → 232,114 | 0.4549 → 0.4781 |
+| 64 × 1 KiB | Relay | 1,764,208 → 1,593,744 | 117,098 → 118,211 | 0.5773 → 0.5705 |
+| 64 × 1 KiB | Exit | 803,376 → 776,576 | 60,981 → 61,689 | 0.3881 → 0.3826 |
+
+The heap and counter columns come from separate matched runs. An
+exit-only attribution comparison can hold the combined relay and MCP
+fixture fixed and swap exit `e414b846d` for exit `81e9c805e`.
+Use `--fixed-profile --factorial` with the combined counter driver
+and include `--composition --fixed-profile --factorial` with the
+summarizer. The driver supplies the same event and helper settings
+to both arms.
