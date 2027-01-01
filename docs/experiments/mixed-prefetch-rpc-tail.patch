@@ -1,0 +1,231 @@
+diff --git a/crates/tunnel-transport/examples/mesh_bench/load.rs b/crates/tunnel-transport/examples/mesh_bench/load.rs
+index 84f47dff4..cf517791c 100644
+--- a/crates/tunnel-transport/examples/mesh_bench/load.rs
++++ b/crates/tunnel-transport/examples/mesh_bench/load.rs
+@@ -22 +22 @@ use mesh_test_support::{
+-        MeasurementPlan, MeasurementRecord, compare_matched,
++        MeasurementPlan, MeasurementRecord, OperationOutcome, compare_matched,
+@@ -736,0 +737,40 @@ fn finish_call_measurement(
++/// Attribute the same verified operations used by the native latency p99.
++fn rpc_tail_json(operations: &[LogicalOperation]) -> Result<String, Error> {
++    let mut samples: Vec<(u128, u128)> = operations
++        .iter()
++        .filter(|operation| operation.outcome == OperationOutcome::Verified)
++        .map(|operation| {
++            let total = operation
++                .completed_at
++                .duration_since(operation.submitted_at);
++            let opening = operation
++                .queue_delay
++                .ok_or("verified peer RPC has no opening duration")?;
++            if opening > total {
++                return Err("peer RPC opening exceeds total latency");
++            }
++            Ok((total.as_nanos(), opening.as_nanos()))
++        })
++        .collect::<Result<_, _>>()?;
++    let sample_count = samples.len();
++    if sample_count == 0 {
++        return Err("peer RPC tail diagnostic has no verified samples".into());
++    }
++    let index = (sample_count * 99).div_ceil(100) - 1;
++    let (_, boundary, _) = samples.select_nth_unstable_by_key(index, |sample| sample.0);
++    let boundary_ns = boundary.0;
++    let (mut count, mut opening_ns, mut after_open_ns) = (0, 0, 0);
++    for (total, opening) in samples {
++        if total >= boundary_ns {
++            count += 1;
++            opening_ns += opening;
++            after_open_ns += total - opening;
++        }
++    }
++    Ok(format!(
++        ",\"rpc_tail\":{{\"verified_samples\":{sample_count},\"p99_ns\":{boundary_ns},\
++         \"p99_and_slower_count\":{count},\"submit_to_open_sum_ns\":{opening_ns},\
++         \"open_to_verification_sum_ns\":{after_open_ns}}}"
++    ))
++}
++
+@@ -1265,0 +1306,6 @@ pub(super) async fn run(
++    let rpc_tail_diagnostic = match options.0.get("rpc-tail-diagnostic").map(String::as_str) {
++        None | Some("0") => false,
++        Some("1") if peer_measure.is_some() => true,
++        Some("1") => return Err("--rpc-tail-diagnostic requires --peer-measure 1".into()),
++        Some(_) => return Err("--rpc-tail-diagnostic must be 0 or 1".into()),
++    };
+@@ -1493 +1539 @@ pub(super) async fn run(
+-                    outcome.admission_json = Some(peer_measure::load_queue_json(
++                    let mut fields = peer_measure::load_queue_json(
+@@ -1497 +1543,5 @@ pub(super) async fn run(
+-                    ));
++                    );
++                    if rpc_tail_diagnostic && name == "call" {
++                        fields.push_str(&rpc_tail_json(&operations)?);
++                    }
++                    outcome.admission_json = Some(fields);
+diff --git a/scripts/mesh-loopback.py b/scripts/mesh-loopback.py
+index add632285..4f4dcaf9a 100644
+--- a/scripts/mesh-loopback.py
++++ b/scripts/mesh-loopback.py
+@@ -9,0 +10 @@ import argparse
++from contextlib import contextmanager
+@@ -98,0 +100,36 @@ def stop(child):
++@contextmanager
++def open_loopback_server(item, certs, phase, kind, *, mode, options, client_options):
++    """Retry a diagnosed port collision before starting the client."""
++    for attempt in range(3):
++        with socket.socket(socket.AF_INET, kind) as reserved:
++            reserved.bind(("127.0.0.1", 0))
++            address = "127.0.0.1:%d" % reserved.getsockname()[1]
++        server_cmd, client_cmd = local_commands(
++            item, certs, phase, address, mode=mode, options=options,
++            client_options=client_options,
++        )
++        with tempfile.TemporaryFile() as errors, subprocess.Popen(
++            server_cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=errors,
++        ) as server:
++            try:
++                with selectors.DefaultSelector() as reader:
++                    reader.register(server.stdout, selectors.EVENT_READ)
++                    ready = os.read(server.stdout.fileno(), 64) if reader.select(15) else None
++                if ready == b"ready\n":
++                    yield server, client_cmd, address
++                    return
++                errors.seek(0)
++                first_line = errors.readline(512)
++                if (attempt < 2 and ready == b""
++                        and first_line.startswith(b"Error: Os {")
++                        and b"kind: AddrInUse," in first_line
++                        and server.wait(timeout=1) != 0):
++                    continue
++                raise RuntimeError("the owned loopback server did not signal readiness")
++            finally:
++                stop(server)
++                errors.seek(0)
++                for line in errors:
++                    sys.stderr.write(line.decode(errors="replace"))
++
++
+@@ -104,31 +141,19 @@ def run_local(item, certs, phase, *, mode, options=(), client_options=(), timeou
+-    with socket.socket(socket.AF_INET, kind) as reserved:
+-        reserved.bind(("127.0.0.1", 0))
+-        address = "127.0.0.1:%d" % reserved.getsockname()[1]
+-    server_cmd, client_cmd = local_commands(
+-        item, certs, phase, address, mode=mode, options=options,
+-        client_options=client_options,
+-    )
+-    with subprocess.Popen(server_cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE) as server:
+-        try:
+-            with selectors.DefaultSelector() as reader:
+-                reader.register(server.stdout, selectors.EVENT_READ)
+-                if not reader.select(15) or os.read(server.stdout.fileno(), 64) != b"ready\n":
+-                    raise RuntimeError("the owned loopback server did not signal readiness")
+-            with tempfile.TemporaryFile() as output:
+-                with subprocess.Popen(client_cmd, stdin=subprocess.DEVNULL, stdout=output) as client:
+-                    try:
+-                        usage = reap(client, timeout)
+-                    finally:
+-                        stop(client)
+-                    if client.returncode != 0:
+-                        raise RuntimeError(f"mesh_bench client exited with {client.returncode}")
+-                output.seek(0)
+-                rows = list(client_rows(output.read().decode(), mode, item.adapter, [phase], 1))
+-            if server.poll() is not None:
+-                raise RuntimeError("loopback server exited before teardown")
+-            os.kill(server.pid, signal.SIGTERM)
+-            server_usage = reap(server, 10)
+-            if server.returncode != -signal.SIGTERM:
+-                raise RuntimeError(f"unexpected loopback server exit {server.returncode}")
+-        finally:
+-            stop(server)
++    with open_loopback_server(
++        item, certs, phase, kind, mode=mode, options=options, client_options=client_options,
++    ) as (server, client_cmd, address):
++        with tempfile.TemporaryFile() as output:
++            with subprocess.Popen(client_cmd, stdin=subprocess.DEVNULL, stdout=output) as client:
++                try:
++                    usage = reap(client, timeout)
++                finally:
++                    stop(client)
++                if client.returncode != 0:
++                    raise RuntimeError(f"mesh_bench client exited with {client.returncode}")
++            output.seek(0)
++            rows = list(client_rows(output.read().decode(), mode, item.adapter, [phase], 1))
++        if server.poll() is not None:
++            raise RuntimeError("loopback server exited before teardown")
++        os.kill(server.pid, signal.SIGTERM)
++        server_usage = reap(server, 10)
++        if server.returncode != -signal.SIGTERM:
++            raise RuntimeError(f"unexpected loopback server exit {server.returncode}")
+diff --git a/scripts/test_mesh_loopback.py b/scripts/test_mesh_loopback.py
+index 5b34b7d7c..bae580f6e 100644
+--- a/scripts/test_mesh_loopback.py
++++ b/scripts/test_mesh_loopback.py
+@@ -11 +11 @@ from pathlib import Path
+-from unittest.mock import patch
++from unittest.mock import MagicMock, patch
+@@ -72,0 +73,64 @@ class PairedTrials(unittest.TestCase):
++    def test_server_start_retries_a_bind_collision_before_yielding_the_client(self):
++        item = bench["Variant"](Path("unused"), "a" * 40, "relay", "digest")
++        reserved = MagicMock()
++        reserved.__enter__.return_value.getsockname.side_effect = [
++            ("127.0.0.1", 4443), ("127.0.0.1", 4444),
++        ]
++        server = MagicMock()
++        server.__enter__.return_value = server
++        server.returncode = 1
++        server.wait.return_value = 1
++        start = bench["open_loopback_server"]
++        stderr = io.StringIO()
++        launches = []
++
++        def spawn(args, **options):
++            launches.append(args)
++            if len(launches) == 1:
++                options["stderr"].write(
++                    b'Error: Os { code: 48, kind: AddrInUse, message: "Address already in use" }\n'
++                )
++                options["stderr"].flush()
++            return server
++
++        with (patch("socket.socket", return_value=reserved),
++              patch("selectors.DefaultSelector"),
++              patch("os.read", side_effect=[b"", b"ready\n"]),
++              patch("subprocess.Popen", side_effect=spawn),
++              patch.object(sys, "stderr", stderr)):
++            with start(item, Path("unused"), "call,c=1", bench["socket"].SOCK_STREAM,
++                       mode="http2", options=[], client_options=[]) as (_, client, address):
++                self.assertEqual(address, "127.0.0.1:4444")
++                self.assertEqual(client[client.index("--peer") + 1], address)
++        self.assertEqual([args[args.index("--listen") + 1] for args in launches],
++                         ["127.0.0.1:4443", "127.0.0.1:4444"])
++        server.wait.assert_called_once_with(timeout=1)
++        self.assertIn("AddrInUse", stderr.getvalue())
++
++    def test_unrelated_startup_failure_is_not_retried(self):
++        item = bench["Variant"](Path("unused"), "a" * 40, "relay", "digest")
++        reserved = MagicMock()
++        reserved.__enter__.return_value.getsockname.return_value = ("127.0.0.1", 4443)
++        server = MagicMock()
++        server.__enter__.return_value = server
++        server.returncode = 1
++
++        def spawn(_args, **options):
++            options["stderr"].write(b"Error: invalid server options\n")
++            options["stderr"].flush()
++            return server
++
++        with (patch("socket.socket", return_value=reserved),
++              patch("selectors.DefaultSelector"),
++              patch("os.read", return_value=b""),
++              patch("subprocess.Popen", side_effect=spawn) as launch,
++              patch.object(sys, "stderr", io.StringIO()),
++              self.assertRaisesRegex(RuntimeError, "did not signal readiness")):
++            with bench["open_loopback_server"](
++                item, Path("unused"), "call,c=1", bench["socket"].SOCK_STREAM,
++                mode="http2", options=[], client_options=[],
++            ):
++                self.fail("failed server must never yield the client")
++        launch.assert_called_once()
++        server.wait.assert_not_called()
++

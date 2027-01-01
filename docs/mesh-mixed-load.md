@@ -681,6 +681,37 @@ in those same groups. The candidate passed one of eight throughput
 floors while absolute throughput fell in both admission arms.
 The frame cap remains experimental.
 
+### Recheck unpaused mixed downloads with prefetch on and off
+
+The [mixed-download diagnostic patch](experiments/mixed-prefetch-rpc-tail.patch)
+starts from the original prefetch source `6d5fdd80d`. It includes the
+loopback startup retry and the post-run RPC tail calculation. The
+[36-window comparison](evidence/mesh-mixed/mixed-prefetch-rpc-tail.json)
+ran shared admission, isolated admission and isolated admission with
+32 prefetch chunks. Each carrier ran the six permutations of that
+order. The offered workload and limits were unchanged.
+
+All windows verified 227,514 RPCs and 1,580,083 bulk operations during
+measurement, with 36 RPCs and 288 bulk operations in drain. Every
+isolated comparison met the original 95% bulk throughput and 10% RPC
+p99 limits. The earlier mixed-download misses did not recur.
+
+| Profile | Isolated median rate relative to shared | Prefetch median rate relative to shared | RPC p99 change, isolated / prefetch |
+| --- | ---: | ---: | ---: |
+| Native H2 mixed download | 97.96% | 97.96% | −13.98% / −10.82% |
+| Native H3 mixed download | 98.63% | 97.44% | −10.74% / −8.10% |
+
+At or above each window's RPC p99, the median H2 time from submission
+through stream open fell from 162.40 µs with shared admission to
+5.93 µs with isolation and 5.23 µs with prefetch. H3 fell from
+1,302.51 µs to 907.58 and 990.80 µs. Time after stream open was
+higher in the isolated arms on both carriers. Prefetch raised peak
+charged bytes from 72,736 to 525,488 on H2 and from 2,844 to
+492,772 on H3. Every case drained its admission and byte charges.
+These unpaused profiles show no consistent throughput gain from
+prefetch. The paused results and the frozen full holdout are recorded
+separately.
+
 ## Eight-stream holdout
 
 The split pool missed **1 of 32 latency limits** and

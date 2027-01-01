@@ -1,0 +1,941 @@
+{
+  "binary_sha256": "709b091e52242e85fbc633e2de4be25b14ff5cc8e84857731ffbf14f8d4e8652",
+  "diagnostic_patch_sha256": "53aefd587ff14bdfff38bdce82af275885185d2ce92e9555d2e613ef9b17ab8f",
+  "diagnostic_source_base": "6d5fdd80d4dffd80819e1e1d7d55cf28ccb49a79",
+  "frozen_policy_sha256": "77c66769c99bb97a83f8ccce9646ea39f0835c025c18251b4176d856aa4fc1e0",
+  "loopback_runner_sha256": "75774ee782397fe3fae7ee87927c62ad4880e710479decfc43c78b122daa3fff",
+  "results": [
+    {
+      "comparison": {
+        "isolated": {
+          "bulk_throughput_ratio": 0.9818421458517366,
+          "p99_regression_percent": -14.996665267612276
+        },
+        "prefetch": {
+          "bulk_throughput_ratio": 0.9773552629734013,
+          "p99_regression_percent": -11.858423361525238
+        }
+      },
+      "mode": "h2",
+      "order": [
+        "shared",
+        "isolated",
+        "prefetch"
+      ],
+      "repeat": 1,
+      "windows": {
+        "isolated": {
+          "bulk_bytes_per_second": 573636608.0,
+          "bulk_drained": 8,
+          "bulk_verified": 70024,
+          "overlapped_operations": 10507,
+          "peak_charged_bytes": 72736,
+          "rpc_drained": 1,
+          "rpc_tail": {
+            "open_to_verification_sum_ns": 67576416,
+            "p99_and_slower_count": 106,
+            "p99_ns": 591375,
+            "submit_to_open_sum_ns": 668419,
+            "verified_samples": 10508
+          },
+          "rpc_verified": 10507
+        },
+        "prefetch": {
+          "bulk_bytes_per_second": 571015168.0,
+          "bulk_drained": 8,
+          "bulk_verified": 69704,
+          "overlapped_operations": 9993,
+          "peak_charged_bytes": 525488,
+          "rpc_drained": 1,
+          "rpc_tail": {
+            "open_to_verification_sum_ns": 66122915,
+            "p99_and_slower_count": 100,
+            "p99_ns": 613208,
+            "submit_to_open_sum_ns": 557494,
+            "verified_samples": 9994
+          },
+          "rpc_verified": 9993
+        },
+        "shared": {
+          "bulk_bytes_per_second": 584245248.0,
+          "bulk_drained": 8,
+          "bulk_verified": 71319,
+          "overlapped_operations": 9288,
+          "peak_charged_bytes": 72736,
+          "rpc_drained": 1,
+          "rpc_tail": {
+            "open_to_verification_sum_ns": 60231751,
+            "p99_and_slower_count": 93,
+            "p99_ns": 695708,
+            "submit_to_open_sum_ns": 13579414,
+            "verified_samples": 9289
+          },
+          "rpc_verified": 9288
+        }
+      }
+    },
+    {
+      "comparison": {
+        "isolated": {
+          "bulk_throughput_ratio": 0.9541949854360614,
+          "p99_regression_percent": -7.27168352660581
+        },
+        "prefetch": {
+          "bulk_throughput_ratio": 0.9660745902107487,
+          "p99_regression_percent": -8.351838144584256
+        }
+      },
+      "mode": "h3",
+      "order": [
+        "shared",
+        "isolated",
+        "prefetch"
+      ],
+      "repeat": 1,
+      "windows": {
+        "isolated": {
+          "bulk_bytes_per_second": 136863744.0,
+          "bulk_drained": 8,
+          "bulk_verified": 16707,
+          "overlapped_operations": 2729,
+          "peak_charged_bytes": 2844,
+          "rpc_drained": 1,
+          "rpc_tail": {
+            "open_to_verification_sum_ns": 59260710,
+            "p99_and_slower_count": 28,
+            "p99_ns": 2818709,
+            "submit_to_open_sum_ns": 26944874,
+            "verified_samples": 2730
+          },
+          "rpc_verified": 2729
+        },
+        "prefetch": {
+          "bulk_bytes_per_second": 138567680.0,
+          "bulk_drained": 8,
+          "bulk_verified": 16915,
+          "overlapped_operations": 2785,
+          "peak_charged_bytes": 487261,
+          "rpc_drained": 1,
+          "rpc_tail": {
+            "open_to_verification_sum_ns": 57972000,
+            "p99_and_slower_count": 28,
+            "p99_ns": 2785875,
+            "submit_to_open_sum_ns": 30589379,
+            "verified_samples": 2786
+          },
+          "rpc_verified": 2785
+        },
+        "shared": {
+          "bulk_bytes_per_second": 143433728.0,
+          "bulk_drained": 8,
+          "bulk_verified": 17509,
+          "overlapped_operations": 2429,
+          "peak_charged_bytes": 2842,
+          "rpc_drained": 1,
+          "rpc_tail": {
+            "open_to_verification_sum_ns": 50069292,
+            "p99_and_slower_count": 25,
+            "p99_ns": 3039750,
+            "submit_to_open_sum_ns": 32861500,
+            "verified_samples": 2430
+          },
+          "rpc_verified": 2429
+        }
+      }
+    },
+    {
+      "comparison": {
+        "isolated": {
+          "bulk_throughput_ratio": 0.9929894556853804,
+          "p99_regression_percent": -11.565295535451048
+        },
+        "prefetch": {
+          "bulk_throughput_ratio": 0.9729267597606156,
+          "p99_regression_percent": -7.414246746882814
+        }
+      },
+      "mode": "h3",
+      "order": [
+        "shared",
+        "prefetch",
+        "isolated"
+      ],
+      "repeat": 2,
+      "windows": {
+        "isolated": {
+          "bulk_bytes_per_second": 142721024.0,
+          "bulk_drained": 8,
+          "bulk_verified": 17422,
+          "overlapped_operations": 2891,
+          "peak_charged_bytes": 2842,
+          "rpc_drained": 1,
+          "rpc_tail": {
+            "open_to_verification_sum_ns": 57536500,
+            "p99_and_slower_count": 29,
+            "p99_ns": 2618625,
+            "submit_to_open_sum_ns": 28008248,
+            "verified_samples": 2892
+          },
+          "rpc_verified": 2891
+        },
+        "prefetch": {
+          "bulk_bytes_per_second": 139837440.0,
+          "bulk_drained": 8,
+          "bulk_verified": 17070,
+          "overlapped_operations": 2808,
+          "peak_charged_bytes": 491520,
+          "rpc_drained": 1,
+          "rpc_tail": {
+            "open_to_verification_sum_ns": 64578377,
+            "p99_and_slower_count": 29,
+            "p99_ns": 2741541,
+            "submit_to_open_sum_ns": 22653290,
+            "verified_samples": 2809
+          },
+          "rpc_verified": 2808
+        },
+        "shared": {
+          "bulk_bytes_per_second": 143728640.0,
+          "bulk_drained": 8,
+          "bulk_verified": 17545,
+          "overlapped_operations": 2428,
+          "peak_charged_bytes": 2844,
+          "rpc_drained": 1,
+          "rpc_tail": {
+            "open_to_verification_sum_ns": 50606374,
+            "p99_and_slower_count": 25,
+            "p99_ns": 2961083,
+            "submit_to_open_sum_ns": 32263958,
+            "verified_samples": 2429
+          },
+          "rpc_verified": 2428
+        }
+      }
+    },
+    {
+      "comparison": {
+        "isolated": {
+          "bulk_throughput_ratio": 0.9700882709765587,
+          "p99_regression_percent": -13.979373909866332
+        },
+        "prefetch": {
+          "bulk_throughput_ratio": 0.9810070979347659,
+          "p99_regression_percent": -10.862262200435257
+        }
+      },
+      "mode": "h2",
+      "order": [
+        "shared",
+        "prefetch",
+        "isolated"
+      ],
+      "repeat": 2,
+      "windows": {
+        "isolated": {
+          "bulk_bytes_per_second": 569884672.0,
+          "bulk_drained": 8,
+          "bulk_verified": 69566,
+          "overlapped_operations": 10457,
+          "peak_charged_bytes": 72736,
+          "rpc_drained": 1,
+          "rpc_tail": {
+            "open_to_verification_sum_ns": 67493964,
+            "p99_and_slower_count": 105,
+            "p99_ns": 593292,
+            "submit_to_open_sum_ns": 523333,
+            "verified_samples": 10458
+          },
+          "rpc_verified": 10457
+        },
+        "prefetch": {
+          "bulk_bytes_per_second": 576299008.0,
+          "bulk_drained": 8,
+          "bulk_verified": 70349,
+          "overlapped_operations": 10096,
+          "peak_charged_bytes": 525488,
+          "rpc_drained": 1,
+          "rpc_tail": {
+            "open_to_verification_sum_ns": 66758380,
+            "p99_and_slower_count": 101,
+            "p99_ns": 614791,
+            "submit_to_open_sum_ns": 514288,
+            "verified_samples": 10097
+          },
+          "rpc_verified": 10096
+        },
+        "shared": {
+          "bulk_bytes_per_second": 587456512.0,
+          "bulk_drained": 8,
+          "bulk_verified": 71711,
+          "overlapped_operations": 9308,
+          "peak_charged_bytes": 72736,
+          "rpc_drained": 1,
+          "rpc_tail": {
+            "open_to_verification_sum_ns": 54881377,
+            "p99_and_slower_count": 94,
+            "p99_ns": 689709,
+            "submit_to_open_sum_ns": 15259128,
+            "verified_samples": 9309
+          },
+          "rpc_verified": 9308
+        }
+      }
+    },
+    {
+      "comparison": {
+        "isolated": {
+          "bulk_throughput_ratio": 0.9771679289047872,
+          "p99_regression_percent": -12.419241386240444
+        },
+        "prefetch": {
+          "bulk_throughput_ratio": 0.9781600201212867,
+          "p99_regression_percent": -7.819620870449295
+        }
+      },
+      "mode": "h2",
+      "order": [
+        "isolated",
+        "shared",
+        "prefetch"
+      ],
+      "repeat": 3,
+      "windows": {
+        "isolated": {
+          "bulk_bytes_per_second": 572882944.0,
+          "bulk_drained": 8,
+          "bulk_verified": 69932,
+          "overlapped_operations": 10477,
+          "peak_charged_bytes": 72736,
+          "rpc_drained": 1,
+          "rpc_tail": {
+            "open_to_verification_sum_ns": 67198996,
+            "p99_and_slower_count": 105,
+            "p99_ns": 592666,
+            "submit_to_open_sum_ns": 623545,
+            "verified_samples": 10478
+          },
+          "rpc_verified": 10477
+        },
+        "prefetch": {
+          "bulk_bytes_per_second": 573464576.0,
+          "bulk_drained": 8,
+          "bulk_verified": 70003,
+          "overlapped_operations": 10039,
+          "peak_charged_bytes": 525488,
+          "rpc_drained": 1,
+          "rpc_tail": {
+            "open_to_verification_sum_ns": 68228049,
+            "p99_and_slower_count": 101,
+            "p99_ns": 623792,
+            "submit_to_open_sum_ns": 458541,
+            "verified_samples": 10040
+          },
+          "rpc_verified": 10039
+        },
+        "shared": {
+          "bulk_bytes_per_second": 586268672.0,
+          "bulk_drained": 8,
+          "bulk_verified": 71566,
+          "overlapped_operations": 9321,
+          "peak_charged_bytes": 72736,
+          "rpc_drained": 1,
+          "rpc_tail": {
+            "open_to_verification_sum_ns": 54761252,
+            "p99_and_slower_count": 94,
+            "p99_ns": 676708,
+            "submit_to_open_sum_ns": 14887448,
+            "verified_samples": 9322
+          },
+          "rpc_verified": 9321
+        }
+      }
+    },
+    {
+      "comparison": {
+        "isolated": {
+          "bulk_throughput_ratio": 1.0030228711572464,
+          "p99_regression_percent": -12.138604531631469
+        },
+        "prefetch": {
+          "bulk_throughput_ratio": 0.991330633662237,
+          "p99_regression_percent": -6.816019188760869
+        }
+      },
+      "mode": "h3",
+      "order": [
+        "isolated",
+        "shared",
+        "prefetch"
+      ],
+      "repeat": 3,
+      "windows": {
+        "isolated": {
+          "bulk_bytes_per_second": 144064512.0,
+          "bulk_drained": 8,
+          "bulk_verified": 17586,
+          "overlapped_operations": 2942,
+          "peak_charged_bytes": 2844,
+          "rpc_drained": 1,
+          "rpc_tail": {
+            "open_to_verification_sum_ns": 65676546,
+            "p99_and_slower_count": 30,
+            "p99_ns": 2564125,
+            "submit_to_open_sum_ns": 24004164,
+            "verified_samples": 2943
+          },
+          "rpc_verified": 2942
+        },
+        "prefetch": {
+          "bulk_bytes_per_second": 142385152.0,
+          "bulk_drained": 8,
+          "bulk_verified": 17381,
+          "overlapped_operations": 2879,
+          "peak_charged_bytes": 491520,
+          "rpc_drained": 1,
+          "rpc_tail": {
+            "open_to_verification_sum_ns": 56070041,
+            "p99_and_slower_count": 29,
+            "p99_ns": 2719458,
+            "submit_to_open_sum_ns": 31937001,
+            "verified_samples": 2880
+          },
+          "rpc_verified": 2879
+        },
+        "shared": {
+          "bulk_bytes_per_second": 143630336.0,
+          "bulk_drained": 8,
+          "bulk_verified": 17533,
+          "overlapped_operations": 2449,
+          "peak_charged_bytes": 2842,
+          "rpc_drained": 1,
+          "rpc_tail": {
+            "open_to_verification_sum_ns": 46631874,
+            "p99_and_slower_count": 25,
+            "p99_ns": 2918375,
+            "submit_to_open_sum_ns": 38235624,
+            "verified_samples": 2450
+          },
+          "rpc_verified": 2449
+        }
+      }
+    },
+    {
+      "comparison": {
+        "isolated": {
+          "bulk_throughput_ratio": 0.9702042182792099,
+          "p99_regression_percent": -6.5689940005216885
+        },
+        "prefetch": {
+          "bulk_throughput_ratio": 0.9585425733735075,
+          "p99_regression_percent": -10.242587601078167
+        }
+      },
+      "mode": "h3",
+      "order": [
+        "isolated",
+        "prefetch",
+        "shared"
+      ],
+      "repeat": 4,
+      "windows": {
+        "isolated": {
+          "bulk_bytes_per_second": 142442496.0,
+          "bulk_drained": 8,
+          "bulk_verified": 17388,
+          "overlapped_operations": 2869,
+          "peak_charged_bytes": 2842,
+          "rpc_drained": 1,
+          "rpc_tail": {
+            "open_to_verification_sum_ns": 60392297,
+            "p99_and_slower_count": 29,
+            "p99_ns": 2686375,
+            "submit_to_open_sum_ns": 28908495,
+            "verified_samples": 2870
+          },
+          "rpc_verified": 2869
+        },
+        "prefetch": {
+          "bulk_bytes_per_second": 140730368.0,
+          "bulk_drained": 8,
+          "bulk_verified": 17179,
+          "overlapped_operations": 2848,
+          "peak_charged_bytes": 491330,
+          "rpc_drained": 1,
+          "rpc_tail": {
+            "open_to_verification_sum_ns": 58534379,
+            "p99_and_slower_count": 29,
+            "p99_ns": 2580750,
+            "submit_to_open_sum_ns": 25736706,
+            "verified_samples": 2849
+          },
+          "rpc_verified": 2848
+        },
+        "shared": {
+          "bulk_bytes_per_second": 146817024.0,
+          "bulk_drained": 8,
+          "bulk_verified": 17922,
+          "overlapped_operations": 2468,
+          "peak_charged_bytes": 2842,
+          "rpc_drained": 1,
+          "rpc_tail": {
+            "open_to_verification_sum_ns": 49510917,
+            "p99_and_slower_count": 25,
+            "p99_ns": 2875250,
+            "submit_to_open_sum_ns": 31060623,
+            "verified_samples": 2469
+          },
+          "rpc_verified": 2468
+        }
+      }
+    },
+    {
+      "comparison": {
+        "isolated": {
+          "bulk_throughput_ratio": 0.9817200532697834,
+          "p99_regression_percent": -14.829610859728504
+        },
+        "prefetch": {
+          "bulk_throughput_ratio": 0.9824349898366861,
+          "p99_regression_percent": -10.787330316742082
+        }
+      },
+      "mode": "h2",
+      "order": [
+        "isolated",
+        "prefetch",
+        "shared"
+      ],
+      "repeat": 4,
+      "windows": {
+        "isolated": {
+          "bulk_bytes_per_second": 573693952.0,
+          "bulk_drained": 8,
+          "bulk_verified": 70031,
+          "overlapped_operations": 10490,
+          "peak_charged_bytes": 72736,
+          "rpc_drained": 1,
+          "rpc_tail": {
+            "open_to_verification_sum_ns": 65850622,
+            "p99_and_slower_count": 105,
+            "p99_ns": 588208,
+            "submit_to_open_sum_ns": 756169,
+            "verified_samples": 10491
+          },
+          "rpc_verified": 10490
+        },
+        "prefetch": {
+          "bulk_bytes_per_second": 574111744.0,
+          "bulk_drained": 8,
+          "bulk_verified": 70082,
+          "overlapped_operations": 10063,
+          "peak_charged_bytes": 525488,
+          "rpc_drained": 1,
+          "rpc_tail": {
+            "open_to_verification_sum_ns": 67060501,
+            "p99_and_slower_count": 101,
+            "p99_ns": 616125,
+            "submit_to_open_sum_ns": 505835,
+            "verified_samples": 10064
+          },
+          "rpc_verified": 10063
+        },
+        "shared": {
+          "bulk_bytes_per_second": 584376320.0,
+          "bulk_drained": 8,
+          "bulk_verified": 71335,
+          "overlapped_operations": 9221,
+          "peak_charged_bytes": 72736,
+          "rpc_drained": 1,
+          "rpc_tail": {
+            "open_to_verification_sum_ns": 53548333,
+            "p99_and_slower_count": 93,
+            "p99_ns": 690625,
+            "submit_to_open_sum_ns": 17233828,
+            "verified_samples": 9222
+          },
+          "rpc_verified": 9221
+        }
+      }
+    },
+    {
+      "comparison": {
+        "isolated": {
+          "bulk_throughput_ratio": 0.9788141558039359,
+          "p99_regression_percent": -13.984060042057322
+        },
+        "prefetch": {
+          "bulk_throughput_ratio": 0.9865283369464231,
+          "p99_regression_percent": -10.916169995236602
+        }
+      },
+      "mode": "h2",
+      "order": [
+        "prefetch",
+        "shared",
+        "isolated"
+      ],
+      "repeat": 5,
+      "windows": {
+        "isolated": {
+          "bulk_bytes_per_second": 569614336.0,
+          "bulk_drained": 8,
+          "bulk_verified": 69533,
+          "overlapped_operations": 10401,
+          "peak_charged_bytes": 72736,
+          "rpc_drained": 1,
+          "rpc_tail": {
+            "open_to_verification_sum_ns": 67148080,
+            "p99_and_slower_count": 105,
+            "p99_ns": 592292,
+            "submit_to_open_sum_ns": 621373,
+            "verified_samples": 10402
+          },
+          "rpc_verified": 10401
+        },
+        "prefetch": {
+          "bulk_bytes_per_second": 574103552.0,
+          "bulk_drained": 8,
+          "bulk_verified": 70081,
+          "overlapped_operations": 10014,
+          "peak_charged_bytes": 525488,
+          "rpc_drained": 1,
+          "rpc_tail": {
+            "open_to_verification_sum_ns": 66857411,
+            "p99_and_slower_count": 101,
+            "p99_ns": 613417,
+            "submit_to_open_sum_ns": 591628,
+            "verified_samples": 10015
+          },
+          "rpc_verified": 10014
+        },
+        "shared": {
+          "bulk_bytes_per_second": 581943296.0,
+          "bulk_drained": 8,
+          "bulk_verified": 71038,
+          "overlapped_operations": 9256,
+          "peak_charged_bytes": 72736,
+          "rpc_drained": 1,
+          "rpc_tail": {
+            "open_to_verification_sum_ns": 52415130,
+            "p99_and_slower_count": 93,
+            "p99_ns": 688584,
+            "submit_to_open_sum_ns": 16773330,
+            "verified_samples": 9257
+          },
+          "rpc_verified": 9256
+        }
+      }
+    },
+    {
+      "comparison": {
+        "isolated": {
+          "bulk_throughput_ratio": 1.0089280571395658,
+          "p99_regression_percent": -11.645511140858433
+        },
+        "prefetch": {
+          "bulk_throughput_ratio": 0.9758654455388515,
+          "p99_regression_percent": -7.856715964191663
+        }
+      },
+      "mode": "h3",
+      "order": [
+        "prefetch",
+        "shared",
+        "isolated"
+      ],
+      "repeat": 5,
+      "windows": {
+        "isolated": {
+          "bulk_bytes_per_second": 143491072.0,
+          "bulk_drained": 8,
+          "bulk_verified": 17516,
+          "overlapped_operations": 2893,
+          "peak_charged_bytes": 2842,
+          "rpc_drained": 1,
+          "rpc_tail": {
+            "open_to_verification_sum_ns": 59704623,
+            "p99_and_slower_count": 29,
+            "p99_ns": 2650708,
+            "submit_to_open_sum_ns": 24016336,
+            "verified_samples": 2894
+          },
+          "rpc_verified": 2893
+        },
+        "prefetch": {
+          "bulk_bytes_per_second": 138788864.0,
+          "bulk_drained": 8,
+          "bulk_verified": 16942,
+          "overlapped_operations": 2803,
+          "peak_charged_bytes": 490116,
+          "rpc_drained": 1,
+          "rpc_tail": {
+            "open_to_verification_sum_ns": 60363250,
+            "p99_and_slower_count": 29,
+            "p99_ns": 2764375,
+            "submit_to_open_sum_ns": 27627960,
+            "verified_samples": 2804
+          },
+          "rpc_verified": 2803
+        },
+        "shared": {
+          "bulk_bytes_per_second": 142221312.0,
+          "bulk_drained": 8,
+          "bulk_verified": 17361,
+          "overlapped_operations": 2395,
+          "peak_charged_bytes": 2844,
+          "rpc_drained": 1,
+          "rpc_tail": {
+            "open_to_verification_sum_ns": 51946871,
+            "p99_and_slower_count": 24,
+            "p99_ns": 3000083,
+            "submit_to_open_sum_ns": 27844834,
+            "verified_samples": 2396
+          },
+          "rpc_verified": 2395
+        }
+      }
+    },
+    {
+      "comparison": {
+        "isolated": {
+          "bulk_throughput_ratio": 0.9795637987291774,
+          "p99_regression_percent": -9.909473996131757
+        },
+        "prefetch": {
+          "bulk_throughput_ratio": 0.9833419199725227,
+          "p99_regression_percent": -13.890242225802451
+        }
+      },
+      "mode": "h3",
+      "order": [
+        "prefetch",
+        "isolated",
+        "shared"
+      ],
+      "repeat": 6,
+      "windows": {
+        "isolated": {
+          "bulk_bytes_per_second": 140181504.0,
+          "bulk_drained": 8,
+          "bulk_verified": 17112,
+          "overlapped_operations": 2848,
+          "peak_charged_bytes": 2844,
+          "rpc_drained": 1,
+          "rpc_tail": {
+            "open_to_verification_sum_ns": 60027622,
+            "p99_and_slower_count": 29,
+            "p99_ns": 2699750,
+            "submit_to_open_sum_ns": 24732584,
+            "verified_samples": 2849
+          },
+          "rpc_verified": 2848
+        },
+        "prefetch": {
+          "bulk_bytes_per_second": 140722176.0,
+          "bulk_drained": 8,
+          "bulk_verified": 17178,
+          "overlapped_operations": 2845,
+          "peak_charged_bytes": 492772,
+          "rpc_drained": 1,
+          "rpc_tail": {
+            "open_to_verification_sum_ns": 54941167,
+            "p99_and_slower_count": 29,
+            "p99_ns": 2580458,
+            "submit_to_open_sum_ns": 29838332,
+            "verified_samples": 2846
+          },
+          "rpc_verified": 2845
+        },
+        "shared": {
+          "bulk_bytes_per_second": 143106048.0,
+          "bulk_drained": 8,
+          "bulk_verified": 17469,
+          "overlapped_operations": 2402,
+          "peak_charged_bytes": 2842,
+          "rpc_drained": 1,
+          "rpc_tail": {
+            "open_to_verification_sum_ns": 46422245,
+            "p99_and_slower_count": 25,
+            "p99_ns": 2996708,
+            "submit_to_open_sum_ns": 35493792,
+            "verified_samples": 2403
+          },
+          "rpc_verified": 2402
+        }
+      }
+    },
+    {
+      "comparison": {
+        "isolated": {
+          "bulk_throughput_ratio": 0.9804413239719157,
+          "p99_regression_percent": -13.77112456430013
+        },
+        "prefetch": {
+          "bulk_throughput_ratio": 0.9738939039340243,
+          "p99_regression_percent": -9.276536415336633
+        }
+      },
+      "mode": "h2",
+      "order": [
+        "prefetch",
+        "isolated",
+        "shared"
+      ],
+      "repeat": 6,
+      "windows": {
+        "isolated": {
+          "bulk_bytes_per_second": 576552960.0,
+          "bulk_drained": 8,
+          "bulk_verified": 70380,
+          "overlapped_operations": 10524,
+          "peak_charged_bytes": 72736,
+          "rpc_drained": 1,
+          "rpc_tail": {
+            "open_to_verification_sum_ns": 67132289,
+            "p99_and_slower_count": 106,
+            "p99_ns": 587542,
+            "submit_to_open_sum_ns": 606460,
+            "verified_samples": 10525
+          },
+          "rpc_verified": 10524
+        },
+        "prefetch": {
+          "bulk_bytes_per_second": 572702720.0,
+          "bulk_drained": 8,
+          "bulk_verified": 69910,
+          "overlapped_operations": 10057,
+          "peak_charged_bytes": 525488,
+          "rpc_drained": 1,
+          "rpc_tail": {
+            "open_to_verification_sum_ns": 66981375,
+            "p99_and_slower_count": 101,
+            "p99_ns": 618167,
+            "submit_to_open_sum_ns": 542463,
+            "verified_samples": 10058
+          },
+          "rpc_verified": 10057
+        },
+        "shared": {
+          "bulk_bytes_per_second": 588054528.0,
+          "bulk_drained": 8,
+          "bulk_verified": 71784,
+          "overlapped_operations": 9291,
+          "peak_charged_bytes": 72736,
+          "rpc_drained": 1,
+          "rpc_tail": {
+            "open_to_verification_sum_ns": 52802915,
+            "p99_and_slower_count": 93,
+            "p99_ns": 681375,
+            "submit_to_open_sum_ns": 15109123,
+            "verified_samples": 9292
+          },
+          "rpc_verified": 9291
+        }
+      }
+    }
+  ],
+  "runtime_end_utc": "2027-01-01T20:25:52Z",
+  "runtime_exit_code": 0,
+  "runtime_start_utc": "2027-01-01T20:23:23Z",
+  "scope": "Original unpaused mixed download with isolated prefetch off and on",
+  "settings": {
+    "bulk_bytes": 32768,
+    "bulk_offered_workers": 8,
+    "bulk_slots": 7,
+    "connection_receive_window": 8388608,
+    "connections": 1,
+    "duration_s": 4,
+    "max_p99_regression_percent": 10,
+    "min_bulk_throughput_ratio": 0.95,
+    "min_samples": 100,
+    "prefetch_chunks": 32,
+    "queue_slots": 64,
+    "rpc_callers": 1,
+    "rpc_in": 256,
+    "rpc_out": 1024,
+    "rpc_slots": 1,
+    "runtime_workers": 2,
+    "seed": 741,
+    "streams": 8,
+    "toolchain": "rustc-1.100.1",
+    "warm_ms": 0
+  },
+  "source_revision": "37df13ee9b6efdaacbdc2d7806f195b8d9aa2d9d",
+  "summary": {
+    "h2": {
+      "isolated": {
+        "median_bulk_throughput_ratio": 0.9796277398879258,
+        "median_p99_regression_percent": -13.981716975961827,
+        "p99_limits_passed": 6,
+        "peak_charged_bytes": 72736,
+        "rpc_tail_phase_mean_ns_median_window": {
+          "open_to_verification_sum_ns": 638509.4411500449,
+          "submit_to_open_sum_ns": 5928.180952380952
+        },
+        "throughput_floors_passed": 6
+      },
+      "prefetch": {
+        "median_bulk_throughput_ratio": 0.9795835590280263,
+        "median_p99_regression_percent": -10.82479625858867,
+        "p99_limits_passed": 6,
+        "peak_charged_bytes": 525488,
+        "rpc_tail_phase_mean_ns_median_window": {
+          "open_to_verification_sum_ns": 662568.2475247525,
+          "submit_to_open_sum_ns": 5231.440594059406
+        },
+        "throughput_floors_passed": 6
+      },
+      "shared": {
+        "peak_charged_bytes": 72736,
+        "rpc_tail_phase_mean_ns_median_window": {
+          "open_to_verification_sum_ns": 579177.5187600092,
+          "submit_to_open_sum_ns": 162397.4185541066
+        }
+      }
+    },
+    "h3": {
+      "isolated": {
+        "median_bulk_throughput_ratio": 0.9862766272072789,
+        "median_p99_regression_percent": -10.737384765791402,
+        "p99_limits_passed": 6,
+        "peak_charged_bytes": 2844,
+        "rpc_tail_phase_mean_ns_median_window": {
+          "open_to_verification_sum_ns": 2076205.5,
+          "submit_to_open_sum_ns": 907582.3263546798
+        },
+        "throughput_floors_passed": 6
+      },
+      "prefetch": {
+        "median_bulk_throughput_ratio": 0.9743961026497335,
+        "median_p99_regression_percent": -8.10427705438796,
+        "p99_limits_passed": 6,
+        "peak_charged_bytes": 492772,
+        "rpc_tail_phase_mean_ns_median_window": {
+          "open_to_verification_sum_ns": 2044427.7167487685,
+          "submit_to_open_sum_ns": 990798.1379310344
+        },
+        "throughput_floors_passed": 6
+      },
+      "shared": {
+        "peak_charged_bytes": 2844,
+        "rpc_tail_phase_mean_ns_median_window": {
+          "open_to_verification_sum_ns": 1991604.18,
+          "submit_to_open_sum_ns": 1302509.1600000001
+        }
+      }
+    }
+  },
+  "verification": {
+    "loopback_python_tests": 9,
+    "mixed_load_python_tests": 30,
+    "rust_format": "passed",
+    "socketless_example_tests": 26,
+    "strict_focused_clippy": "passed"
+  },
+  "verified_totals": {
+    "bulk_drained": 288,
+    "bulk_verified": 1580083,
+    "rpc_drained": 36,
+    "rpc_verified": 227514
+  }
+}
