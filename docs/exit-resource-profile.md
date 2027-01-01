@@ -26,25 +26,20 @@ python3 -IB scripts/exit_resource_profile.py --probe capsule /path/to/old/capsul
 
 ## Current authenticated resource status
 
-The [latest scored release](#production-source-release-versus-clean-baseline)
-compares ordinary `fb2fc37fb` against clean `1b1c6975b` on a physical Mac,
+The [latest scored release](#published-tcp-and-redis-release-versus-clean-baseline)
+compares ordinary `0e7cb2e70` against clean `1b1c6975b` on a physical Mac,
 with one worker per server. Each workload uses 512 verified exchanges per
 stream. The fivefold checker passes zero of eight criteria.
 
 | Workload | Instructions | Context switches | Live open heap | Touched stack |
 | --- | ---: | ---: | ---: | ---: |
-| 32 streams × 16 KiB | 1.19× | 2.08× | 2.96× | 2.27× |
-| 64 streams × 1 KiB | 1.19× | 1.15× | 2.39× | 2.27× |
+| 32 streams × 16 KiB | 1.22× | 2.84× | 2.87× | 2.27× |
+| 64 streams × 1 KiB | 1.18× | 1.05× | 2.34× | 2.27× |
 
-The [combined experiment](#combine-the-scheduler-tls-stack-and-allocation-experiments)
-lowered median open heap by 98,208 and 196,960 bytes relative to the
-published release and lowered the independent touched-stack estimate by
-32 KiB for both workloads. The [balanced counter rerun](#repeat-the-combined-counter-comparison-in-all-run-orders)
-still measured more small-workload instructions and more median bulk
-switches. A later [authenticated startup probe](#recheck-standard-memory-tools-on-authenticated-servers)
-recovered both standard tools on the pinned servers. The current
-main branch also includes a [TCP peer context change](mesh-mixed-load.md);
-the official release score still refers to the measured `fb2fc37fb` source.
+The separate [hybrid experiment score](#run-the-four-metric-checker-on-the-hybrid-release)
+measured 3.11× and 2.59× reductions in open heap and 2.62× in touched
+stack against its clean control. Both scores use the same frozen workload
+geometry and standard memory tools.
 
 ## CONNECT response reader
 
@@ -7205,3 +7200,29 @@ the measurements fall short of the fivefold requirement.
 
 [Paired samples](evidence/mesh/combined-resource-experiment/fivefold-paired.csv)
 [Host and binary pins](evidence/mesh/combined-resource-experiment/fivefold-host.txt)
+
+### Published TCP and Redis release versus clean baseline
+
+The [paired Mac release](evidence/mesh/published-resource-0e7cb2e70/paired.csv)
+uses clean `1b1c6975b` and ordinary `0e7cb2e70`, with identical pinned
+MCP fixture binaries and default TLS and runtime settings. The
+candidate includes the published TCP peer request context, bounded
+additive peer joins, prepared Redis scripts, and read-scratch
+recycling. Its crate sources, vendor tree and workspace manifests
+matched the head of `origin/main` at publication. All 16 arms
+verified 393,216 exchanges with zero warm-up rechecks.
+
+| Workload | Instructions/exchange | Switches/exchange | Open heap bytes | Touched stack KiB | Exchanges/s | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 × 16 KiB | 783,079 → 643,457 | 2.124 → 0.747 | 6,033,312 → 2,105,664 | 544 → 240 | 2,260 → 16,629 | 82.280 → 2.718 |
+| 64 × 1 KiB | 210,781 → 178,468 | 1.057 → 1.003 | 6,143,272 → 2,629,776 | 544 → 240 | 26,597 → 26,310 | 2.185 → 2.383 |
+
+Instructions, heap and stack fell in all four pairs at each size.
+Switches fell in three of four pairs per size. Median ready heap
+was 1,355,120 bytes at both sizes in the published arm. The
+[fivefold checker](evidence/mesh/published-resource-0e7cb2e70/fivefold.txt)
+passed zero of eight criteria. Its remaining reductions are about
+76% in instructions, 43–79% in switches, 43–53% in open heap and
+55% in touched stack. Reproduce using the standard four-pair runner
+and both pinned binary sets.
+[Host and executable pins](evidence/mesh/published-resource-0e7cb2e70/host.txt)
