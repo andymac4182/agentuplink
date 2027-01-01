@@ -6112,3 +6112,33 @@ of 33.6 and 46.2 KiB. The [checker output](evidence/mesh/lazy-tracing-shards/com
 shows instructions within 0.15% and small-message switches 1.20%
 higher. Large-message p99 rose 5.2%. Touched stack held at 240 KiB.
 The dependency patch remains experimental.
+
+### Vary the relay I/O event capacity independently
+
+The [relay-only patch](experiments/relay-only-io-events.patch) exposes
+the existing current-thread event capacity to the experiment runner.
+The [16 paired release arms](evidence/mesh/relay-io-capacity/paired.csv)
+use the same `659195877` relay executable, pinned exit and MCP fixture
+for both arms. The control uses 1,024 events. The candidate uses 256
+for the relay and the same default for the exit. All 393,216 exchanges
+verified with zero warm-up rechecks. The
+[host record](evidence/mesh/relay-io-capacity/host.txt) includes the
+binary hashes and the positive process-counter preflight.
+
+| Workload | Instructions/exchange | Switches/exchange | Open heap KiB | Touched stack KiB | Exchanges/s | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 × 16 KiB | 644,522 → 643,333 | 0.757 → 0.722 | 1,992.2 → 1,965.9 | 240 → 240 | 16,765 → 17,163 | 2.146 → 1.854 |
+| 64 × 1 KiB | 178,457 → 178,876 | 0.946 → 0.986 | 2,509.6 → 2,484.5 | 240 → 240 | 29,134 → 28,322 | 2.063 → 2.132 |
+
+Median authenticated-ready heap fell 24 KiB at both sizes. Median
+open heap fell 26.3 and 25.2 KiB. The
+[checker output](evidence/mesh/relay-io-capacity/comparison.txt)
+shows 4.59% fewer bulk switches and 4.18% more small-message switches.
+Small-message throughput fell 2.79% and touched stack held at
+240 KiB. The 256-event relay setting remains experimental.
+
+Apply the relay-only patch at detached `fb2fc37fb` and build the
+relay through MBX. Pass a directory containing that relay and the
+pinned exit and fixture to the
+[current-thread event runner](experiments/compare-io-event-capacities.py).
+Only the patched relay reads the experiment setting.

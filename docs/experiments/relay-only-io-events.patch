@@ -1,0 +1,26 @@
+diff --git a/crates/tunnel-relay/src/threads.rs b/crates/tunnel-relay/src/threads.rs
+index 09b24730b..3642faf88 100644
+--- a/crates/tunnel-relay/src/threads.rs
++++ b/crates/tunnel-relay/src/threads.rs
+@@ -35,7 +35,20 @@ fn asked(variable: Option<&str>) -> Option<usize> {
+ /// When the system starts no more threads.
+ pub fn runtime(processors: usize) -> io::Result<Runtime> {
+     if processors == 1 {
+-        return Builder::new_current_thread().enable_all().build();
++        let mut builder = Builder::new_current_thread();
++        if let Some(value) = env::var_os("AGENTUPLINK_PROFILE_IO_EVENTS") {
++            let capacity = value
++                .to_str()
++                .and_then(|text| text.parse::<std::num::NonZeroUsize>().ok())
++                .ok_or_else(|| {
++                    std::io::Error::new(
++                        std::io::ErrorKind::InvalidInput,
++                        "AGENTUPLINK_PROFILE_IO_EVENTS must be a positive integer",
++                    )
++                })?;
++            builder.max_io_events_per_tick(capacity.get());
++        }
++        return builder.enable_all().build();
+     }
+     Builder::new_multi_thread()
+         .worker_threads(processors)
