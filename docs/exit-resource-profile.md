@@ -6601,3 +6601,44 @@ The standard scored workload still uses its original hostname.
 [Phase records](evidence/mesh/relay-redis-address-stack/phases.jsonl)
 [Host and executable pins](evidence/mesh/relay-redis-address-stack/host-and-pins.txt)
 [Reproducer](experiments/relay-redis-address-stack.py)
+
+### Independent live heap diagnostics while external tools time out
+
+The [test-only reporter](experiments/process-local-heap/zone-reporter.c)
+reads Darwin's aggregate `malloc_zone_statistics(NULL, &stats)` in
+the profiled process. It starts one additional thread, waits on inherited
+private pipes, and reports live bytes and allocator block counts only at
+the fixture's existing ready, open and closed barriers. It runs in
+explicitly selected owned binaries. The standard resource comparison
+continues to use its external heap and stack tools. The extra thread and
+library affect the process, and these figures describe the instrumented
+arms.
+
+The [synthetic proof](evidence/mesh/process-local-heap/calibration.jsonl)
+held 32 known 64 KiB allocations, checked their data and freed them.
+All four cycles measured exactly 2,097,152 additional live bytes
+while allocated and returned to the original 26,464 live bytes
+after freeing. Reserved bytes remained above their starting value.
+
+The [authenticated driver](experiments/process-local-heap/compare-auth-heap.py)
+uses the normal relay and exit fixture and performs no counter timing.
+In [four smoke trials](evidence/mesh/process-local-heap/authenticated-smoke.jsonl)
+it verified 3,072 exchanges. The same reporter was used in both arms.
+The 32-stream sample measured 1,955,472 versus 1,942,704 live bytes
+with the local upgrade callback boxed. The 64-stream sample measured
+2,383,280 versus 2,417,680. These single samples validate the path
+and do not establish a direction of change at both workload sizes.
+[Host and executable pins](evidence/mesh/process-local-heap/authenticated-smoke-host.txt)
+
+From the repo root, compile the reporter into disposable storage.
+Use the existing MBX reservation and the pinned release binaries.
+
+```sh
+probe_dir=$(mktemp -d)
+probe_src="$PWD/docs/experiments/process-local-heap"
+xcrun clang -std=c11 -O2 -Wall -Wextra -Werror -dynamiclib \
+  "$probe_src/zone-reporter.c" -o "$probe_dir/zone-reporter.dylib"
+mbx reserve --cpus 2 -- python3 -IB "$probe_src/compare-auth-heap.py" \
+  "$PWD" "$probe_dir/zone-reporter.dylib" PINNED_CONTROL PINNED_CANDIDATE \
+  --pairs 1 --rounds 16 --enable-tls-helper
+```
