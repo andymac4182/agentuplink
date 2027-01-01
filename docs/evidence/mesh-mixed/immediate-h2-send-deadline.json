@@ -1,0 +1,202 @@
+{
+  "candidate_binary_sha256": "1f7dc49b0e994712457f35dbffac0ddff874682ef8c57b2e2704b7d6c1ae6768",
+  "candidate_revision": "eec4a57cb010c67aacbab9e2f2b06574289d477d",
+  "completed_at": "2027-01-01T11:35:05Z",
+  "in_window_verified_bulk_operations": 2472416,
+  "log_sha256": "27bb0b0f4d5b07a1e27b6b6db52cb405c0bd50f1993374f2678a100e3061f0a3",
+  "median_isolated_over_shared": {
+    "bulk-down": {
+      "immediate": 0.927300795050497,
+      "prior": 0.9288901488237773
+    },
+    "bulk-up": {
+      "immediate": 0.9456368483819328,
+      "prior": 0.9318247666903556
+    }
+  },
+  "patch_sha256": "f1d9756ba7772525ace38adf07829d5e84b20561b45d332134d5c99a776efa1a",
+  "policy_sha256": "77c66769c99bb97a83f8ccce9646ea39f0835c025c18251b4176d856aa4fc1e0",
+  "prior_binary_sha256": "3da274cb2dd01023d0863a6fce2ce3cccc34484ca6a78614d0bd31cb1f0ff11d",
+  "prior_revision": "552df6041ec4811a1b6d4777a2f98c4e3031cd75",
+  "results": [
+    {
+      "floor": 0.95,
+      "profile": "bulk-up",
+      "rates": {
+        "immediate": {
+          "baseline": 643997696.0,
+          "candidate": 613990400.0
+        },
+        "prior": {
+          "baseline": 655491072.0,
+          "candidate": 595664896.0
+        }
+      },
+      "ratios": {
+        "immediate": 0.9534046531744114,
+        "prior": 0.9087307538492302
+      },
+      "repeat": 1
+    },
+    {
+      "floor": 0.95,
+      "profile": "bulk-down",
+      "rates": {
+        "immediate": {
+          "baseline": 662732800.0,
+          "candidate": 616497152.0
+        },
+        "prior": {
+          "baseline": 659283968.0,
+          "candidate": 612687872.0
+        }
+      },
+      "ratios": {
+        "immediate": 0.9302348578491966,
+        "prior": 0.9293231774748693
+      },
+      "repeat": 1
+    },
+    {
+      "floor": 0.95,
+      "profile": "bulk-up",
+      "rates": {
+        "immediate": {
+          "baseline": 658186240.0,
+          "candidate": 611221504.0
+        },
+        "prior": {
+          "baseline": 653656064.0,
+          "candidate": 609165312.0
+        }
+      },
+      "ratios": {
+        "immediate": 0.9286452174995332,
+        "prior": 0.9319355323841989
+      },
+      "repeat": 2
+    },
+    {
+      "floor": 0.95,
+      "profile": "bulk-down",
+      "rates": {
+        "immediate": {
+          "baseline": 650436608.0,
+          "candidate": 612220928.0
+        },
+        "prior": {
+          "baseline": 656302080.0,
+          "candidate": 613212160.0
+        }
+      },
+      "ratios": {
+        "immediate": 0.9412461114119826,
+        "prior": 0.9343443799538164
+      },
+      "repeat": 2
+    },
+    {
+      "floor": 0.95,
+      "profile": "bulk-up",
+      "rates": {
+        "immediate": {
+          "baseline": 639549440.0,
+          "candidate": 611926016.0
+        },
+        "prior": {
+          "baseline": 655671296.0,
+          "candidate": 613818368.0
+        }
+      },
+      "ratios": {
+        "immediate": 0.9568079928269502,
+        "prior": 0.9361678202853645
+      },
+      "repeat": 3
+    },
+    {
+      "floor": 0.95,
+      "profile": "bulk-down",
+      "rates": {
+        "immediate": {
+          "baseline": 662003712.0,
+          "candidate": 611934208.0
+        },
+        "prior": {
+          "baseline": 660348928.0,
+          "candidate": 613105664.0
+        }
+      },
+      "ratios": {
+        "immediate": 0.9243667322517974,
+        "prior": 0.9284571201726854
+      },
+      "repeat": 3
+    },
+    {
+      "floor": 0.95,
+      "profile": "bulk-up",
+      "rates": {
+        "immediate": {
+          "baseline": 653451264.0,
+          "candidate": 612851712.0
+        },
+        "prior": {
+          "baseline": 657653760.0,
+          "candidate": 612745216.0
+        }
+      },
+      "ratios": {
+        "immediate": 0.9378690435894543,
+        "prior": 0.9317140009965122
+      },
+      "repeat": 4
+    },
+    {
+      "floor": 0.95,
+      "profile": "bulk-down",
+      "rates": {
+        "immediate": {
+          "baseline": 651747328.0,
+          "candidate": 595976192.0
+        },
+        "prior": {
+          "baseline": 661995520.0,
+          "candidate": 614506496.0
+        }
+      },
+      "ratios": {
+        "immediate": 0.914428285926168,
+        "prior": 0.9282638287340675
+      },
+      "repeat": 4
+    }
+  ],
+  "schema_version": 1,
+  "scope": "unpaused H2 bulk throughput screen",
+  "started_at": "2027-01-01T11:32:52Z",
+  "throughput_floors_met": {
+    "immediate": 2,
+    "prior": 0
+  },
+  "validation": {
+    "focused_strict_clippy": "passed",
+    "h2_socket_tests_passed": 9,
+    "in_memory_queue_tests_passed": 4,
+    "socket_test_binary_sha256": "7ecc92d4900425ac82ee60a603b1260d42785c386be02163a54f95f79c8f7331"
+  },
+  "windows_verified": 32,
+  "windows_with_errors": 0,
+  "workload": {
+    "bulk_bytes": 32768,
+    "bulk_prefetch": false,
+    "bulk_slots": 7,
+    "connections": 1,
+    "duration_s": 4,
+    "environment": "physical arm64 macOS, loopback",
+    "offered_bulk_workers": 8,
+    "reserved_cpus": 8,
+    "rpc_slots": 1,
+    "runtime_workers": 2
+  }
+}

@@ -261,6 +261,29 @@ The prior binary cleared two of eight floors and the candidate cleared four.
 The timer change stays experimental. The RPC latency limits and full holdout
 remain open.
 
+
+### Immediate H2 header and FIN sends
+
+The [follow-up patch](experiments/immediate-h2-send-deadline.patch) removes the
+timers around synchronous H2 header and FIN sends. Those calls always resolved
+on their first poll. The deadline overflow check and stream cancellation paths
+remain in place. Apply the patch with `git apply --unidiff-zero` at `552df6041`.
+Nine socket tests, four in-memory queue tests and strict Clippy passed.
+
+The [follow-up screen](evidence/mesh-mixed/immediate-h2-send-deadline.json)
+verified 32 windows with the same workload and original floors. It used the
+lazy-capacity binary as its control. The measured control ratios were lower
+than in the previous screen, so compare each candidate with its same-round
+control.
+
+| H2 workload | Lazy capacity median ratio | Immediate sends median ratio | Original floor |
+| --- | ---: | ---: | ---: |
+| Bulk upload | 93.2% | 94.6% | 95% |
+| Bulk download | 92.9% | 92.7% | 95% |
+
+The candidate cleared two upload floors and missed all four download floors.
+The control missed all eight floors. The full holdout remains open.
+
 ## Eight-stream holdout
 
 The split pool missed **1 of 32 latency limits** and

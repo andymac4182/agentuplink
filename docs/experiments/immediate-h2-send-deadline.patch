@@ -1,0 +1,56 @@
+diff --git a/crates/mesh-transport/src/http2.rs b/crates/mesh-transport/src/http2.rs
+index 2c334af7993608bd740c2cd38e3234819116ab8b..b570360bc1f1f20a47ef24b71e0a5438e5bac8c4 100644
+--- a/crates/mesh-transport/src/http2.rs
++++ b/crates/mesh-transport/src/http2.rs
+@@ -590 +590,2 @@ impl ClientSend {
+-        let deadline = self.limits.stream_deadline()?;
++        // Preserve the deadline overflow check. The h2 call is immediate.
++        let _deadline = self.limits.stream_deadline()?;
+@@ -593,10 +594,3 @@ impl ClientSend {
+-            match timeout_at(deadline, async {
+-                stream
+-                    .send_data(Bytes::new(), true)
+-                    .map_err(|error| classify_h2_error(&error))
+-            })
+-            .await
+-            {
+-                Ok(result) => result,
+-                Err(_) => Err(Error::Timeout),
+-            }
++            stream
++                .send_data(Bytes::new(), true)
++                .map_err(|error| classify_h2_error(&error))
+@@ -827 +821,2 @@ impl ServerSend {
+-        let deadline = self.limits.stream_deadline()?;
++        // Preserve the deadline overflow check. The h2 call is immediate.
++        let _deadline = self.limits.stream_deadline()?;
+@@ -836,8 +831,3 @@ impl ServerSend {
+-            let result = timeout_at(deadline, async {
+-                reply
+-                    .send_response(response, false)
+-                    .map_err(|error| classify_h2_error(&error))
+-            })
+-            .await
+-            .map_err(|_| Error::Timeout)
+-            .and_then(|result| result);
++            let result = reply
++                .send_response(response, false)
++                .map_err(|error| classify_h2_error(&error));
+@@ -928 +918,2 @@ impl ServerSend {
+-        let deadline = self.limits.stream_deadline()?;
++        // Preserve the deadline overflow check. The h2 call is immediate.
++        let _deadline = self.limits.stream_deadline()?;
+@@ -933,10 +924,3 @@ impl ServerSend {
+-            match timeout_at(deadline, async {
+-                stream
+-                    .send_data(Bytes::new(), true)
+-                    .map_err(|error| classify_h2_error(&error))
+-            })
+-            .await
+-            {
+-                Ok(result) => result,
+-                Err(_) => Err(Error::Timeout),
+-            }
++            stream
++                .send_data(Bytes::new(), true)
++                .map_err(|error| classify_h2_error(&error))
