@@ -5,6 +5,25 @@
   "diagnostic_revision": "7ac5b51c71ae92d69f7e12c8e4cfa094b2050481",
   "early_response_stream_terminals": [],
   "exit_status": 0,
+  "follow_up_rotation": {
+    "completed_at": "2027-01-01T03:12:25Z",
+    "concurrent_work": "one low-priority release compile on the shared host",
+    "credit_bytes_held_at_freeze": 983280,
+    "early_response_stream_terminals": [],
+    "exit_status": 0,
+    "peak_device_sockets": 3,
+    "phase_event_counts": {
+      "http_forward_actor_carrier_reset": 2,
+      "http_forward_owner_request_ingress_ended": 2
+    },
+    "phase_event_counts_during_early_response": {},
+    "redis_shutdown_logged": true,
+    "rotations_completed": 9,
+    "scope": "rotation",
+    "started_at": "2027-01-01T03:11:15Z",
+    "suite_log_sha256": "e2f2d1cf1965b15709332e8afaf69efb0fa406f10f2adf3722736002c72772b3",
+    "tests_passed": 1
+  },
   "harness_sha256": "d31704a29bd81546724a3b61c3e6b099e32dac4a369075b01c205356c19f9fd7",
   "peak_device_sockets": 3,
   "phase_event_counts": {
