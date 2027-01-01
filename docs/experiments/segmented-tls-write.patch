@@ -1,0 +1,143 @@
+diff --git a/crates/tunnel-transport/examples/record_cost_segments.rs b/crates/tunnel-transport/examples/record_cost_segments.rs
+new file mode 100644
+index 000000000..cdfe77cc5
+--- /dev/null
++++ b/crates/tunnel-transport/examples/record_cost_segments.rs
+@@ -0,0 +1,137 @@
++//! In-memory TLS 1.3 write cost for a header and an immutable body.
++//! See docs/exit-resource-profile.md for the scope and counter protocol.
++use std::{
++    io::{IoSlice, Read, Write},
++    sync::Arc,
++};
++
++use rustls::{ClientConfig, ClientConnection, Connection, RootCertStore, ServerConnection};
++
++fn endpoint_configs() -> (Arc<ClientConfig>, Arc<rustls::ServerConfig>) {
++    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("key");
++    let cert = rcgen::CertificateParams::new(vec!["localhost".to_owned()])
++        .expect("parameters")
++        .self_signed(&key)
++        .expect("certificate");
++    let config = tunnel_transport::load_consumer_server_config_from_pem(
++        cert.pem().as_bytes(),
++        key.serialize_pem().as_bytes(),
++        None,
++    )
++    .expect("server config");
++    let mut roots = RootCertStore::empty();
++    roots.add(cert.der().clone()).expect("root");
++    let mut client =
++        ClientConfig::builder_with_provider(rustls::crypto::aws_lc_rs::default_provider().into())
++            .with_protocol_versions(&[&rustls::version::TLS13])
++            .expect("TLS 1.3")
++            .with_root_certificates(roots)
++            .with_no_client_auth();
++    client.alpn_protocols = vec![b"http/1.1".to_vec()];
++    (Arc::new(client), config)
++}
++
++fn endpoints() -> (Connection, Connection) {
++    let (client, config) = endpoint_configs();
++    let name = "localhost".try_into().expect("name");
++    (
++        ClientConnection::new(client, name).expect("client").into(),
++        ServerConnection::new(config).expect("server").into(),
++    )
++}
++
++fn transfer(from: &mut Connection, to: &mut Connection, wire: &mut Vec<u8>, mut reply: &mut [u8]) {
++    wire.clear();
++    while from.wants_write() {
++        assert_ne!(from.write_tls(wire).expect("TLS write"), 0);
++    }
++    let mut input = wire.as_slice();
++    while !input.is_empty() {
++        assert_ne!(to.read_tls(&mut input).expect("TLS read"), 0);
++        let ready = to.process_new_packets().expect("process record");
++        let (chunk, rest) = reply.split_at_mut(ready.plaintext_bytes_to_read());
++        to.reader().read_exact(chunk).expect("read body");
++        reply = rest;
++    }
++    assert!(reply.is_empty());
++}
++
++fn main() {
++    let mut args = std::env::args().skip(1);
++    let size: u16 = args.next().expect("bytes").parse().expect("bytes");
++    let rounds: u32 = args.next().expect("rounds").parse().expect("rounds");
++    let segmented = match args.next().as_deref() {
++        Some("staged") => false,
++        Some("vectored") => true,
++        _ => panic!("expected staged or vectored"),
++    };
++    assert!(size >= 126 && rounds > 0 && args.next().is_none());
++    let (mut client, mut server) = endpoints();
++    let mut wire = Vec::new();
++    for _ in 0..16 {
++        transfer(&mut client, &mut server, &mut wire, &mut []);
++        transfer(&mut server, &mut client, &mut wire, &mut []);
++        if !client.wants_write() && !server.wants_write() {
++            break;
++        }
++    }
++    assert!(!client.is_handshaking() && !server.is_handshaking());
++    let suite = client.negotiated_cipher_suite().expect("suite").suite();
++    let [high, low] = size.to_be_bytes();
++    let header = [0x82, 126, high, low];
++    let mut body = vec![0x55; usize::from(size)];
++    let mut staging = Vec::with_capacity(header.len() + body.len());
++    let mut reply = vec![0; header.len() + body.len()];
++    let mut exchange = |seq: u32| {
++        body[..4].copy_from_slice(&seq.to_be_bytes());
++        if segmented {
++            let chunks = [IoSlice::new(&header), IoSlice::new(&body)];
++            let sent = server
++                .writer()
++                .write_vectored(&chunks)
++                .expect("write vectored frame");
++            assert_eq!(sent, reply.len());
++        } else {
++            staging.clear();
++            staging.extend_from_slice(&header);
++            staging.extend_from_slice(&body);
++            server
++                .writer()
++                .write_all(&staging)
++                .expect("write staged frame");
++        }
++        transfer(&mut server, &mut client, &mut wire, &mut reply);
++        assert_eq!(&reply[..header.len()], &header);
++        assert_eq!(&reply[header.len()..], &body);
++        wire.len()
++    };
++    run_sample(suite, rounds, &mut exchange);
++}
++
++fn run_sample(suite: rustls::CipherSuite, rounds: u32, mut exchange: impl FnMut(u32) -> usize) {
++    let mut wire_bytes = 0;
++    for i in 0..16 {
++        wire_bytes = exchange(i);
++    }
++    println!("ready {suite:?} {wire_bytes}");
++    assert_eq!(
++        std::io::stdin()
++            .lines()
++            .next()
++            .expect("start")
++            .expect("line"),
++        "start"
++    );
++    for i in 0..rounds {
++        exchange(i);
++    }
++    println!("verified {rounds}");
++    assert_eq!(
++        std::io::stdin()
++            .lines()
++            .next()
++            .expect("stop")
++            .expect("line"),
++        "stop"
++    );
++}

@@ -1,0 +1,3 @@
+65,536 verified one-way TLS record transfers
+1024 bytes: 11938.72 → 12265.50 instructions, +2.74% change, 0/4 pairs
+16384 bytes: 122695.79 → 120206.30 instructions, -2.03% change, 4/4 pairs

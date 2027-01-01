@@ -1,0 +1,7 @@
+Fri Jan  1 16:17:51 UTC 2027
+15b754322017dea501f0bd1ba55911e4bb7bf5b7
+arm64
+27.0
+{"instructions": 224006624, "mach_calls": 0, "switches": 1, "threads": 1, "unix_calls": 2}
+Fri Jan  1 16:17:52 UTC 2027
+4a28aa675615756fcf66f6dfc403c433195aa61ebf01e3d67c1e38e81090f8cb  record-cost-segments

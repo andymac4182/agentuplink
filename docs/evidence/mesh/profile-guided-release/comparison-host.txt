@@ -1,0 +1,26 @@
+Fri Jan  1 16:17:53 UTC 2027
+fb2fc37fbfa0dfc06ee04a564ad1cbd61d3a9b5d
+arm64
+27.0
+ 2:17  up 58 days, 11:09, 1 user, load averages: 2.77 3.29 3.14
+OpenSSL 3.6.4 25 Aug 2026 (Library: OpenSSL 3.6.4 25 Aug 2026)
+Redis server v=8.10.3 sha=00000000:1 malloc=libc bits=64 build=8322dd68b29d6d09
+{"instructions": 228008378, "mach_calls": 0, "switches": 1, "threads": 1, "unix_calls": 2}
+Fri Jan  1 16:21:41 UTC 2027
+ 2:21  up 58 days, 11:13, 1 user, load averages: 2.92 2.74 2.90
+
+Ordinary release SHA-256
+677b39da710acbf53e55da0b1c6e2cca74aa448a4e6c0f1cf041b07162ed03dd  tunnel-exit-node
+fd4c3ee2704121ccb900972907389f2bf13e5680bec2f71733308e5a6421d81e  tunnel-mcp-fixture
+2164dd2c5e7d6fdec21225a81d8e4aaa81a8ba787cf866d8ba61314956976328  tunnel-relay
+
+Profile-guided release SHA-256
+b91b2ca1748bfb243852ae89c532545bfbcd10ddc93a56257441afee2f052471  tunnel-exit-node
+fd4c3ee2704121ccb900972907389f2bf13e5680bec2f71733308e5a6421d81e  tunnel-mcp-fixture
+6e5dc9292078953742886977d16401f29cf43331b5b0113afd2a84ec4146458d  tunnel-relay
+
+Executable size in bytes
+control tunnel-relay 59546096 bytes
+control tunnel-exit-node 25896192 bytes
+optimized tunnel-relay 55442400 bytes
+optimized tunnel-exit-node 25089952 bytes

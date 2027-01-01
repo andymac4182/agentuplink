@@ -5869,6 +5869,73 @@ python3 -IB docs/experiments/profile-guided-release-merge.py \
 
 Build the two servers again with
 `RUSTFLAGS="-Cprofile-use=$out/training.profdata"` and compare those
-executables against the ordinary release from the same source. The
-matched 32 × 16 KiB and 64 × 1 KiB comparison is pending. The training
-receipt establishes verified traffic and valid compiler profiles.
+executables against the ordinary release from the same source. Both
+scored releases have no LLVM profile counter section.
+
+The [matched Mac comparison](evidence/mesh/profile-guided-release/paired.csv)
+verified 393,216 exchanges across four alternating pairs per
+workload. Both releases used the same pinned MCP fixture. The
+[host record](evidence/mesh/profile-guided-release/comparison-host.txt)
+pins the four scored executables and reports their sizes.
+
+| Workload | Instructions/exchange | Switches/exchange | Open heap KiB | Touched stack KiB | Exchanges/s | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 × 16 KiB | 642,335 → 629,877 | 0.724 → 0.801 | 1,988.4 → 1,993.4 | 240 → 240 | 17,456 → 17,925 | 1.829 → 1.686 |
+| 64 × 1 KiB | 178,738 → 193,144 | 0.950 → 1.123 | 2,504.6 → 2,508.8 | 240 → 240 | 29,119 → 28,822 | 2.072 → 2.130 |
+
+The [checker output](evidence/mesh/profile-guided-release/comparison.txt)
+shows 1.94% fewer median instructions on 16 KiB and 8.06% more on
+1 KiB. Switches rose in all eight pairs. This profile-guided build
+remains experimental.
+
+### Production-source release versus clean baseline
+
+The [fresh physical Mac comparison](evidence/mesh/current-production-resource/paired.csv)
+used the ordinary release compiled from `fb2fc37fb` and clean
+`1b1c6975b`. Both arms used default TLS, one worker per server and
+the same pinned MCP fixture. All 16 arms completed and verified
+393,216 exchanges. The [host record](evidence/mesh/current-production-resource/host.txt)
+pins the binaries and the positive hardware-counter preflight.
+The measured source matched `ccb4c6b21` on the Rust crates, vendored
+dependencies, workspace manifest and lockfile at publication.
+
+| Workload | Instructions/exchange | Switches/exchange | Open heap KiB | Touched stack KiB | Exchanges/s | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 × 16 KiB | 765,482 → 642,992 | 1.549 → 0.743 | 5,891.3 → 1,990.0 | 544 → 240 | 2,260 → 17,112 | 81.462 → 2.025 |
+| 64 × 1 KiB | 211,365 → 177,613 | 1.070 → 0.933 | 6,000.4 → 2,507.5 | 544 → 240 | 26,356 → 28,954 | 2.164 → 2.113 |
+
+Every resource was lower in all eight pairs. The
+[fivefold checker](evidence/mesh/current-production-resource/fivefold.txt)
+passed zero of eight criteria. From this measured release, instructions
+still require a 76% reduction at either size, switches require 58–77%,
+open heap requires 41–52%, and touched stack requires 55%. Run the
+[existing comparison](#checking-the-fivefold-goal) with the two pinned
+binary sets to reproduce the score.
+
+### Staged versus vectored TLS writes in memory
+
+The [probe](experiments/segmented-tls-write.patch) compares a WebSocket
+header and an immutable payload copied into reusable contiguous storage
+with the same byte slices passed directly to Rustls's buffered vectored
+writer. Both modes use a verified synthetic server identity and the
+same negotiated TLS 1.3 suite. Each transfer verifies the header and
+every byte of the received payload. The
+[probe run](evidence/mesh/segmented-tls-write/paired.csv) verified all
+65,536 one-way transfers. Each workload produced the same encrypted
+length in both modes.
+
+| Payload | Staged instructions | Vectored instructions | Change | Lower pairs |
+| --- | ---: | ---: | ---: | ---: |
+| 1 KiB | 11,938.72 | 12,265.50 | +2.74% | 0/4 |
+| 16 KiB | 122,695.79 | 120,206.30 | −2.03% | 4/4 |
+
+The [binary and counter receipt](evidence/mesh/segmented-tls-write/host.txt)
+pins the exact example. This result motivates a large-frame-only
+WebSocket candidate. The probe omits the live adapter, socket
+scheduling and tunnel replay.
+
+Apply the patch to detached `fb2fc37fb` and build
+`cargo build --locked --offline --release -p tunnel-transport --example record_cost_segments`
+through MBX. Run the [paired driver](experiments/compare-segmented-tls-write.py)
+via `mbx reserve --cpus 2 -- python3 -IB` with the repository path and
+the pinned example binary.
