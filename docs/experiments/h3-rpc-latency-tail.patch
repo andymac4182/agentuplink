@@ -1,0 +1,65 @@
+diff --git a/crates/tunnel-transport/examples/mesh_bench/load.rs b/crates/tunnel-transport/examples/mesh_bench/load.rs
+index 84f47dff4..cf517791c 100644
+--- a/crates/tunnel-transport/examples/mesh_bench/load.rs
++++ b/crates/tunnel-transport/examples/mesh_bench/load.rs
+@@ -22 +22 @@ use mesh_test_support::{
+-        MeasurementPlan, MeasurementRecord, compare_matched,
++        MeasurementPlan, MeasurementRecord, OperationOutcome, compare_matched,
+@@ -736,0 +737,40 @@ fn finish_call_measurement(
++/// Attribute the same verified operations used by the native latency p99.
++fn rpc_tail_json(operations: &[LogicalOperation]) -> Result<String, Error> {
++    let mut samples: Vec<(u128, u128)> = operations
++        .iter()
++        .filter(|operation| operation.outcome == OperationOutcome::Verified)
++        .map(|operation| {
++            let total = operation
++                .completed_at
++                .duration_since(operation.submitted_at);
++            let opening = operation
++                .queue_delay
++                .ok_or("verified peer RPC has no opening duration")?;
++            if opening > total {
++                return Err("peer RPC opening exceeds total latency");
++            }
++            Ok((total.as_nanos(), opening.as_nanos()))
++        })
++        .collect::<Result<_, _>>()?;
++    let sample_count = samples.len();
++    if sample_count == 0 {
++        return Err("peer RPC tail diagnostic has no verified samples".into());
++    }
++    let index = (sample_count * 99).div_ceil(100) - 1;
++    let (_, boundary, _) = samples.select_nth_unstable_by_key(index, |sample| sample.0);
++    let boundary_ns = boundary.0;
++    let (mut count, mut opening_ns, mut after_open_ns) = (0, 0, 0);
++    for (total, opening) in samples {
++        if total >= boundary_ns {
++            count += 1;
++            opening_ns += opening;
++            after_open_ns += total - opening;
++        }
++    }
++    Ok(format!(
++        ",\"rpc_tail\":{{\"verified_samples\":{sample_count},\"p99_ns\":{boundary_ns},\
++         \"p99_and_slower_count\":{count},\"submit_to_open_sum_ns\":{opening_ns},\
++         \"open_to_verification_sum_ns\":{after_open_ns}}}"
++    ))
++}
++
+@@ -1265,0 +1306,6 @@ pub(super) async fn run(
++    let rpc_tail_diagnostic = match options.0.get("rpc-tail-diagnostic").map(String::as_str) {
++        None | Some("0") => false,
++        Some("1") if peer_measure.is_some() => true,
++        Some("1") => return Err("--rpc-tail-diagnostic requires --peer-measure 1".into()),
++        Some(_) => return Err("--rpc-tail-diagnostic must be 0 or 1".into()),
++    };
+@@ -1493 +1539 @@ pub(super) async fn run(
+-                    outcome.admission_json = Some(peer_measure::load_queue_json(
++                    let mut fields = peer_measure::load_queue_json(
+@@ -1497 +1543,5 @@ pub(super) async fn run(
+-                    ));
++                    );
++                    if rpc_tail_diagnostic && name == "call" {
++                        fields.push_str(&rpc_tail_json(&operations)?);
++                    }
++                    outcome.admission_json = Some(fields);

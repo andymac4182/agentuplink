@@ -616,6 +616,33 @@ isolated-arm receive scheduling penalty.
 Both probe settings missed all eight original 95% floors. These
 diagnostic windows leave the frozen holdout open.
 
+### Attribute the H3 RPC-only latency tail
+
+Two H3 RPC-only pairs in the older prefetch holdout missed the original
+20% p99 regression limit. The
+[latency tail patch](experiments/h3-rpc-latency-tail.patch) uses existing
+operation timestamps after the workload finishes. It computes the same
+verified-operation p99 as the native report, including calls that finish
+in drain. Among calls at or above that boundary, it sums time from
+submission through stream open and time from open through verified
+response. It adds no per-operation clocks or scheduling hooks. Apply it
+at `4432437b4` and pass `--rpc-tail-diagnostic 1` to the peer client.
+
+The [16 native H3 windows](evidence/mesh-mixed/h3-rpc-latency-tail.json)
+used one connection and one RPC caller with the original stream limits.
+They verified 525,014 operations during measurement and 16 in drain.
+All eight current pairs met the original 20% p99 limit. The isolated-arm
+change ranged from −16.36% to +9.41%.
+
+| Admission | Median RPC p99 | Tail operations | Mean before open, median window | Mean after open, median window |
+| --- | ---: | ---: | ---: | ---: |
+| Shared | 157.60 µs | 2,634 | 4.05 µs | 191.31 µs |
+| Isolated | 157.54 µs | 2,627 | 3.89 µs | 185.62 µs |
+
+Most observed tail time followed stream open. The earlier regressions
+did not recur, so the data cannot assign their cause. The separate
+mixed-download misses and the full frozen holdout remain open.
+
 ## Eight-stream holdout
 
 The split pool missed **1 of 32 latency limits** and
