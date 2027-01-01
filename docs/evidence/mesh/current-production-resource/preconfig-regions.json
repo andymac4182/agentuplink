@@ -1,0 +1,72 @@
+{
+  "binary_sha256": "2164dd2c5e7d6fdec21225a81d8e4aaa81a8ba787cf866d8ba61314956976328",
+  "driver_sha256": "ee93700cad642fcda9482715fb4ca7107b95df7c6ea0043f19044ba65275a8a2",
+  "earlier_attempts_without_samples": [
+    "LLDB inferior launch timed out",
+    "vmmap at FIFO timed out in both modes"
+  ],
+  "page_source": "Darwin libproc PROC_PIDREGIONINFO, VM_MEMORY_STACK regions",
+  "raw_records_agreed_across_runs": true,
+  "reproduced_at": "2027-01-01T18:30:38Z",
+  "samples": [
+    {
+      "page_bytes": 16384,
+      "relay_exit": 1,
+      "repeat": 1,
+      "stack_regions": [
+        {
+          "dirtied_pages": 0,
+          "mapped_bytes": 58736640,
+          "resident_pages": 0,
+          "swapped_out_pages": 0
+        },
+        {
+          "dirtied_pages": 4,
+          "mapped_bytes": 8355840,
+          "resident_pages": 4,
+          "swapped_out_pages": 0
+        }
+      ]
+    },
+    {
+      "page_bytes": 16384,
+      "relay_exit": 1,
+      "repeat": 2,
+      "stack_regions": [
+        {
+          "dirtied_pages": 0,
+          "mapped_bytes": 58736640,
+          "resident_pages": 0,
+          "swapped_out_pages": 0
+        },
+        {
+          "dirtied_pages": 4,
+          "mapped_bytes": 8355840,
+          "resident_pages": 4,
+          "swapped_out_pages": 0
+        }
+      ]
+    },
+    {
+      "page_bytes": 16384,
+      "relay_exit": 1,
+      "repeat": 3,
+      "stack_regions": [
+        {
+          "dirtied_pages": 0,
+          "mapped_bytes": 58736640,
+          "resident_pages": 0,
+          "swapped_out_pages": 0
+        },
+        {
+          "dirtied_pages": 4,
+          "mapped_bytes": 8355840,
+          "resident_pages": 4,
+          "swapped_out_pages": 0
+        }
+      ]
+    }
+  ],
+  "signal": "owned relay waiting for first bytes of synthetic config FIFO",
+  "source_revision": "fb2fc37fbfa0dfc06ee04a564ad1cbd61d3a9b5d"
+}

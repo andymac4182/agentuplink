@@ -6233,6 +6233,22 @@ Touched stack held at 240 KiB in all arms. The separate
 place the relay's stack increase at either verified TLS handshake
 before HTTP serving. The direct upgrade patch remains experimental.
 
+#### Before configuration parsing
+
+At a private empty configuration FIFO, the same pinned relay had four
+resident pages, four dirtied pages and zero swapped-out pages in its
+stack-tagged regions. Each 16 KiB page count agreed in three original
+runs and three standalone reproductions. Each child rejected a
+deliberately malformed configuration before opening listeners or
+connecting to Redis. The [records](evidence/mesh/current-production-resource/preconfig-regions.json)
+supplement the later VM snapshots with Darwin region counters at an
+earlier boundary. The fivefold comparison still uses its original
+snapshot method and limits. The debugger and VM snapshot attempts at
+the FIFO did not return a sample.
+
+Run the [socketless startup diagnostic](experiments/relay-preconfig-regions.py)
+with the pinned `tunnel-relay` executable and its `--sha256` value.
+
 ### Retest the transient TLS helper on current production sources
 
 The [current-source port](experiments/current-transient-tls-handshake.patch)
