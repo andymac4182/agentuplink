@@ -1,0 +1,18 @@
+Fri Jan  1 14:12:10 UTC 2027
+arm64
+27.0
+ 0:12  up 58 days,  9:04, 1 user, load averages: 4.76 4.91 5.03
+OpenSSL 3.6.4 25 Aug 2026 (Library: OpenSSL 3.6.4 25 Aug 2026)
+Redis server v=8.10.3 sha=00000000:1 malloc=libc bits=64 build=8322dd68b29d6d09
+{"instructions": 224140988, "mach_calls": 0, "switches": 1, "threads": 1, "unix_calls": 2}
+Fri Jan  1 14:15:56 UTC 2027
+ 0:15  up 58 days,  9:07, 1 user, load averages: 2.99 3.77 4.48
+
+Both release builds use source 153c96ff1dc623e4d67ebd041325bf0f2b71876e
+Candidate applies docs/experiments/loopback-tls-accept-box.patch to the relay only
+1f0d5362fe431fbcd5fb95fb5e91769a00c4882e89082bbeaf6fc24d9a747aa2  control/tunnel-exit-node
+fd4c3ee2704121ccb900972907389f2bf13e5680bec2f71733308e5a6421d81e  control/tunnel-mcp-fixture
+a80f4f4485b97d67f392d442336f6f3c043b4f32dcf03e845992fd7ce161a6d4  control/tunnel-relay
+1f0d5362fe431fbcd5fb95fb5e91769a00c4882e89082bbeaf6fc24d9a747aa2  candidate/tunnel-exit-node
+fd4c3ee2704121ccb900972907389f2bf13e5680bec2f71733308e5a6421d81e  candidate/tunnel-mcp-fixture
+e8757f0cd48314cd484c0b2aaaec7b57cd37b8bd383125ae50f6ae2572f12eb2  candidate/tunnel-relay

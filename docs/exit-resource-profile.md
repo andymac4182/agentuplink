@@ -5518,6 +5518,37 @@ both arms touching 240 KiB of stack. Exit instruction medians were
 61,257 and 61,386 per exchange. The lookup cleanup is published, and
 the full resource target remains open.
 
+### Box the macOS loopback TLS accept future
+
+The [patch](experiments/loopback-tls-accept-box.patch) applies the existing
+boxed TLS acceptance pattern to the direct macOS loopback consumer branch.
+It polls the same accept operation with the same timeout and cancellation.
+Formatting and the four focused loopback tests passed on `153c96ff1`.
+
+The [ARM64 prologue estimates](evidence/mesh/loopback-tls-accept-box/serve-connection-frame.csv)
+show the direct `serve_connection` frame shrinking from 16,480 to 11,392
+bytes. These estimates cover individual compiler frames. The candidate
+also has a separate 9,024-byte boxed acceptance poll frame. Use the
+release snapshots below for touched stack.
+
+The [16 matched runs](evidence/mesh/loopback-tls-accept-box/paired.csv)
+use `153c96ff1` as the control and vary only the relay. Both arms use
+the same exit and fixture, one worker per process, and four alternating
+pairs per workload. All 393,216 exchanges verified with zero warm-up
+rechecks. The [host and binaries](evidence/mesh/loopback-tls-accept-box/pair-host.txt)
+record the positive process-counter check. The
+[checker output](evidence/mesh/loopback-tls-accept-box/summary.txt)
+shows the paired resource measurements.
+
+| Workload | Instructions/exchange | Switches/exchange | Open heap KiB | Touched stack KiB | Exchanges/s | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 × 16 KiB | 642,828 → 643,201 | 0.721 → 0.728 | 2,002.7 → 2,006.4 | 240 → 240 | 17,151 → 17,156 | 1.698 → 1.881 |
+| 64 × 1 KiB | 178,863 → 178,974 | 0.962 → 0.946 | 2,523.6 → 2,517.8 | 240 → 240 | 28,983 → 28,891 | 2.050 → 2.135 |
+
+Combined touched stack was 240 KiB in every arm. Instructions were within
+0.1% at the medians. Median p99 rose at both workloads. Keep this patch
+as an experiment.
+
 ### Checking the fivefold goal
 
 Before building or reserving a runner for the full comparison, verify

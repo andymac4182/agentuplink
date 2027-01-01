@@ -1,0 +1,12 @@
+--- a/crates/tunnel-transport/src/server.rs
++++ b/crates/tunnel-transport/src/server.rs
+@@ -1450,7 +1450,8 @@
+         && loopback::is_consumer(listener, socket.1)
+     {
+         let stream = loopback::Loopback::new(socket.0);
+-        let Some(tls) = accept_tls(stream, acceptor, &cancel, timeouts, listener).await else {
++        let accepted = Box::pin(accept_tls(stream, acceptor, &cancel, timeouts, listener));
++        let Some(tls) = accepted.await else {
+             return Ok(());
+         };
+         let identity = verified_identity(&tls)?;
