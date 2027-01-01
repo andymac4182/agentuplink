@@ -152,7 +152,10 @@ follower check also observes a shared atomic ticket. The admission proof
 uses a shared ticket and an empty tail, so at most one item can be selected.
 The request projection spells vector literals as `proof_vec!` to match
 the enclosing vector type. Rust uses standard vectors and Kani uses
-checked inline vectors with up to four elements.
+checked inline vectors with up to four elements for request construction.
+The reply distributor and its exact-count check use standard vectors in
+both modes, as in the original optimized delivery projection. This avoids
+expanding every inline slot permutation for each shared sender.
 
 The Kani inventory has 16 harnesses, 45 cover sites and 21 mutations.
 The solver builds with dev optimization level 2. The positive and mutated

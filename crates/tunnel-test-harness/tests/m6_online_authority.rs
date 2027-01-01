@@ -120,12 +120,68 @@ async fn command(binary: &Path, args: &[String]) -> GateResult {
     )
 }
 
-// Keep every assigned port bound while the remaining listeners and proxies
-// are allocated. The CLI accepts addresses, so hand off only at spawn.
+// The CLI binds after exec. A port from bind(0) can become the source of
+// an outgoing Redis or readiness connection during that handoff. Keep the
+// listener reservations, but also exclude the kernel's automatic port pool.
+fn automatic_ports() -> GateResult<std::ops::RangeInclusive<u16>> {
+    #[cfg(target_os = "linux")]
+    {
+        let bounds = fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
+            .map_err(|_| "read Linux automatic port range")?;
+        let mut ports = bounds.split_whitespace().map(str::parse::<u16>);
+        match (ports.next(), ports.next(), ports.next()) {
+            (Some(Ok(first)), Some(Ok(last)), None) if first <= last => Ok(first..=last),
+            _ => Err("invalid Linux automatic port range"),
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Ok(49152..=65535)
+    }
+}
+
+fn listener_candidates(
+    start: u16,
+    automatic: std::ops::RangeInclusive<u16>,
+) -> impl Iterator<Item = u16> {
+    (0..16384)
+        .map(move |offset| 16384 + start.wrapping_add(offset) % 16384)
+        .filter(move |port| !automatic.contains(port))
+        .take(256)
+}
+
+fn reserve_listener<T>(
+    bind: impl Fn(SocketAddr) -> std::io::Result<T>,
+) -> GateResult<(SocketAddr, T)> {
+    // Try occupied alternatives only before publishing the new address.
+    let start = Uuid::new_v4().as_fields().1;
+    for port in listener_candidates(start, automatic_ports()?) {
+        let address = SocketAddr::from(([127, 0, 0, 1], port));
+        match bind(address) {
+            Ok(socket) => return Ok((address, socket)),
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => continue,
+            Err(_) => return Err("bind fixture listener"),
+        }
+    }
+    Err("no available fixture listener outside automatic port range")
+}
+
 fn reserve_tcp() -> GateResult<(SocketAddr, TcpListener)> {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(|_| "reserve fixture TCP port")?;
-    let address = listener.local_addr().map_err(|_| "read fixture TCP port")?;
-    Ok((address, listener))
+    reserve_listener(TcpListener::bind)
+}
+
+#[test]
+fn cli_listeners_exclude_automatic_source_ports() {
+    // Even a non-default Linux range covering the first 4,096 candidates
+    // must leave the full allocation budget outside the automatic pool.
+    let candidates = listener_candidates(0, 16384..=20479).collect::<Vec<_>>();
+    assert_eq!(candidates, (20480..20736).collect::<Vec<_>>());
+    let automatic = automatic_ports().unwrap();
+    let (consumer, _tcp) = reserve_tcp().unwrap();
+    let (peer, _udp) = reserve_listener(UdpSocket::bind).unwrap();
+    assert!(!automatic.contains(&consumer.port()));
+    assert!(!automatic.contains(&peer.port()));
+    assert!(UdpSocket::bind(peer).is_err());
 }
 
 #[test]
@@ -215,13 +271,14 @@ impl Fixture {
         let pki = FixturePki::new().map_err(|_| "fixture PKI")?;
         let deployment = format!("authority-deployment-{}", Uuid::new_v4().simple());
         let incarnation = "authority-incarnation-a".to_owned();
-        let mut cluster = ClusterFixture::with_deployment(&pki, &deployment, &incarnation)
+        let cluster = ClusterFixture::with_deployment(&pki, &deployment, &incarnation)
             .map_err(|_| "three relay fixture")?;
-        let peer_ports: Vec<_> = cluster
+        let peers = cluster
             .nodes
             .iter()
-            .map(|node| node.addresses.udp.port())
-            .collect();
+            .map(|_| reserve_listener(UdpSocket::bind))
+            .collect::<GateResult<Vec<_>>>()?;
+        let peer_ports: Vec<_> = peers.iter().map(|(peer, _)| peer.port()).collect();
         let state = files.state_path().map_err(|_| "authority state path")?;
         let signing = state.with_file_name("membership-signing.der");
         let trust = state.with_file_name("membership-trust.json");
@@ -265,12 +322,12 @@ impl Fixture {
         .map_err(|_| "emitted publisher trust")?;
         let now = Utc::now();
         let mut nodes = Vec::new();
-        for node in &cluster.nodes {
+        for (node, (peer, _)) in cluster.nodes.iter().zip(&peers) {
             let spki = node
                 .peer_spki_fingerprint()
                 .map_err(|_| "relay peer SPKI")?;
             nodes.push(json!({
-                "node_id": node.node_id, "peer_endpoint": node.addresses.udp.to_string(), "server_name": "localhost",
+                "node_id": node.node_id, "peer_endpoint": peer.to_string(), "server_name": "localhost",
                 "keys": [{"key_id": format!("{}-key", node.node_id), "spki_sha256": spki,
                     "not_before": now - chrono::Duration::minutes(1), "expires_at": now + chrono::Duration::hours(1), "revoked": false}],
                 "checkpoint_client_spkis": [spki],
@@ -375,7 +432,7 @@ impl Fixture {
             .write("relay-server.key", server.private_key_pem.as_bytes())
             .map_err(|_| "relay private key")?;
         let mut relays = Vec::new();
-        for node in &mut cluster.nodes {
+        for (node, (peer, peer_socket)) in cluster.nodes.iter().zip(peers) {
             let peer_cert = files
                 .write(
                     &format!("{}-peer.pem", node.node_id),
@@ -389,27 +446,22 @@ impl Fixture {
                 )
                 .map_err(|_| "peer key file")?;
             let relay_state = state.with_file_name(format!("{}-versions.json", node.node_id));
-            let consumer = node.addresses.tcp;
+            let (consumer, consumer_listener) = reserve_tcp()?;
             let (device, device_listener) = reserve_tcp()?;
             let config = ProcessConfigFixture {
-                consumer_bind: consumer, device_bind: device, peer_bind: node.addresses.udp,
+                consumer_bind: consumer, device_bind: device, peer_bind: peer,
                 redis_url: &relay_redis, namespace, deployment_id: &deployment, deployment_incarnation: &incarnation,
                 oidc: &oidc, oidc_jwks_path: &jwks, server_chain_path: &server_cert, server_key_path: &server_key,
                 server_ca_path: &ca, device_ca_path: &device_ca, peer_chain_path: &peer_cert, peer_key_path: &peer_key,
                 peer_ca_path: &peer_ca, signer_trust_path: &trust, state_path: &relay_state,
                 checkpoint_endpoint: &endpoint, node_id: &node.node_id,
             }.render().replace("[cluster.endpoint_policy]", &format!("checkpoint_authority_client_cert_chain = {}\ncheckpoint_authority_client_private_key = {}\n\n[cluster.endpoint_policy]", toml_path(&peer_cert), toml_path(&peer_key)))
-                .replace(&format!("allowed_ports = [{}]", node.addresses.udp.port()), &format!("allowed_ports = [{ports}]"));
+                .replace(&format!("allowed_ports = [{}]", peer.port()), &format!("allowed_ports = [{ports}]"));
             let config = files
                 .write(&format!("{}.toml", node.node_id), config.as_bytes())
                 .map_err(|_| "relay config file")?;
             relays.push(Relay {
-                reservations: Some((
-                    node.take_tcp_listener()
-                        .map_err(|_| "consumer reservation")?,
-                    device_listener,
-                    node.take_udp_socket().map_err(|_| "peer reservation")?,
-                )),
+                reservations: Some((consumer_listener, device_listener, peer_socket)),
                 node_id: node.node_id.clone(),
                 config,
                 version_state: relay_state,

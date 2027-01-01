@@ -92,7 +92,7 @@ fn reply_pair() {
     let b = Rc::default();
     let x: u8 = kani::any();
     let y: u8 = kani::any();
-    let replies = proof_vec![
+    let replies = std::vec![
         oneshot::Sender {
             closed: gone_a,
             slot: Some(Rc::clone(&a)),
@@ -102,7 +102,7 @@ fn reply_pair() {
             slot: Some(Rc::clone(&b)),
         },
     ];
-    assert!(distribute(replies, Ok(proof_vec![x, y])));
+    assert!(distribute(replies, Ok(std::vec![x, y])));
     assert!(
         a.take() == (!gone_a).then_some(Ok(x)) && b.take() == (!gone_b).then_some(Ok(y)),
         "reply moved to another owner"
@@ -330,7 +330,7 @@ fn reply_three() {
     let [x, y, z]: [u8; 3] = kani::any();
     let closed: bool = kani::any();
     let [a, b, c] = [Rc::default(), Rc::default(), Rc::default()];
-    let replies = proof_vec![
+    let replies = std::vec![
         oneshot::Sender {
             closed: false,
             slot: Some(Rc::clone(&a)),
@@ -344,7 +344,7 @@ fn reply_three() {
             slot: Some(Rc::clone(&c)),
         },
     ];
-    assert!(distribute(replies, Ok(proof_vec![x, y, z])));
+    assert!(distribute(replies, Ok(std::vec![x, y, z])));
     let exact = a.take() == Some(Ok(x))
         && b.take() == (!closed).then_some(Ok(y))
         && c.take() == Some(Ok(z));

@@ -201,6 +201,18 @@ def excerpts(src, item, checks_counts, bounded_scan):
                     "                 results: RedisResult<Vec<G>>) -> bool {",
                     span("    match results {", "/// The values of each piece of work.")]
 
+    if not delivery or not delivery[0].startswith("fn distribute<G>("):
+        raise SystemExit("Ambiguous reply distributor extraction")
+    delivery[0] = delivery[0].replace("fn distribute<G>(", "pub(super) fn distribute<G>(", 1)
+    request_exact_count = None
+    delivery_exports = "use reply_delivery::distribute;"
+    delivery_imports = "use super::{closed, lane_lost, oneshot, RedisResult};"
+    if checks_counts:
+        if len(delivery) != 2 or not delivery[1].startswith("fn exact_count<T>("):
+            raise SystemExit("Ambiguous exact reply-count extraction")
+        request_exact_count = delivery[1]
+        delivery_imports = "use super::{closed, lane_lost, oneshot, redis, RedisResult};"
+
     return "\n".join([
         "#[cfg(test)]",
         f"const CHECKS_COUNTS: bool = {str(checks_counts).lower()};",
@@ -228,7 +240,13 @@ def excerpts(src, item, checks_counts, bounded_scan):
         span("    let (work, replies):", "    let results = tokio::select!"),
         "    distribute(replies, request(connection, work).await)",
         "}",
+        "mod reply_delivery {",
+        f"    {delivery_imports}",
+        "    use std::vec::Vec;",
         *delivery,
+        "}",
+        delivery_exports,
+        request_exact_count or "",
         item(src, "async fn request(").replace("vec![", "proof_vec!["),
     ]) + "\n"
 
