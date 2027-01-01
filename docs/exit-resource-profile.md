@@ -4347,14 +4347,35 @@ in every small-message pair. In the marginal process medians,
 relay instructions fell from 413,037 to 399,593 per large exchange
 and exit instructions from 231,472 to 214,187. Large-message exit
 heap rose from 701 to 798 KiB, and small-message exit heap from
-798 to 858 KiB. The measured control remains the production
-default pending a relay-only comparison.
+798 to 858 KiB. A relay-only comparison follows.
 
 Build the control and patched releases through MBX with `--locked`
 from the named source, pin the same fixture in both directories,
 and run the standard [paired profiler](../scripts/auth_resource_pair.py).
 To isolate the relay, hold the published exit binary fixed and
 vary only the relay.
+
+#### Relay-only 64 KiB batch target
+
+The [16 paired relay-only trials](carrier-ready-batches-64k-relay-samples.csv)
+keep the `2e0aef37d` exit and fixture identical in both arms. The
+candidate uses the previously measured 64 KiB relay without a
+rebuild. Its [host record](carrier-ready-batches-64k-relay-host.txt)
+pins both relay digests and the shared exit and fixture. Four pairs
+per workload verified 393,216 exchanges on the physical Mac at one
+worker per process.
+
+| Workload | Instructions/exchange | Switches/exchange | Open heap KiB | Touched stack KiB | Exchanges/s | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 × 16 KiB | 644,712 → 629,462 | 0.762 → 0.772 | 2,095.0 → 2,099.7 | 240 → 240 | 17,262 → 17,461 | 2.02 → 1.99 |
+| 64 × 1 KiB | 179,856 → 177,946 | 0.991 → 0.943 | 2,617.2 → 2,627.8 | 240 → 240 | 28,639 → 28,847 | 2.16 → 2.31 |
+
+Instructions fell in all four pairs for both workloads. Switches
+fell in two of four pairs on each workload. Median open heap rose
+about 5 KiB and 11 KiB at 32 and 64 streams. The small-message
+p99 rose 7.0% and was higher in three of four pairs. The relay-only
+candidate remains experimental, and the production batch target
+stays at 16 KiB.
 
 ### Checking the fivefold goal
 
