@@ -4273,9 +4273,13 @@ PYTHONPATH=scripts mbx reserve --cpus 2 -- python3 -B \
   docs/experiments/compare-authenticated-admission.py BASE_BINARIES CANDIDATE_BINARIES
 ```
 
-The paired evidence supports qualifying the candidate. Workspace
-and live recovery acceptance are still pending at this measurement
-revision.
+The integration at `6bd0046dff` passed workspace formatting,
+strict locked Clippy, and 7,242 workspace tests across 306 suites
+with 479 ignored. The same revision passed all 92 registered M7
+gates on the physical Mac, including Redis Cluster, Redis restart,
+signed recovery, and the diagnostics captures. M1 authenticated echo
+also passed. M1 durability and the M2 acceptance campaign are
+running on the same revision.
 
 ### Checking the fivefold goal
 
