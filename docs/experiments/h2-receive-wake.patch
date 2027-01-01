@@ -1,0 +1,638 @@
+diff --git a/crates/tunnel-transport/examples/mesh_bench/carrier.rs b/crates/tunnel-transport/examples/mesh_bench/carrier.rs
+index ff0e8ff8f..d8f6b329b 100644
+--- a/crates/tunnel-transport/examples/mesh_bench/carrier.rs
++++ b/crates/tunnel-transport/examples/mesh_bench/carrier.rs
+@@ -5,0 +6 @@ use std::{
++    future::Future,
+@@ -12 +13 @@ use std::{
+-    task::{Context, Poll},
++    task::{Context, Poll, Wake, Waker},
+@@ -15,0 +17,2 @@ use std::{
++use futures_util::task::AtomicWaker;
++
+@@ -50,0 +54,226 @@ const H2_SERVER_PHASE_SAMPLE_STRIDE: u64 = 64;
++pub(super) const RECEIVE_WAKE_SAMPLE_STRIDE: u64 = 64;
++
++const RECEIVE_WAKE_IDLE: u64 = 0;
++const RECEIVE_WAKE_POLLING: u64 = 1;
++const RECEIVE_WAKE_READY: u64 = 2;
++
++#[derive(Clone, Copy, Default)]
++pub(super) struct ReceiveWakeMetric {
++    pub(super) count: u64,
++    pub(super) sum_ns: u64,
++    pub(super) max_ns: u64,
++}
++
++impl ReceiveWakeMetric {
++    fn record(&mut self, elapsed_ns: u64) {
++        self.count += 1;
++        self.sum_ns += elapsed_ns;
++        self.max_ns = self.max_ns.max(elapsed_ns);
++    }
++}
++
++#[derive(Clone, Copy, Default)]
++pub(super) struct ReceiveWakeTotals {
++    pub(super) sampled_operations: u64,
++    pub(super) receive_calls: u64,
++    pub(super) pending_polls: u64,
++    pub(super) pending_to_first_wake_ns: ReceiveWakeMetric,
++    pub(super) first_wake_to_next_poll_ns: ReceiveWakeMetric,
++    pub(super) poll_without_wake: u64,
++    pub(super) wake_during_poll: u64,
++}
++
++impl ReceiveWakeTotals {
++    pub(super) fn merge(&mut self, other: Self) {
++        self.sampled_operations += other.sampled_operations;
++        self.receive_calls += other.receive_calls;
++        self.pending_polls += other.pending_polls;
++        self.pending_to_first_wake_ns.count += other.pending_to_first_wake_ns.count;
++        self.pending_to_first_wake_ns.sum_ns += other.pending_to_first_wake_ns.sum_ns;
++        self.pending_to_first_wake_ns.max_ns = self
++            .pending_to_first_wake_ns
++            .max_ns
++            .max(other.pending_to_first_wake_ns.max_ns);
++        self.first_wake_to_next_poll_ns.count += other.first_wake_to_next_poll_ns.count;
++        self.first_wake_to_next_poll_ns.sum_ns += other.first_wake_to_next_poll_ns.sum_ns;
++        self.first_wake_to_next_poll_ns.max_ns = self
++            .first_wake_to_next_poll_ns
++            .max_ns
++            .max(other.first_wake_to_next_poll_ns.max_ns);
++        self.poll_without_wake += other.poll_without_wake;
++        self.wake_during_poll += other.wake_during_poll;
++    }
++}
++
++#[derive(Default)]
++struct ReceiveWakeObservation {
++    pending_polls: u64,
++    pending_to_first_wake_ns: ReceiveWakeMetric,
++    first_wake_to_next_poll_ns: ReceiveWakeMetric,
++    poll_without_wake: u64,
++}
++
++struct ReceiveWakeOwner {
++    outer: AtomicWaker,
++    state: AtomicU64,
++    next_pending_ticket: AtomicU64,
++    origin: std::time::Instant,
++    wake_during_poll: AtomicU64,
++}
++
++impl ReceiveWakeOwner {
++    fn new() -> Self {
++        Self {
++            outer: AtomicWaker::new(),
++            state: AtomicU64::new(RECEIVE_WAKE_IDLE),
++            next_pending_ticket: AtomicU64::new(3),
++            origin: std::time::Instant::now(),
++            wake_during_poll: AtomicU64::new(0),
++        }
++    }
++
++    fn elapsed_ns(&self) -> u64 {
++        u64::try_from(self.origin.elapsed().as_nanos()).unwrap_or(u64::MAX)
++    }
++}
++
++impl Wake for ReceiveWakeOwner {
++    fn wake(self: Arc<Self>) {
++        self.wake_by_ref();
++    }
++
++    fn wake_by_ref(self: &Arc<Self>) {
++        let observed = self.state.load(Ordering::Acquire);
++        match observed {
++            RECEIVE_WAKE_IDLE => {}
++            RECEIVE_WAKE_POLLING => {
++                self.wake_during_poll.fetch_add(1, Ordering::Relaxed);
++            }
++            pending if pending >= 3 && pending & 1 == 1 => {
++                let wake_at_ns = self.elapsed_ns();
++                let encoded_wake = wake_at_ns.saturating_mul(2).saturating_add(4);
++                match self.state.compare_exchange(
++                    observed,
++                    encoded_wake,
++                    Ordering::AcqRel,
++                    Ordering::Acquire,
++                ) {
++                    Ok(_) => {}
++                    Err(current) if current >= 4 && current & 1 == 0 => {}
++                    Err(_) => {
++                        // The exact pending ticket changed while this wake
++                        // was in flight. Do not attach its timestamp to a
++                        // later pending interval.
++                        self.wake_during_poll.fetch_add(1, Ordering::Relaxed);
++                    }
++                }
++            }
++            RECEIVE_WAKE_READY => {
++                self.wake_during_poll.fetch_add(1, Ordering::Relaxed);
++            }
++            woken if woken >= 4 && woken & 1 == 0 => {}
++            _ => unreachable!("invalid receive wake state"),
++        }
++        self.outer.wake();
++    }
++}
++
++/// One allocation per sampled exchange, reused for every receive poll in it.
++///
++/// A pending receive poll is classified at the next poll. An encoded wake
++/// timestamp yields pending-to-wake and wake-to-poll durations; a pending
++/// ticket yields `poll_without_wake`. Wakes observed during an inner poll or
++/// its handoff are counted separately and do not enter those durations. These
++/// are task-waker observations, not wire-arrival timestamps.
++pub(super) struct ReceiveWakeProbe {
++    owner: Arc<ReceiveWakeOwner>,
++}
++
++impl ReceiveWakeProbe {
++    pub(super) fn new() -> Self {
++        Self {
++            owner: Arc::new(ReceiveWakeOwner::new()),
++        }
++    }
++
++    pub(super) async fn receive(
++        &self,
++        receive: &mut Receive,
++    ) -> Result<(Option<Bytes>, ReceiveWakeTotals), Error> {
++        self.owner.state.store(RECEIVE_WAKE_IDLE, Ordering::Relaxed);
++        self.owner.wake_during_poll.store(0, Ordering::Relaxed);
++        let mut observation = ReceiveWakeObservation::default();
++        let mut pending_at_ns = 0_u64;
++        let future = receive.receive();
++        let mut future = std::pin::pin!(future);
++        let result = std::future::poll_fn(|context| {
++            self.owner.outer.register(context.waker());
++            let poll_started = std::time::Instant::now();
++            match self
++                .owner
++                .state
++                .swap(RECEIVE_WAKE_POLLING, Ordering::AcqRel)
++            {
++                woken if woken >= 4 && woken & 1 == 0 => {
++                    let wake_at = (woken - 4) / 2;
++                    observation
++                        .pending_to_first_wake_ns
++                        .record(wake_at.saturating_sub(pending_at_ns));
++                    observation.first_wake_to_next_poll_ns.record(
++                        u64::try_from(poll_started.duration_since(self.owner.origin).as_nanos())
++                            .unwrap_or(u64::MAX)
++                            .saturating_sub(wake_at),
++                    );
++                }
++                pending if pending >= 3 && pending & 1 == 1 => {
++                    observation.poll_without_wake += 1;
++                }
++                RECEIVE_WAKE_IDLE => {}
++                RECEIVE_WAKE_READY => unreachable!("completed receive polled again"),
++                RECEIVE_WAKE_POLLING => unreachable!("one receive poll at a time"),
++                _ => unreachable!("invalid receive wake state"),
++            }
++            let proxy_waker = Waker::from(Arc::clone(&self.owner));
++            let mut proxy_context = Context::from_waker(&proxy_waker);
++            match future.as_mut().poll(&mut proxy_context) {
++                Poll::Pending => {
++                    observation.pending_polls += 1;
++                    pending_at_ns = self.owner.elapsed_ns();
++                    let ticket = self
++                        .owner
++                        .next_pending_ticket
++                        .fetch_add(2, Ordering::Relaxed);
++                    self.owner.state.store(ticket, Ordering::Release);
++                    Poll::Pending
++                }
++                Poll::Ready(result) => {
++                    self.owner
++                        .state
++                        .store(RECEIVE_WAKE_READY, Ordering::Release);
++                    Poll::Ready(result)
++                }
++            }
++        })
++        .await;
++        drop(self.owner.outer.take());
++        self.owner.state.store(RECEIVE_WAKE_IDLE, Ordering::Relaxed);
++        let result = result?;
++        let receive = ReceiveWakeTotals {
++            receive_calls: 1,
++            pending_polls: observation.pending_polls,
++            pending_to_first_wake_ns: observation.pending_to_first_wake_ns,
++            first_wake_to_next_poll_ns: observation.first_wake_to_next_poll_ns,
++            poll_without_wake: observation.poll_without_wake,
++            wake_during_poll: self.owner.wake_during_poll.swap(0, Ordering::Relaxed),
++            ..ReceiveWakeTotals::default()
++        };
++        Ok((result, receive))
++    }
++}
++
++impl Drop for ReceiveWakeProbe {
++    fn drop(&mut self) {
++        drop(self.owner.outer.take());
++        self.owner.state.store(RECEIVE_WAKE_IDLE, Ordering::Relaxed);
++    }
++}
+@@ -61,3 +290,11 @@ impl H2PhaseMetric {
+-        self.count.fetch_add(1, Ordering::Relaxed);
+-        self.sum_ns.fetch_add(elapsed, Ordering::Relaxed);
+-        self.max_ns.fetch_max(elapsed, Ordering::Relaxed);
++        self.merge(ReceiveWakeMetric {
++            count: 1,
++            sum_ns: elapsed,
++            max_ns: elapsed,
++        });
++    }
++
++    fn merge(&self, metric: ReceiveWakeMetric) {
++        self.count.fetch_add(metric.count, Ordering::Relaxed);
++        self.sum_ns.fetch_add(metric.sum_ns, Ordering::Relaxed);
++        self.max_ns.fetch_max(metric.max_ns, Ordering::Relaxed);
+@@ -77,0 +315,52 @@ impl H2PhaseMetric {
++#[derive(Default)]
++struct H2ReceiveWakeReporter {
++    sampled_operations: AtomicU64,
++    receive_calls: AtomicU64,
++    pending_polls: AtomicU64,
++    poll_without_wake: AtomicU64,
++    wake_during_poll: AtomicU64,
++    pending_to_first_wake_ns: H2PhaseMetric,
++    first_wake_to_next_poll_ns: H2PhaseMetric,
++}
++
++impl H2ReceiveWakeReporter {
++    fn record(&self, totals: ReceiveWakeTotals) {
++        self.sampled_operations
++            .fetch_add(totals.sampled_operations, Ordering::Relaxed);
++        self.receive_calls
++            .fetch_add(totals.receive_calls, Ordering::Relaxed);
++        self.pending_polls
++            .fetch_add(totals.pending_polls, Ordering::Relaxed);
++        self.poll_without_wake
++            .fetch_add(totals.poll_without_wake, Ordering::Relaxed);
++        self.wake_during_poll
++            .fetch_add(totals.wake_during_poll, Ordering::Relaxed);
++        self.pending_to_first_wake_ns
++            .merge(totals.pending_to_first_wake_ns);
++        self.first_wake_to_next_poll_ns
++            .merge(totals.first_wake_to_next_poll_ns);
++    }
++
++    #[cfg(unix)]
++    fn append_json(&self, report: &mut String) {
++        let _ = write!(
++            report,
++            "\"receive_wake\":{{\"sample_stride\":{},\"sampled_operations\":{},\
++             \"receive_calls\":{},\"pending_polls\":{},\"poll_without_wake\":{},\
++             \"wake_during_poll\":{},",
++            RECEIVE_WAKE_SAMPLE_STRIDE,
++            self.sampled_operations.load(Ordering::Relaxed),
++            self.receive_calls.load(Ordering::Relaxed),
++            self.pending_polls.load(Ordering::Relaxed),
++            self.poll_without_wake.load(Ordering::Relaxed),
++            self.wake_during_poll.load(Ordering::Relaxed),
++        );
++        self.pending_to_first_wake_ns
++            .append_json(report, "pending_to_first_wake_ns");
++        report.push(',');
++        self.first_wake_to_next_poll_ns
++            .append_json(report, "first_wake_to_next_poll_ns");
++        report.push('}');
++    }
++}
++
+@@ -78,0 +368,2 @@ struct H2ServerPhaseReporter {
++    receive_wake_diagnostic: bool,
++    receive_wake: H2ReceiveWakeReporter,
+@@ -92 +383 @@ impl H2ServerPhaseReporter {
+-    fn new() -> Self {
++    fn new(receive_wake_diagnostic: bool) -> Self {
+@@ -93,0 +385,2 @@ impl H2ServerPhaseReporter {
++            receive_wake_diagnostic,
++            receive_wake: H2ReceiveWakeReporter::default(),
+@@ -148,0 +442,6 @@ impl H2ServerPhaseReporter {
++    fn record_receive_wake(&self, sample: &load::H2ServerPhaseSample) {
++        if let Some(totals) = sample.receive_wake {
++            self.receive_wake.record(totals);
++        }
++    }
++
+@@ -183 +482,6 @@ impl H2ServerPhaseReporter {
+-        report.push_str("}}");
++        report.push('}');
++        if self.receive_wake_diagnostic {
++            report.push(',');
++            self.receive_wake.append_json(&mut report);
++        }
++        report.push('}');
+@@ -1375,0 +1680,19 @@ pub async fn serve(options: &Options, listen: SocketAddr) -> Result<(), Error> {
++    let receive_wake_diagnostic = match options
++        .0
++        .get("h2-receive-wake-diagnostic")
++        .map(String::as_str)
++    {
++        None | Some("0") => false,
++        Some("1") => true,
++        Some(_) => return Err("--h2-receive-wake-diagnostic must be 0 or 1".into()),
++    };
++    if receive_wake_diagnostic
++        && (tuning.mode != "http2"
++            || tuning.adapter == "standalone"
++            || !options.0.contains_key("h2-server-phase-out"))
++    {
++        return Err(
++            "--h2-receive-wake-diagnostic requires native --mode http2 and --h2-server-phase-out"
++                .into(),
++        );
++    }
+@@ -1412 +1735 @@ pub async fn serve(options: &Options, listen: SocketAddr) -> Result<(), Error> {
+-            .map(|_| Arc::new(H2ServerPhaseReporter::new()));
++            .map(|_| Arc::new(H2ServerPhaseReporter::new(receive_wake_diagnostic)));
+@@ -1505 +1828,11 @@ async fn serve_h3_request(
+-    let result = serve_h3_request_inner(uri, send, receive, &mut phase_sample).await;
++    let receive_wake_diagnostic = phase_reporter
++        .as_ref()
++        .is_some_and(|reporter| reporter.receive_wake_diagnostic);
++    let result = serve_h3_request_inner(
++        uri,
++        send,
++        receive,
++        &mut phase_sample,
++        receive_wake_diagnostic,
++    )
++    .await;
+@@ -1510,0 +1844,3 @@ async fn serve_h3_request(
++            if sampled && let Some(sample) = &phase_sample {
++                reporter.record_receive_wake(sample);
++            }
+@@ -1521,0 +1858 @@ async fn serve_h3_request_inner(
++    receive_wake_diagnostic: bool,
+@@ -1550 +1887,9 @@ async fn serve_h3_request_inner(
+-    load::answer(uri, received, send, receive, phase_sample.as_mut()).await
++    load::answer(
++        uri,
++        received,
++        send,
++        receive,
++        phase_sample.as_mut(),
++        receive_wake_diagnostic,
++    )
++    .await
+@@ -1630 +1975 @@ async fn serve_h2(stream: Box<dyn Io>, tuning: &Tuning) -> Result<(), Error> {
+-            load::answer(head.uri, 0, Send::H2(send), Receive::H2(body), None).await
++            load::answer(head.uri, 0, Send::H2(send), Receive::H2(body), None, false).await
+@@ -1646,0 +1992 @@ async fn serve_h1(stream: Box<dyn Io>) -> Result<(), Error> {
++                false,
+diff --git a/crates/tunnel-transport/examples/mesh_bench/load.rs b/crates/tunnel-transport/examples/mesh_bench/load.rs
+index 77fe6b017..78c31d98e 100644
+--- a/crates/tunnel-transport/examples/mesh_bench/load.rs
++++ b/crates/tunnel-transport/examples/mesh_bench/load.rs
+@@ -33 +33,4 @@ use crate::{
+-    carrier::{Client, Exchange, OPERATION, Receive, Send, record_bytes},
++    carrier::{
++        Client, Exchange, OPERATION, RECEIVE_WAKE_SAMPLE_STRIDE, Receive, ReceiveWakeProbe,
++        ReceiveWakeTotals, Send, record_bytes,
++    },
+@@ -53,0 +57 @@ pub(super) struct H2ServerPhaseSample {
++    pub(super) receive_wake: Option<ReceiveWakeTotals>,
+@@ -64,0 +69 @@ impl H2ServerPhaseSample {
++            receive_wake: None,
+@@ -120,0 +126 @@ pub async fn answer(
++    receive_wake_diagnostic: bool,
+@@ -129,0 +136,3 @@ pub async fn answer(
++            let receive_wake_probe =
++                (receive_wake_diagnostic && phase_sample.is_some()).then(ReceiveWakeProbe::new);
++            let mut receive_wake_totals = ReceiveWakeTotals::default();
+@@ -132 +141,9 @@ pub async fn answer(
+-                while let Some(part) = receive.receive().await? {
++                loop {
++                    let part = if let Some(probe) = &receive_wake_probe {
++                        let (part, sample) = probe.receive(&mut receive).await?;
++                        receive_wake_totals.merge(sample);
++                        part
++                    } else {
++                        receive.receive().await?
++                    };
++                    let Some(part) = part else { break };
+@@ -145,0 +163,6 @@ pub async fn answer(
++            if receive_wake_probe.is_some()
++                && let Some(sample) = phase_sample.as_deref_mut()
++            {
++                receive_wake_totals.sampled_operations = 1;
++                sample.receive_wake = Some(receive_wake_totals);
++            }
+@@ -331,0 +355 @@ struct Outcome {
++    receive_wake: Option<ReceiveWakeTotals>,
+@@ -390,0 +415,12 @@ struct PostOpenSample {
++#[derive(Clone, Copy, Default)]
++struct ExchangeDiagnostics {
++    opened_at: Option<Instant>,
++    receive_wake: bool,
++}
++
++#[derive(Default)]
++struct ExchangeSample {
++    post_open: Option<PostOpenSample>,
++    receive_wake: Option<ReceiveWakeTotals>,
++}
++
+@@ -425,0 +462,7 @@ impl Outcome {
++        if let Some(other_receive_wake) = other.receive_wake {
++            if let Some(receive_wake) = &mut self.receive_wake {
++                receive_wake.merge(other_receive_wake);
++            } else {
++                self.receive_wake = Some(other_receive_wake);
++            }
++        }
+@@ -532,0 +576,25 @@ impl Outcome {
++        if let Some(wake) = self.receive_wake {
++            let _ = write!(
++                text,
++                ",\"receive_wake\":{{\"sample_stride\":{},\"sampled_operations\":{},\
++                 \"receive_calls\":{},\"pending_polls\":{},\"poll_without_wake\":{},\
++                 \"wake_during_poll\":{},",
++                RECEIVE_WAKE_SAMPLE_STRIDE,
++                wake.sampled_operations,
++                wake.receive_calls,
++                wake.pending_polls,
++                wake.poll_without_wake,
++                wake.wake_during_poll,
++            );
++            let _ = write!(
++                text,
++                "\"pending_to_first_wake_ns\":{{\"count\":{},\"sum_ns\":{},\"max_ns\":{}}},\
++                 \"first_wake_to_next_poll_ns\":{{\"count\":{},\"sum_ns\":{},\"max_ns\":{}}}}}",
++                wake.pending_to_first_wake_ns.count,
++                wake.pending_to_first_wake_ns.sum_ns,
++                wake.pending_to_first_wake_ns.max_ns,
++                wake.first_wake_to_next_poll_ns.count,
++                wake.first_wake_to_next_poll_ns.sum_ns,
++                wake.first_wake_to_next_poll_ns.max_ns,
++            );
++        }
+@@ -899 +967 @@ async fn call<const VERIFY_PAYLOAD: bool>(
+-        None,
++        ExchangeDiagnostics::default(),
+@@ -914,2 +982,3 @@ async fn exchange_body<const VERIFY_PAYLOAD: bool>(
+-    opened_at: Option<Instant>,
+-) -> Result<(u64, Option<PostOpenSample>), Error> {
++    diagnostics: ExchangeDiagnostics,
++) -> Result<(u64, ExchangeSample), Error> {
++    let opened_at = diagnostics.opened_at;
+@@ -916,0 +986,2 @@ async fn exchange_body<const VERIFY_PAYLOAD: bool>(
++    let receive_wake_probe = diagnostics.receive_wake.then(ReceiveWakeProbe::new);
++    let mut receive_wake_totals = ReceiveWakeTotals::default();
+@@ -943 +1014,9 @@ async fn exchange_body<const VERIFY_PAYLOAD: bool>(
+-    while let Some(part) = exchange.receive.receive().await? {
++    loop {
++        let part = if let Some(probe) = &receive_wake_probe {
++            let (part, receive_sample) = probe.receive(&mut exchange.receive).await?;
++            receive_wake_totals.merge(receive_sample);
++            part
++        } else {
++            exchange.receive.receive().await?
++        };
++        let Some(part) = part else { break };
+@@ -953 +1032,10 @@ async fn exchange_body<const VERIFY_PAYLOAD: bool>(
+-    Ok((bytes, sample))
++    if receive_wake_probe.is_some() {
++        receive_wake_totals.sampled_operations = 1;
++    }
++    Ok((
++        bytes,
++        ExchangeSample {
++            post_open: sample,
++            receive_wake: receive_wake_probe.is_some().then_some(receive_wake_totals),
++        },
++    ))
+@@ -1310,0 +1399,18 @@ pub(super) async fn run(
++    let receive_wake_diagnostic = match options
++        .0
++        .get("h2-receive-wake-diagnostic")
++        .map(String::as_str)
++    {
++        None | Some("0") => false,
++        Some("1") => true,
++        Some(_) => return Err("--h2-receive-wake-diagnostic must be 0 or 1".into()),
++    };
++    if receive_wake_diagnostic && (peer_measure.is_none() || options.text("mode", "h3") != "http2")
++    {
++        return Err(
++            "--h2-receive-wake-diagnostic requires --peer-measure 1 and --mode http2".into(),
++        );
++    }
++    if receive_wake_diagnostic && phases.iter().any(|phase| phase.split('+').count() != 1) {
++        return Err("--h2-receive-wake-diagnostic requires one measured load per phase".into());
++    }
+@@ -1407,0 +1514 @@ pub(super) async fn run(
++                            receive_wake_diagnostic,
+diff --git a/crates/tunnel-transport/examples/mesh_bench/load/measured.rs b/crates/tunnel-transport/examples/mesh_bench/load/measured.rs
+index e970e2217..355ca8f96 100644
+--- a/crates/tunnel-transport/examples/mesh_bench/load/measured.rs
++++ b/crates/tunnel-transport/examples/mesh_bench/load/measured.rs
+@@ -16,2 +16,2 @@ use super::{
+-    Bodies, CallRecorder, Client, Error, MAX_MEASURED_CALL_TIMEOUT, Outcome, PostOpenSample,
+-    ReplyMismatch, Window, admitted, exchange_body, number,
++    Bodies, CallRecorder, Client, Error, ExchangeDiagnostics, MAX_MEASURED_CALL_TIMEOUT, Outcome,
++    PostOpenSample, ReceiveWakeTotals, ReplyMismatch, Window, admitted, exchange_body, number,
+@@ -31,0 +32 @@ pub(super) struct Measured {
++    receive_wake_diagnostic: bool,
+@@ -40,0 +42 @@ struct Attempt {
++    receive_wake: Option<ReceiveWakeTotals>,
+@@ -62,0 +65 @@ impl Measured {
++            receive_wake_diagnostic: false,
+@@ -75,0 +79 @@ impl Measured {
++        receive_wake_diagnostic: bool,
+@@ -80,0 +85 @@ impl Measured {
++        measured.receive_wake_diagnostic = receive_wake_diagnostic;
+@@ -84 +89,7 @@ impl Measured {
+-    async fn perform(&self, client: &Client, bodies: &Bodies, submitted: Instant) -> Attempt {
++    async fn perform(
++        &self,
++        client: &Client,
++        bodies: &Bodies,
++        submitted: Instant,
++        receive_wake_sample: bool,
++    ) -> Attempt {
+@@ -105,0 +117 @@ impl Measured {
++                        receive_wake: None,
+@@ -127 +139,4 @@ impl Measured {
+-                opened_at,
++                ExchangeDiagnostics {
++                    opened_at,
++                    receive_wake: receive_wake_sample,
++                },
+@@ -134,2 +149,7 @@ impl Measured {
+-        let (result, outcome, post_open) = match response {
+-            Ok(Ok((bytes, phases))) => (Ok(bytes), OperationOutcome::Verified, phases),
++        let (result, outcome, post_open, receive_wake) = match response {
++            Ok(Ok((bytes, sample))) => (
++                Ok(bytes),
++                OperationOutcome::Verified,
++                sample.post_open,
++                sample.receive_wake,
++            ),
+@@ -137 +157 @@ impl Measured {
+-                (Err(error), OperationOutcome::CorruptResponse, None)
++                (Err(error), OperationOutcome::CorruptResponse, None, None)
+@@ -148 +168 @@ impl Measured {
+-                (Err(error), outcome, None)
++                (Err(error), outcome, None, None)
+@@ -153,0 +174 @@ impl Measured {
++                None,
+@@ -161,0 +183 @@ impl Measured {
++            receive_wake,
+@@ -169,0 +192,3 @@ impl Measured {
++        if self.receive_wake_diagnostic {
++            outcome.receive_wake = Some(ReceiveWakeTotals::default());
++        }
+@@ -186 +211,5 @@ impl Measured {
+-            let attempt = self.perform(client, bodies, submitted_at).await;
++            let receive_wake_sample = self.receive_wake_diagnostic
++                && id.is_some_and(|id| (id + 1).is_multiple_of(super::RECEIVE_WAKE_SAMPLE_STRIDE));
++            let attempt = self
++                .perform(client, bodies, submitted_at, receive_wake_sample)
++                .await;
+@@ -195,0 +225,6 @@ impl Measured {
++                    if id.is_some()
++                        && let (Some(totals), Some(sample)) =
++                            (&mut outcome.receive_wake, attempt.receive_wake)
++                    {
++                        totals.merge(sample);
++                    }
+diff --git a/crates/tunnel-transport/examples/mesh_bench/main.rs b/crates/tunnel-transport/examples/mesh_bench/main.rs
+index 7472bf5cb..4de66ef96 100644
+--- a/crates/tunnel-transport/examples/mesh_bench/main.rs
++++ b/crates/tunnel-transport/examples/mesh_bench/main.rs
+@@ -111,0 +112,27 @@ fn main() -> Result<(), Error> {
++    let receive_wake_diagnostic = match options
++        .0
++        .get("h2-receive-wake-diagnostic")
++        .map(String::as_str)
++    {
++        None | Some("0") => false,
++        Some("1") => true,
++        Some(_) => return Err("--h2-receive-wake-diagnostic must be 0 or 1".into()),
++    };
++    if receive_wake_diagnostic {
++        if !matches!(command.as_str(), "client" | "server")
++            || options.text("mode", "h3") != "http2"
++            || options.text("adapter", "relay") != "relay"
++        {
++            return Err(
++                "--h2-receive-wake-diagnostic requires native --mode http2 client/server".into(),
++            );
++        }
++        if command == "client" && peer_measure.is_none() {
++            return Err("client --h2-receive-wake-diagnostic requires --peer-measure 1".into());
++        }
++        if command == "server" && !options.0.contains_key("h2-server-phase-out") {
++            return Err(
++                "server --h2-receive-wake-diagnostic requires --h2-server-phase-out".into(),
++            );
++        }
++    }

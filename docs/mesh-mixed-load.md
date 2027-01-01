@@ -572,6 +572,50 @@ is between waiting for transport readiness and time from wake to poll
 on the server and client. The probe is diagnostic and supplies no
 acceptance credit.
 
+### Split H2 receive waiting at the task wake
+
+The [wake probe patch](experiments/h2-receive-wake.patch) applies after
+the [server timing patch](experiments/h2-server-phases.patch). The
+client and server accept `--h2-receive-wake-diagnostic 1` for this
+native H2 measurement. The client uses one measured load and the
+server uses its existing report path. Each endpoint samples every
+64th operation independently. For a pending receive, it measures
+the interval ending at the first observed wake and the interval
+from that wake to the next poll. The wake can include delivery and
+scheduling elsewhere in the transport. It does not identify wire
+arrival. The probe counts polls without an observed wake separately.
+
+All [32 matched windows](evidence/mesh-mixed/h2-receive-wake.json) kept
+the existing phase probes enabled. Only wake instrumentation changed.
+The workload kept one connection, eight offered bulk workers, two
+runtime workers per endpoint and the one-RPC/seven-bulk partition.
+Windows verified 2,482,139 in-window operations and 256 in drain.
+The client and server each timed 19,400 sampled operations. Eight of
+47,827 pending polls across the two endpoints had no observed wake
+in the measured interval.
+
+| Profile and receive direction | Pending to wake, shared / isolated | Wake to poll, shared / isolated |
+| --- | ---: | ---: |
+| Upload, server request receive | 160.0 / 147.0 µs | 42.2 / 35.7 µs |
+| Upload, client response receive | 210.2 / 193.9 µs | 14.3 / 12.0 µs |
+| Download, server request receive | 136.2 / 124.9 µs | 23.7 / 20.8 µs |
+| Download, client response receive | 170.9 / 158.2 µs | 31.1 / 27.9 µs |
+
+Times are median window totals per sampled operation. An operation may
+include several receives, and the two endpoints' waits may overlap.
+In both directions, sampled waiting before the observed wake took
+longer than wake-to-poll time. Both intervals were shorter under
+class isolation. The measurements give no evidence of an
+isolated-arm receive scheduling penalty.
+
+| Profile | Wake probe off median isolated/shared rate | Wake probe on median isolated/shared rate | Probe on median throughput change, shared / isolated |
+| --- | ---: | ---: | ---: |
+| Bulk upload | 93.14% | 93.63% | −0.27% / +0.26% |
+| Bulk download | 92.77% | 93.33% | +0.17% / +0.53% |
+
+Both probe settings missed all eight original 95% floors. These
+diagnostic windows leave the frozen holdout open.
+
 ## Eight-stream holdout
 
 The split pool missed **1 of 32 latency limits** and
