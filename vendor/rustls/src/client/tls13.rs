@@ -648,6 +648,7 @@ impl State<ClientConnectionData> for ExpectEncryptedExtensions {
                         .set_handshake_encrypter(cx.common);
                 }
 
+                // Keep the same verified chain with the resumed connection and new tickets.
                 cx.common.peer_certificates = Some(
                     resuming_session
                         .server_cert_chain()
@@ -1294,7 +1295,7 @@ impl State<ClientConnectionData> for ExpectCertificateVerify<'_> {
                     .send_cert_verify_error_alert(err)
             })?;
 
-        cx.common.peer_certificates = Some(self.server_cert.cert_chain.into_owned());
+        cx.common.peer_certificates = Some(Arc::new(self.server_cert.cert_chain.into_owned()));
         self.transcript.add_message(&m);
 
         Ok(Box::new(ExpectFinished {

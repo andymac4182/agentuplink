@@ -286,7 +286,9 @@ mod client_hello {
             );
             cx.common
                 .start_encryption_tls12(&secrets, Side::Server);
-            cx.common.peer_certificates = resumedata.client_cert_chain;
+            cx.common.peer_certificates = resumedata
+                .client_cert_chain
+                .map(Arc::new);
             cx.common.handshake_kind = Some(HandshakeKind::Resumed);
 
             if self.send_ticket {
@@ -671,7 +673,7 @@ impl State<ServerConnectionData> for ExpectCertificateVerify<'_> {
         }
 
         trace!("client CertificateVerify OK");
-        cx.common.peer_certificates = Some(self.client_cert.into_owned());
+        cx.common.peer_certificates = Some(Arc::new(self.client_cert.into_owned()));
 
         self.transcript.add_message(&m);
         Ok(Box::new(ExpectCcs {
@@ -765,7 +767,10 @@ fn get_server_connection_value_tls12(
         version,
         secrets.suite().common.suite,
         secrets.master_secret(),
-        cx.common.peer_certificates.clone(),
+        cx.common
+            .peer_certificates
+            .as_deref()
+            .cloned(),
         cx.common.alpn_protocol.clone(),
         cx.data.resumption_data.clone(),
         time_now,
