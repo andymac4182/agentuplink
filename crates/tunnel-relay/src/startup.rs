@@ -303,8 +303,10 @@ fn peer_endpoint(
     )?)
 }
 
+mod cluster_tunnel;
 mod jwks;
 mod jwks_http;
+pub use cluster_tunnel::PeerCluster;
 mod redis_peers;
 pub use crate::caller_verification::caller_auth;
 pub use jwks::{oidc_verifier, parse_jwks};
@@ -637,6 +639,7 @@ async fn start_host_cluster(
     device_ca: Option<&[u8]>,
 ) -> Result<(ClusterRelay, Arc<DeviceCredentials>), StartupError> {
     config.validate_embedded_inputs()?;
+    validate_embedded_peer_tunnel_connector(config)?;
     validate_embedded_catalog(config, &catalog)?;
     if config.embedded.is_none() {
         return Err("an embedded start requires the [embedded] table".into());
@@ -689,6 +692,24 @@ async fn start_host_cluster(
     ));
     relay.device_credentials = Some(Arc::clone(&credentials));
     Ok((relay, credentials))
+}
+
+fn validate_embedded_peer_tunnel_connector(config: &ServeConfig) -> Result<(), StartupError> {
+    if config.embedded_peer_tunnel_connector.is_none() {
+        return Ok(());
+    }
+    let cluster = config
+        .cluster
+        .as_ref()
+        .ok_or("peer tunnel connectors require HTTP/2-only Redis membership")?;
+    if config.embedded.is_none()
+        || cluster.redis_membership.is_none()
+        || cluster.peer_transport != [PeerCarrier::Http2]
+        || cluster.accepted_peer_transports() != [PeerCarrier::Http2]
+    {
+        return Err("peer tunnel connectors require HTTP/2-only Redis membership".into());
+    }
+    Ok(())
 }
 
 fn validate_embedded_catalog(
@@ -786,6 +807,7 @@ async fn start_cluster_inner(
         .cluster
         .as_ref()
         .ok_or("cluster startup requested without cluster configuration")?;
+    validate_embedded_peer_tunnel_connector(config)?;
 
     // ServeConfig::start_with_peer applies these fields too, but the owner
     // router and membership runtime must use the exact same fresh identity.
@@ -936,6 +958,10 @@ async fn start_cluster_inner(
                 None => peer_identity.tcp_client_config(&peer_ca)?,
             },
         )?;
+    let peer_client = match &config.embedded_peer_tunnel_connector {
+        Some(connector) => peer_client.with_peer_tunnel_connector(Arc::clone(connector)),
+        None => peer_client,
+    };
     let rekey = PeerRekey::new(
         Arc::clone(&peer_identity),
         Arc::clone(&membership),

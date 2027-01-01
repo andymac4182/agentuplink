@@ -26,6 +26,16 @@ that surface is admitted. Partial means only the stated subset applies.
 N/A with boundary records a deliberately excluded browser/product concern
 whose security or routing boundary still has an Agent Tunnel analogue.
 
+## Cross-cluster carriers
+
+M7-C232 extends EC-006, EC-010, EC-017 and EC-019. Check an authenticated
+upgrade to a non-owner, including during startup. Deny a malformed,
+duplicate, foreign or unregistered target before opening a peer stream.
+A failed tunnel must never try the remote private address. Revoking a
+peer must still close the inner mTLS connection. Keep device admission
+closed during warmup. Check a dropped response for a single origin call.
+These additional cases do not change the historical matrix results.
+
 ## Completion timing
 
 `Completed at` is filled only when the entire row has revision-specific
@@ -1173,3 +1183,5 @@ re-verification event times must match the row's `Completed at` timestamp.
 - 2027-01-01T14:35:24+10:00 — [M6-C243-INT](tasks.md) initial relay bind follow-up. [Linux M7 at e6e2527e1](https://github.com/andymac4182/agentuplink/actions/runs/53085697922/job/164389814264) reported relay-address-in-use during initial startup. The competing socket was unidentified. Allocate the CLI TCP and UDP listeners outside the automatic source port range while preserving reservations through spawn. Three local listener tests and the real older-backup drill passed with both containers removed. Hosted recheck pending.
 
 - 2027-01-01T15:56:58+10:00 — [M6-C243-INT](tasks.md) reverified. After source-port exclusion, both [dedicated](https://github.com/andymac4182/agentuplink/actions/runs/53089231851/job/164396662523) and [push](https://github.com/andymac4182/agentuplink/actions/runs/53089232624/job/164399683643) Linux M7 jobs at 0bd870155 passed. [All 24 jobs at 69cb38547](https://github.com/andymac4182/agentuplink/actions/runs/53092613065) also passed, including M7 and MASQUE revocation.
+
+- 2027-01-01T20:05:10+10:00 — [M7-C232](tasks.md) additional coverage (open). Exercise both the outer authenticated carrier and the original inner peer checks.

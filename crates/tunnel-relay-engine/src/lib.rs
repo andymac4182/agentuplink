@@ -36,6 +36,8 @@ pub mod http_forward_diagnostics;
 pub use tunnel_cluster_runtime::membership_runtime;
 pub use tunnel_cluster_runtime::membership_version_state;
 mod metrics;
+/// An opt-in, host-authorized transparent WebSocket route to a private peer.
+pub mod peer_tunnel;
 mod protected_proxy;
 pub use tunnel_cluster_runtime::node_fence;
 pub use tunnel_cluster_runtime::ownership_surrender;

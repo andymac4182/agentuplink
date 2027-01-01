@@ -11,9 +11,10 @@ impl Engine for Generation {
     type Route = EmbeddedIngress;
 
     fn route(&self, gate: Gate) -> EmbeddedIngress {
+        let tunnel = self.ingress.has_peer_tunnel();
         self.ingress.clone().with_request_gate(move |method, uri| {
             let gate = gate.clone();
-            async move { gate.admit(&method, uri.path()).await }
+            async move { gate.admit_route(&method, uri.path(), tunnel).await }
         })
     }
 

@@ -382,6 +382,11 @@ impl PeerClient {
     /// Beside `connection`, see whether a carrier that comes before its own
     /// works again, and use that for new requests if so.
     pub(super) fn try_earlier_carriers(&self, connection: &Arc<ClientConnection>) {
+        // Each new physical dial for a client with a route selector must ask
+        // that selector before choosing a path.
+        if self.peer_tunnel_connector.is_some() {
+            return;
+        }
         let earlier: Vec<usize> = (0..connection.carrier).collect();
         let destination = connection.destination.clone();
         // It must not keep the pool alive after the last client is gone.

@@ -35,7 +35,7 @@ mod tests;
 /// Desired state, read synchronously from the host's lifecycle source.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Phase {
-    /// Initial probes only. Prepare the first generation without admitting
+    /// Initial probes and explicitly installed authenticated peer tunnels only. Prepare the first generation without admitting
     /// devices or callers. Only the first activation may use this generation.
     Warmup,
     /// Serve work. Supply the revision of the **last deactivation**, initially
@@ -292,6 +292,17 @@ type AwaitActivation =
     Arc<dyn Fn() -> std::pin::Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
 
 impl Gate {
+    // Reach private listeners before testing readiness. The tunnel handler
+    // still authenticates the upgrade and the inner listener requires mTLS.
+    async fn admit_route(&self, method: &Method, path: &str, tunnel: bool) -> bool {
+        if tunnel && path == crate::peer_tunnel::PEER_TUNNEL_PATH {
+            return method == Method::GET
+                && matches!(self.phase, Phase::Warmup | Phase::Active(_))
+                && (self.current)(method, path);
+        }
+        self.admit(method, path).await
+    }
+
     async fn admit(&self, method: &Method, path: &str) -> bool {
         if self.allows(method, path) {
             return true;

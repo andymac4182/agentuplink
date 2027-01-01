@@ -42,8 +42,9 @@ pub use peer::{
     PeerPolicyRejected, PeerPoolConnectionStats, PeerPoolStats, PeerRequestHandler,
     PeerRequestPolicy, PeerServer, PeerServerConnectionStats, PeerServerDiagnostics,
     PeerServerRecv, PeerServerSend, PeerServerStats, PeerServerStream, PeerTcpListener,
-    PeerTransportError, PeerTransportLimits, PeerTransportOpenStage, SharedPeerPins,
-    UnknownPeerCarrier,
+    PeerTransportError, PeerTransportLimits, PeerTransportOpenStage, PeerTunnelConnectFuture,
+    PeerTunnelConnector, PeerTunnelIo, PeerTunnelRoute, PeerTunnelStream, SharedPeerPins,
+    UnknownPeerCarrier, connect_wss_peer_tunnel,
 };
 pub use peer_identity::{PeerIdentityError, RotatingPeerIdentity, StagedPeerIdentity};
 pub use peer_probe::{

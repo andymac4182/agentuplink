@@ -192,6 +192,15 @@ async fn warmup_uses_real_readiness_and_never_upgrades_an_old_socket() {
     scenario(Phase::Warmup, Startup::Normal, async |s| {
         let probe = s.route(1).await;
         assert!(probe.allows(&Method::GET, "/readyz"));
+        let tunnel = crate::peer_tunnel::PEER_TUNNEL_PATH;
+        assert!(probe.admit_route(&Method::GET, tunnel, true).await);
+        assert!(!probe.admit_route(&Method::POST, tunnel, true).await);
+        assert!(!probe.admit_route(&Method::GET, tunnel, false).await);
+        assert!(
+            !probe
+                .admit_route(&Method::GET, "/v1/tunnel/control", true)
+                .await
+        );
         for path in [
             "/v1/tunnel/control",
             "/v1/tunnel/data",
@@ -204,11 +213,14 @@ async fn warmup_uses_real_readiness_and_never_upgrades_an_old_socket() {
         s.routes.changed().await.unwrap();
         let active = s.route(1).await;
         assert!(!probe.allows(&Method::GET, "/readyz"));
+        assert!(!probe.admit_route(&Method::GET, tunnel, true).await);
+        assert!(active.admit_route(&Method::GET, tunnel, true).await);
         assert!(!probe.allows(&Method::GET, "/v1/tunnel/control"));
         assert!(active.allows(&Method::GET, "/v1/tunnel/control"));
         s.set(Phase::Inactive);
         let done = s.retirement(1).await;
         assert!(!active.allows(&Method::GET, "/readyz"));
+        assert!(!active.admit_route(&Method::GET, tunnel, true).await);
         assert!(active.allows(&Method::GET, "/livez"));
         done.send(true).unwrap();
         s.stop.cancel();

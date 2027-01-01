@@ -33,6 +33,10 @@ pub use config::{
 };
 pub use protected_proxy::ProtectedProxyConfig;
 pub use tunnel_relay_engine::*;
+pub use tunnel_transport::{
+    PeerDestination, PeerTransportError, PeerTunnelConnectFuture, PeerTunnelConnector,
+    PeerTunnelRoute, connect_wss_peer_tunnel,
+};
 
 /// Shared, bounded host measurements.
 pub use tunnel_core::observation;

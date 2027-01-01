@@ -220,6 +220,7 @@ pub struct RunningRelay {
 #[derive(Clone)]
 pub struct EmbeddedIngress {
     pub(super) router: Router,
+    pub(super) peer_tunnel_enabled: bool,
     /// The configured path prefix; empty when the relay is mounted at the
     /// root.
     pub(super) path_prefix: Arc<str>,
@@ -294,6 +295,29 @@ impl EmbeddedRequest {
 }
 
 impl EmbeddedIngress {
+    /// Add the opt-in inbound peer tunnel route.
+    ///
+    /// The route authenticates and resolves each request through `options`,
+    /// then carries binary WebSocket payloads to the resolved private peer
+    /// listener. It shares this ingress's shutdown token and is bounded to a
+    /// fixed number of simultaneous tunnels.
+    #[must_use]
+    pub fn with_peer_tunnel(mut self, options: crate::peer_tunnel::PeerTunnelOptions) -> Self {
+        if !self.peer_tunnel_enabled {
+            self.router = self
+                .router
+                .merge(crate::peer_tunnel::router(options, self.cancel.clone()));
+            self.peer_tunnel_enabled = true;
+        }
+        self
+    }
+
+    /// Return whether the dedicated peer tunnel route was enabled.
+    #[must_use]
+    pub const fn has_peer_tunnel(&self) -> bool {
+        self.peer_tunnel_enabled
+    }
+
     /// Require a fresh device key proof for `device_id` on this request.
     ///
     /// A trusted host request filter can call this after it has authenticated
@@ -1776,6 +1800,7 @@ impl Relay {
                 });
                 let ingress = EmbeddedIngress {
                     router,
+                    peer_tunnel_enabled: false,
                     path_prefix: Arc::from(embedded.path_prefix.as_deref().unwrap_or_default()),
                     cancel: cancel.clone(),
                     connections: Arc::new(tokio::sync::Semaphore::new(embedded.max_connections)),
@@ -1835,6 +1860,7 @@ mod embedded_ingress_policy_tests {
     fn ingress() -> EmbeddedIngress {
         EmbeddedIngress {
             router: Router::new().route("/test", get(|| async { "reached" })),
+            peer_tunnel_enabled: false,
             path_prefix: Arc::from(""),
             cancel: CancellationToken::new(),
             connections: Arc::new(tokio::sync::Semaphore::new(2)),

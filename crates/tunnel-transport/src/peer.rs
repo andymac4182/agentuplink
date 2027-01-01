@@ -20,6 +20,7 @@ mod refusal;
 mod server;
 mod streams;
 mod tcp;
+mod tunnel;
 mod wire;
 
 #[cfg(all(test, feature = "http3"))]
@@ -52,7 +53,11 @@ pub use streams::{
     PeerClientRecv, PeerClientSend, PeerClientStream, PeerServerRecv, PeerServerSend,
     PeerServerStream,
 };
+pub use tcp::connect_wss_peer_tunnel;
 pub use tcp::{PeerCarrier, PeerTcpListener, UnknownPeerCarrier};
+pub use tunnel::{
+    PeerTunnelConnectFuture, PeerTunnelConnector, PeerTunnelIo, PeerTunnelRoute, PeerTunnelStream,
+};
 
 use tokio::time::Instant;
 

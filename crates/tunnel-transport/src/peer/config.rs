@@ -640,6 +640,13 @@ impl PeerDestination {
         self
     }
 
+    /// The canonical relay ID used for pooling and admission, when the caller
+    /// supplied one from authenticated membership.
+    #[must_use]
+    pub fn peer_id(&self) -> Option<&str> {
+        self.peer_id.as_deref()
+    }
+
     pub(super) fn admission_key(&self) -> &str {
         self.peer_id.as_deref().unwrap_or(&self.server_name)
     }

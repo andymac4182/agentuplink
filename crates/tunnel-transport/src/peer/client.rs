@@ -29,9 +29,9 @@ use super::{
     ClientConnection, ClientConnectionEvents, ConnectionTasks, PeerAdmission,
     PeerAdmissionDirectory, PeerClientStream, PeerConnectionHandle, PeerDestination, PeerEndpoint,
     PeerLink, PeerPinSnapshot, PeerPolicyId, PeerPool, PeerPoolConnectionStats, PeerPoolStats,
-    PeerRequestPolicy, PeerTransportError, PeerTransportLimits, RequestSender, SharedPeerPins,
-    VerifyPinSnapshot, choice, map_probe_error, observe_h2_goaway, spawn_pin_watcher, tcp,
-    with_checkout_deadline,
+    PeerRequestPolicy, PeerTransportError, PeerTransportLimits, PeerTunnelConnector,
+    PeerTunnelRoute, PeerTunnelStream, RequestSender, SharedPeerPins, VerifyPinSnapshot, choice,
+    map_probe_error, observe_h2_goaway, spawn_pin_watcher, tcp, with_checkout_deadline,
 };
 #[cfg(feature = "http3")]
 use super::{ClientConnectionEvent, publish_client_connection_event, remote_goaway_observed};
@@ -47,6 +47,14 @@ pub(super) struct Dialed {
     pub(super) identity: TlsIdentity,
     pub(super) sender: RequestSender,
     pub(super) driver_task: JoinHandle<Result<(), PeerTransportError>>,
+}
+
+struct TcpConnectionSetup<'a> {
+    deadline: Instant,
+    connection_cancel: &'a CancellationToken,
+    last_look: &'a LastLook,
+    phase: &'a Arc<ClientConnectionEvents>,
+    tunnel: Option<PeerTunnelStream>,
 }
 
 #[cfg(feature = "http3")]
@@ -74,6 +82,8 @@ pub struct PeerClient {
     pub(super) local_identity: Option<Arc<crate::RotatingPeerIdentity>>,
     /// What this client dials over, the preferred one first.
     pub(super) dialers: Arc<[choice::Dialer]>,
+    /// Optional caller-owned route selector for each new physical connection.
+    pub(super) peer_tunnel_connector: Option<Arc<dyn PeerTunnelConnector>>,
 }
 
 impl PeerClient {
@@ -156,6 +166,7 @@ impl PeerClient {
             limits,
             local_identity: None,
             dialers,
+            peer_tunnel_connector: None,
         })
     }
 
@@ -199,6 +210,22 @@ impl PeerClient {
     #[must_use]
     pub fn with_local_identity(mut self, identity: Arc<crate::RotatingPeerIdentity>) -> Self {
         self.local_identity = Some(identity);
+        self.policy = PeerPolicyId::unique();
+        self
+    }
+
+    /// Select a direct or caller-owned byte-stream tunnel for each new peer
+    /// connection. Tunnel streams carry the normal peer mTLS and HTTP/2
+    /// handshake, preserving the peer certificate, hostname, and pin checks.
+    /// A connector error fails the dial without a direct fallback. A tunnel
+    /// route requires an HTTP/2 carrier in this client's configured list.
+    ///
+    /// Installing a connector starts a new pool policy, so an existing direct
+    /// connection cannot be reused by the returned client.
+    #[must_use]
+    pub fn with_peer_tunnel_connector(mut self, connector: Arc<dyn PeerTunnelConnector>) -> Self {
+        self.peer_tunnel_connector = Some(connector);
+        self.pool = PeerPool::default();
         self.policy = PeerPolicyId::unique();
         self
     }
@@ -458,21 +485,48 @@ impl PeerClient {
     ) -> Result<Arc<ClientConnection>, PeerTransportError> {
         let attempt_budget = connection_admission.budget().clone();
         let mut first_admission = Some(connection_admission);
-        let (reached, connection_admission) =
-            choice::first_to_connect(&self.dialers, order, deadline, |carrier| {
-                let initial = first_admission.take();
-                let budget = attempt_budget.clone();
-                let destination = destination.clone();
-                let client = self;
-                async move {
-                    let admission =
-                        Self::reserve_carrier_attempt(&budget, initial, deadline).await?;
-                    let until = choice::attempt_deadline(&budget, order, carrier, deadline);
-                    let reached = client.reach(&destination, until, carrier).await?;
-                    Ok((reached, admission))
-                }
-            })
-            .await?;
+        let route = match &self.peer_tunnel_connector {
+            Some(connector) => Some(
+                with_checkout_deadline(&self.cancel, deadline, connector.connect(&destination))
+                    .await??,
+            ),
+            None => None,
+        };
+        let (reached, connection_admission) = match route {
+            Some(PeerTunnelRoute::Tunnel(stream)) => {
+                let carrier = self
+                    .dialers
+                    .iter()
+                    .position(|dialer| dialer.carrier() == super::PeerCarrier::Http2)
+                    .ok_or(PeerTransportError::CarriersNotConfigured)?;
+                let admission = Self::reserve_carrier_attempt(
+                    &attempt_budget,
+                    first_admission.take(),
+                    deadline,
+                )
+                .await?;
+                let reached =
+                    Box::pin(self.reach(&destination, deadline, carrier, Some(stream))).await?;
+                (reached, admission)
+            }
+            Some(PeerTunnelRoute::Direct) | None => {
+                choice::first_to_connect(&self.dialers, order, deadline, |carrier| {
+                    let initial = first_admission.take();
+                    let budget = attempt_budget.clone();
+                    let destination = destination.clone();
+                    let client = self;
+                    async move {
+                        let admission =
+                            Self::reserve_carrier_attempt(&budget, initial, deadline).await?;
+                        let until = choice::attempt_deadline(&budget, order, carrier, deadline);
+                        let reached =
+                            Box::pin(client.reach(&destination, until, carrier, None)).await?;
+                        Ok((reached, admission))
+                    }
+                })
+                .await?
+            }
+        };
         let (carrier, dialed, connection_cancel, phase, usage, last_look) = reached.into_parts();
         let Dialed {
             link: connection,
@@ -540,20 +594,34 @@ impl PeerClient {
     }
 
     /// Connect to `destination` over one carrier.
-    pub(super) async fn reach(
+    async fn reach(
         &self,
         destination: &PeerDestination,
         deadline: Instant,
         carrier: usize,
+        tunnel: Option<PeerTunnelStream>,
     ) -> Result<choice::Reached, PeerTransportError> {
         let cancel = self.cancel.child_token();
         let phase = Arc::new(ClientConnectionEvents::default());
         let usage = LinkUsage::new(self.limits.max_streams_per_connection);
         let last_look = LastLook::default();
+        if tunnel.is_some() && self.dialers[carrier].carrier() != super::PeerCarrier::Http2 {
+            return Err(PeerTransportError::CarriersNotConfigured);
+        }
         let dialed = match &self.dialers[carrier] {
             choice::Dialer::Tcp(dialer) => {
-                self.dial_tcp(dialer, destination, deadline, &cancel, &last_look, &phase)
-                    .await?
+                self.dial_tcp(
+                    dialer,
+                    destination,
+                    TcpConnectionSetup {
+                        deadline,
+                        connection_cancel: &cancel,
+                        last_look: &last_look,
+                        phase: &phase,
+                        tunnel,
+                    },
+                )
+                .await?
             }
             #[cfg(feature = "http3")]
             choice::Dialer::Quic => {
@@ -573,20 +641,25 @@ impl PeerClient {
 
     /// Connect over TCP: the same checks as [`Self::dial_quic`], on another
     /// carrier.
-    pub(super) async fn dial_tcp(
+    async fn dial_tcp(
         &self,
         dialer: &tcp::TcpDialer,
         destination: &PeerDestination,
-        deadline: Instant,
-        connection_cancel: &CancellationToken,
-        last_look: &LastLook,
-        phase: &Arc<ClientConnectionEvents>,
+        setup: TcpConnectionSetup<'_>,
     ) -> Result<Dialed, PeerTransportError> {
-        let (io, identity, peer_identity) = with_checkout_deadline(
-            &self.cancel,
+        let TcpConnectionSetup {
             deadline,
-            dialer.dial(destination, &self.limits, deadline),
-        )
+            connection_cancel,
+            last_look,
+            phase,
+            tunnel,
+        } = setup;
+        let (io, identity, peer_identity) = with_checkout_deadline(&self.cancel, deadline, async {
+            match tunnel {
+                Some(stream) => dialer.dial_tunneled(stream, destination, deadline).await,
+                None => dialer.dial(destination, &self.limits, deadline).await,
+            }
+        })
         .await??;
         self.pin_provider
             .snapshot()

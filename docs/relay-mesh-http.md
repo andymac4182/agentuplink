@@ -273,8 +273,55 @@ through HAProxy 2.8. A proxy must allow WebSockets for the first, stream both
 ways for the second, and not end a connection that is quiet for less than 15
 seconds. The table's hosts themselves were not tried.
 
-A signed `peer_endpoint` is an IP address and a port. So a relay behind a
-public `https://` host name that the platform serves cannot be a peer yet.
+### Clusters behind an HTTPS load balancer
+
+An embedded relay using Redis membership can reach another pool through
+a WebSocket on its load balancer. The pools must already share one trust
+domain, incarnation, catalog and peer lease scope. A cluster here is the
+set of relays that can dial one another directly. This feature does not
+replicate a catalog between regions.
+
+1. Build a `startup::PeerCluster` for each pool. Use its `node_id` method
+   with a unique instance name for the embedded builder and relay options.
+   For example, `blue.n2` is a certified member of pool `blue`. Keep this
+   identity stable across a process restart. The boot fence still changes.
+2. Set `EmbeddedRedisClusterBuilder::with_peer_tunnel_connector`. The
+   connector runs once for each new physical connection, including probes.
+   Check the verified destination's `peer_id()`. Return `Direct` only for
+   a successful local match from `PeerCluster::remote`. For a remote
+   member, resolve the cluster through a trusted allowlist, obtain a fresh
+   authorization header and call `connect_wss_peer_tunnel` with the chosen
+   hostname, verified TLS settings, target node ID and deadline. Reject
+   unknown destinations. Treat invalid identities and failed upgrades as
+   errors. Never fall back to the remote private address.
+3. After installing the application filters, call
+   `ingress.with_peer_tunnel(relay.cluster_peer_tunnel(authorize)?)`.
+   The separate authorization callback must authenticate the proxy hop or
+   validate credentials. Restrict the private route to approved senders.
+   An ordinary caller must never be able to reach this handler. Terminate
+   outer TLS at the proxy and forward the HTTP/1.1 upgrade unchanged,
+   preserving the target and subprotocol headers. Disable proxy retries.
+4. Test during warmup. Only an explicitly installed peer tunnel receives
+   this additional GET allowance. The owner still requires the existing
+   peer certificates and pins. No public caller or device gets a warmup
+   exception. Keep the old deployment URL available while its exits drain.
+
+The carrier uses `GET /internal/v1/peer/tunnel`, subprotocol
+`agentuplink-peer.v1` and one `x-agentuplink-peer-target` node ID. The
+landing relay resolves that ID in its fresh, verified local membership
+and streams binary messages to the private listener. It cannot open a
+request-supplied host or port. The inner HTTP/2 peer connection runs over
+mutual TLS between the source and the selected owner. This preserves the
+single peer hop even when the load balancer selected a third relay.
+The owner rechecks the caller, grants and ownership as usual. An uncertain
+write remains uncertain if the connection breaks.
+
+Introduce a new shared lease scope when moving from isolated rosters.
+Direct-only peers need a compatible rollout before the new route can be
+used. Each new cluster must be reachable while warming up. Keep the
+combined roster within the Redis membership limit. If private addresses
+can overlap, allocate distinct peer endpoints before sharing a roster.
+Standalone signed endpoints still use an IP address and port.
 
 ## How it was measured
 

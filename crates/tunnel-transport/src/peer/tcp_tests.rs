@@ -1,6 +1,9 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use tokio::io::AsyncWriteExt as _;
+use futures_util::{SinkExt as _, StreamExt as _};
+use rcgen::{CertificateParams, KeyPair, PKCS_ECDSA_P256_SHA256};
+use rustls::pki_types::PrivatePkcs8KeyDer;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use super::super::PeerServerStream;
 use super::*;
@@ -191,6 +194,116 @@ fn peer() -> (TlsIdentity, SharedPeerPins) {
 fn test_peer_identity() -> PeerIdentity {
     let certificate = rustls::pki_types::CertificateDer::from(vec![1]);
     PeerIdentity::from_verified_certificates(&[certificate]).expect("peer certificate")
+}
+
+fn wss_configs() -> (Arc<rustls::ServerConfig>, Arc<rustls::ClientConfig>) {
+    let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("key");
+    let certificate = CertificateParams::new(vec!["127.0.0.1".to_owned()])
+        .expect("parameters")
+        .self_signed(&key)
+        .expect("certificate");
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(certificate.der().clone()).expect("root");
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let versions = &[&rustls::version::TLS13];
+    let server = rustls::ServerConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(versions)
+        .expect("versions")
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![certificate.der().clone()],
+            PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+        )
+        .expect("server config");
+    let client = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(versions)
+        .expect("versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    (Arc::new(server), Arc::new(client))
+}
+
+#[tokio::test]
+async fn wss_peer_tunnel_verifies_tls_and_checks_the_upgrade_contract() {
+    use tokio_tungstenite::tungstenite::{
+        Message,
+        handshake::server::{ErrorResponse, Request as Upgrade, Response as Answer},
+    };
+
+    let (server_config, client_config) = wss_configs();
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
+    let address = listener.local_addr().expect("address");
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.expect("tcp");
+        let secured = TlsAcceptor::from(server_config)
+            .accept(tcp)
+            .await
+            .expect("outer TLS");
+        #[allow(clippy::result_large_err)]
+        let check = |request: &Upgrade, mut answer: Answer| -> Result<Answer, ErrorResponse> {
+            assert_eq!(request.uri().path(), TUNNEL_PATH);
+            assert_eq!(
+                request
+                    .headers()
+                    .get(http::header::SEC_WEBSOCKET_PROTOCOL)
+                    .and_then(|value| value.to_str().ok()),
+                Some(TUNNEL_PROTOCOL)
+            );
+            assert_eq!(
+                request
+                    .headers()
+                    .get("x-agentuplink-peer-target")
+                    .and_then(|value| value.to_str().ok()),
+                Some("relay-target")
+            );
+            assert_eq!(
+                request
+                    .headers()
+                    .get(http::header::AUTHORIZATION)
+                    .and_then(|value| value.to_str().ok()),
+                Some("Bearer synthetic-secret")
+            );
+            answer.headers_mut().insert(
+                http::header::SEC_WEBSOCKET_PROTOCOL,
+                http::HeaderValue::from_static(TUNNEL_PROTOCOL),
+            );
+            Ok(answer)
+        };
+        let mut socket = tokio_tungstenite::accept_hdr_async_with_config(
+            secured,
+            check,
+            Some(websocket_config()),
+        )
+        .await
+        .expect("WebSocket upgrade");
+        if let Some(Ok(Message::Binary(bytes))) = socket.next().await {
+            let _ = socket.send(Message::Binary(bytes)).await;
+        }
+    });
+
+    let authorization = http::HeaderValue::from_static("Bearer synthetic-secret");
+    let mut tunnel = connect_wss_peer_tunnel(
+        "127.0.0.1",
+        address.port(),
+        "relay-target",
+        Some(authorization),
+        client_config,
+        Instant::now() + Duration::from_secs(3),
+    )
+    .await
+    .expect("verified WSS tunnel");
+    tunnel
+        .write_all(b"loopback tunnel bytes")
+        .await
+        .expect("write");
+    tunnel.flush().await.expect("flush");
+    let mut echoed = [0; 21];
+    tokio::time::timeout(Duration::from_secs(3), tunnel.read_exact(&mut echoed))
+        .await
+        .expect("bounded read")
+        .expect("echo");
+    assert_eq!(&echoed, b"loopback tunnel bytes");
+    server.await.expect("server task");
 }
 
 /// A remote GOAWAY is observable without EOF while stream 1 remains open.

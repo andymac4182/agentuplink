@@ -58,9 +58,10 @@ use super::{
     ConnectionDrain, DiagnosticsSlot, DrainEvent, FORCED_JOIN_GRACE, PeerAdmissionDirectory,
     PeerConnectionDrain, PeerDestination, PeerRequestHandler, PeerRequestPolicy,
     PeerServerConnectionDiagnostics, PeerServerStream, PeerShutdownMode, PeerTransportError,
-    PeerTransportLimits, Places, PlannedDrainSignal, PlannedDrainStep, SharedPeerPins,
-    VerifyPinSnapshot, drain_peer_tasks_without_recording_task_errors, join_handle_until,
-    join_handle_until_bounded, map_probe_error, request_outcome, spawn_pin_watcher, stream_budgets,
+    PeerTransportLimits, PeerTunnelStream, Places, PlannedDrainSignal, PlannedDrainStep,
+    SharedPeerPins, VerifyPinSnapshot, drain_peer_tasks_without_recording_task_errors,
+    join_handle_until, join_handle_until_bounded, map_probe_error, request_outcome,
+    spawn_pin_watcher, stream_budgets,
     wire::{ServerRx, ServerTx},
 };
 use crate::{
@@ -78,6 +79,10 @@ const H1_ALPN: &[u8] = b"http/1.1";
 /// The most a WebSocket message carries. Smaller ones cost framing; larger
 /// ones only wait longer in a proxy.
 const MESSAGE_BYTES: usize = 64 * 1024;
+/// Upper bounds for values copied into the outbound WebSocket upgrade.
+const MAX_TUNNEL_HOST_BYTES: usize = 253;
+const MAX_TUNNEL_TARGET_BYTES: usize = 256;
+const MAX_TUNNEL_AUTH_BYTES: usize = 8 * 1024;
 /// Unsent bytes the kernel takes before a socket stops being writable.
 ///
 /// All of a peer's requests share the connection, so whatever is already in
@@ -212,6 +217,22 @@ impl TcpDialer {
         })
     }
 
+    /// Establish the same inner peer TLS and HTTP/2 connection over a stream
+    /// that a caller has already routed and secured.
+    pub(super) async fn dial_tunneled(
+        &self,
+        stream: PeerTunnelStream,
+        destination: &PeerDestination,
+        deadline: Instant,
+    ) -> Result<(Watched, TlsIdentity, PeerIdentity), PeerTransportError> {
+        if self.carrier != PeerCarrier::Http2 {
+            return Err(PeerTransportError::Quic(
+                "peer tunnel route requires the HTTP/2 carrier".to_owned(),
+            ));
+        }
+        self.secure_over(stream, destination, deadline).await
+    }
+
     async fn connect(&self, address: SocketAddr) -> std::io::Result<TcpStream> {
         let socket = if address.is_ipv4() {
             TcpSocket::new_v4()?
@@ -243,6 +264,15 @@ impl TcpDialer {
             PeerCarrier::Http1Plain => open_websocket(stream, destination).await?,
             PeerCarrier::Http3 | PeerCarrier::Http2 | PeerCarrier::Http1 => Box::new(stream),
         };
+        self.secure_over(outside, destination, deadline).await
+    }
+
+    async fn secure_over(
+        &self,
+        outside: BoxIo,
+        destination: &PeerDestination,
+        deadline: Instant,
+    ) -> Result<(Watched, TlsIdentity, PeerIdentity), PeerTransportError> {
         let name = ServerName::try_from(destination.server_name.clone())
             .map_err(|_| PeerTransportError::Quic("invalid peer server name".to_owned()))?;
         let (peer_identity, secured) = if self.carrier == PeerCarrier::Http1 {
@@ -503,9 +533,7 @@ fn tune(stream: &TcpStream, limits: &PeerTransportLimits) {
     let _ = (UNSENT_BYTES, limits);
 }
 
-trait Io: AsyncRead + AsyncWrite + Send + Unpin {}
-impl<T: AsyncRead + AsyncWrite + Send + Unpin> Io for T {}
-type BoxIo = Box<dyn Io>;
+type BoxIo = PeerTunnelStream;
 
 /// The end of a connection this side has finished with.
 ///
@@ -692,10 +720,11 @@ fn websocket_config() -> WebSocketConfig {
         .read_buffer_size(READ_BYTES)
         .max_message_size(Some(2 * MESSAGE_BYTES))
         .max_frame_size(Some(2 * MESSAGE_BYTES))
+        .max_write_buffer_size(2 * MESSAGE_BYTES)
         .write_buffer_size(0)
 }
 
-impl<S: Io> AsyncRead for WebSocketIo<S> {
+impl<S: super::PeerTunnelIo> AsyncRead for WebSocketIo<S> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         context: &mut Context<'_>,
@@ -718,7 +747,7 @@ impl<S: Io> AsyncRead for WebSocketIo<S> {
     }
 }
 
-impl<S: Io> AsyncWrite for WebSocketIo<S> {
+impl<S: super::PeerTunnelIo> AsyncWrite for WebSocketIo<S> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         context: &mut Context<'_>,
@@ -751,7 +780,7 @@ impl<S: Io> AsyncWrite for WebSocketIo<S> {
     }
 }
 
-async fn open_websocket<S: Io + 'static>(
+async fn open_websocket<S: super::PeerTunnelIo + 'static>(
     stream: S,
     destination: &PeerDestination,
 ) -> Result<BoxIo, PeerTransportError> {
@@ -774,7 +803,122 @@ async fn open_websocket<S: Io + 'static>(
     }))
 }
 
-async fn accept_websocket<S: Io + 'static>(stream: S) -> Result<BoxIo, PeerTransportError> {
+/// Connect to a verified HTTPS WebSocket gateway tunnel for `target_node_id`.
+///
+/// The gateway TLS connection verifies `host` using the caller's roots and
+/// client identity. TLS resumption and early data are disabled so each
+/// upgrade performs a fresh, fully verified handshake. After the gateway
+/// accepts the WebSocket, callers can pass the returned stream to
+/// [`PeerClient::with_peer_tunnel_connector`](super::PeerClient::with_peer_tunnel_connector)
+/// and the usual end-to-end peer mTLS runs over it.
+///
+/// The endpoint and protocol are fixed to `/internal/v1/peer/tunnel` and
+/// `agentuplink-peer.v1`. Redirects are never followed. The optional
+/// authorization value is marked sensitive before being sent and is not
+/// included in any returned error.
+///
+/// # Errors
+/// Returns a transport error for invalid input, a failed TLS or WebSocket
+/// handshake, an unexpected upgrade response, or an expired `deadline`.
+pub async fn connect_wss_peer_tunnel(
+    host: &str,
+    port: u16,
+    target_node_id: &str,
+    authorization: Option<http::HeaderValue>,
+    tls: Arc<rustls::ClientConfig>,
+    deadline: Instant,
+) -> Result<super::PeerTunnelStream, PeerTransportError> {
+    use std::net::IpAddr;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    if host.is_empty()
+        || host.len() > MAX_TUNNEL_HOST_BYTES
+        || port == 0
+        || target_node_id.is_empty()
+        || target_node_id.len() > MAX_TUNNEL_TARGET_BYTES
+        || authorization
+            .as_ref()
+            .is_some_and(|value| value.as_bytes().len() > MAX_TUNNEL_AUTH_BYTES)
+    {
+        return Err(PeerTransportError::InvalidLimits);
+    }
+    let authority_host = match host.parse::<IpAddr>() {
+        Ok(IpAddr::V6(address)) => format!("[{address}]"),
+        Ok(IpAddr::V4(address)) => address.to_string(),
+        Err(_) => host.to_owned(),
+    };
+    let authority = format!("{authority_host}:{port}");
+    if authority.contains('@') || authority.chars().any(char::is_whitespace) {
+        return Err(PeerTransportError::InvalidLimits);
+    }
+    let mut request = format!("wss://{authority}{TUNNEL_PATH}")
+        .into_client_request()
+        .map_err(|_| PeerTransportError::InvalidLimits)?;
+    request.headers_mut().insert(
+        http::header::SEC_WEBSOCKET_PROTOCOL,
+        http::HeaderValue::from_static(TUNNEL_PROTOCOL),
+    );
+    let target = http::HeaderValue::from_str(target_node_id)
+        .map_err(|_| PeerTransportError::InvalidLimits)?;
+    request.headers_mut().insert(
+        http::HeaderName::from_static("x-agentuplink-peer-target"),
+        target,
+    );
+    if let Some(mut authorization) = authorization {
+        authorization.set_sensitive(true);
+        request
+            .headers_mut()
+            .insert(http::header::AUTHORIZATION, authorization);
+    }
+
+    let server_name = match host.parse::<IpAddr>() {
+        Ok(address) => ServerName::IpAddress(address.into()),
+        Err(_) => {
+            ServerName::try_from(host.to_owned()).map_err(|_| PeerTransportError::InvalidLimits)?
+        }
+    };
+    let tcp = timeout_at(deadline, TcpStream::connect((host, port)))
+        .await
+        .map_err(|_| PeerTransportError::Timeout)?
+        .map_err(|_| PeerTransportError::Quic("WSS peer tunnel connection failed".to_owned()))?;
+    let mut config = (*tls).clone();
+    config.alpn_protocols = vec![H1_ALPN.to_vec()];
+    config.resumption = rustls::client::Resumption::disabled();
+    config.enable_early_data = false;
+    config.enable_sni = true;
+    let secured = timeout_at(
+        deadline,
+        TlsConnector::from(Arc::new(config)).connect(server_name, tcp),
+    )
+    .await
+    .map_err(|_| PeerTransportError::Timeout)?
+    .map_err(|_| PeerTransportError::Quic("WSS peer tunnel TLS failed".to_owned()))?;
+    let (socket, response) = timeout_at(
+        deadline,
+        tokio_tungstenite::client_async_with_config(request, secured, Some(websocket_config())),
+    )
+    .await
+    .map_err(|_| PeerTransportError::Timeout)?
+    .map_err(|_| PeerTransportError::Quic("WSS peer tunnel upgrade failed".to_owned()))?;
+    if response.status() != StatusCode::SWITCHING_PROTOCOLS
+        || response
+            .headers()
+            .get(http::header::SEC_WEBSOCKET_PROTOCOL)
+            .is_none_or(|protocol| protocol != TUNNEL_PROTOCOL)
+    {
+        return Err(PeerTransportError::Quic(
+            "WSS peer tunnel returned an unexpected upgrade response".to_owned(),
+        ));
+    }
+    Ok(Box::new(WebSocketIo {
+        socket,
+        unread: Unread::default(),
+    }))
+}
+
+async fn accept_websocket<S: super::PeerTunnelIo + 'static>(
+    stream: S,
+) -> Result<BoxIo, PeerTransportError> {
     use tokio_tungstenite::tungstenite::handshake::server::{
         ErrorResponse, Request as Upgrade, Response as Answer,
     };

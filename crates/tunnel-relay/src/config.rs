@@ -27,7 +27,7 @@ use tunnel_relay_engine::{
     },
 };
 use tunnel_tcp_start::{Mode, TcpStart};
-use tunnel_transport::PeerCarrier;
+use tunnel_transport::{PeerCarrier, PeerTunnelConnector};
 
 use crate::redis_connection::RedisTlsMaterialPaths;
 
@@ -220,6 +220,11 @@ pub struct ServeConfig {
     /// cluster. This profile cannot be selected from a standalone file.
     #[serde(skip)]
     pub(crate) embedded_namespace_cluster: Option<RedisClusterNamespaceConfig>,
+    /// A host-owned connector for outgoing embedded-cluster peer connections.
+    /// It is never accepted from a file and is installed before peer
+    /// membership/readiness starts.
+    #[serde(skip)]
+    pub(crate) embedded_peer_tunnel_connector: Option<Arc<dyn PeerTunnelConnector>>,
     #[serde(default)]
     pub redis_tls_root_ca_path: Option<PathBuf>,
     #[serde(default)]
@@ -781,6 +786,7 @@ impl EmbeddedConfig {
 #[derive(Clone)]
 pub struct EmbeddedRedisClusterBuilder {
     namespace_cluster: Option<RedisClusterNamespaceConfig>,
+    peer_tunnel_connector: Option<Arc<dyn PeerTunnelConnector>>,
     redis_url: String,
     redis_namespace: String,
     deployment_incarnation: String,
@@ -832,6 +838,7 @@ impl EmbeddedRedisClusterBuilder {
     ) -> Self {
         Self {
             namespace_cluster: None,
+            peer_tunnel_connector: None,
             redis_url: redis_url.into(),
             redis_namespace: redis_namespace.into(),
             deployment_incarnation: deployment_incarnation.into(),
@@ -890,6 +897,18 @@ impl EmbeddedRedisClusterBuilder {
     #[must_use]
     pub fn with_namespace_cluster(mut self, policy: RedisClusterNamespaceConfig) -> Self {
         self.namespace_cluster = Some(policy);
+        self
+    }
+
+    /// Route outgoing HTTP/2 peer connections through a host-owned connector.
+    ///
+    /// This opt-in is available only through the embedded Redis cluster
+    /// builder, whose membership profile accepts HTTP/2 peers only. The
+    /// default leaves outgoing connections direct. The connector is installed
+    /// before membership bootstrap and peer readiness probes begin.
+    #[must_use]
+    pub fn with_peer_tunnel_connector(mut self, connector: Arc<dyn PeerTunnelConnector>) -> Self {
+        self.peer_tunnel_connector = Some(connector);
         self
     }
 
@@ -1046,6 +1065,7 @@ impl EmbeddedRedisClusterBuilder {
         ))))
         .map_err(invalid)?;
         config.embedded_namespace_cluster = self.namespace_cluster;
+        config.embedded_peer_tunnel_connector = self.peer_tunnel_connector;
         config.redis_url = self.redis_url;
         config.node_id = self.node_id;
         config.deployment_incarnation = self.deployment_incarnation;
