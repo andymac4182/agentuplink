@@ -5104,8 +5104,31 @@ converting the owned certificate chain. After reusing the stored
 chain there as well, Rustls 0.23.49 passed 263 default-feature unit
 tests and a locked no-std library check with `ring,tls12`.
 All 149 transport library tests with HTTP/3 enabled also passed,
-including QUIC credit and peer lifecycle tests. Authenticated
-release resource measurements remain pending.
+including QUIC credit and peer lifecycle tests.
+
+#### First matched release comparison
+
+The [16 matched arms](evidence/mesh/shared-tls-peer-certificates/paired.csv)
+verified 393,216 exchanges. Both arms used the same exit and fixture
+with one configured worker per server. The relay differed only in
+the verified certificate-chain storage. The
+[host record](evidence/mesh/shared-tls-peer-certificates/host.txt)
+pins the physical arm64 host, counter preflight and binaries.
+The [readiness receipt](evidence/mesh/shared-tls-peer-certificates/rechecks.jsonl)
+records one 461-byte warm-up recheck in the first large-message
+candidate arm. The successful recheck confirmed zero queue and
+replay before counters started.
+
+| Workload | Instructions/exchange | Switches/exchange | Ready heap KiB | Open heap KiB | Touched stack KiB | Exchanges/s | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 × 16 KiB | 643,948 → 643,663 | 0.756 → 0.769 | 1,409.7 → 1,337.1 | 2,099.7 → 2,026.9 | 240 → 240 | 17,392 → 17,300 | 2.020 → 1.983 |
+| 64 × 1 KiB | 178,263 → 179,386 | 0.978 → 0.964 | 1,409.7 → 1,337.1 | 2,624.3 → 2,551.0 | 240 → 240 | 26,904 → 28,372 | 2.255 → 2.228 |
+
+Ready heap fell about 72.6 KiB on both workloads. Open heap was
+lower in three of four large-message pairs and all four
+small-message pairs. The instruction and switch effects were mixed.
+A repeat with the same pinned binaries and live acceptance are
+pending before product qualification.
 
 ### Reuse the local consumer cancellation future
 

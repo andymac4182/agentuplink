@@ -1,0 +1,22 @@
+Physical arm64 macOS 27.0, MBX reservation of two CPUs.
+Control source: 2e0aef37da7ee74adb7cbe999849a42c696078b5
+Candidate: same source plus experiments/share-resumed-peer-certificates.patch.
+Runner: same bounded-warmup patch applied to both arms, no status listener.
+Fri Jan  1 07:52:06 UTC 2027
+arm64
+27.0
+17:52  up 58 days,  2:44, 1 user, load averages: 1.82 2.87 2.92
+OpenSSL 3.6.4 25 Aug 2026 (Library: OpenSSL 3.6.4 25 Aug 2026)
+Redis server v=8.10.3 sha=00000000:1 malloc=libc bits=64 build=8322dd68b29d6d09
+Fri Jan  1 07:55:54 UTC 2027
+17:55  up 58 days,  2:47, 1 user, load averages: 1.98 2.76 2.89
+{"instructions": 224080335, "mach_calls": 0, "switches": 3, "threads": 1, "unix_calls": 2}
+
+Control SHA-256
+9ed68528a188c67f1ed0ef6a0d8497b2ffb8e3633e9b817f3927c1524f332098 tunnel-exit-node
+fd4c3ee2704121ccb900972907389f2bf13e5680bec2f71733308e5a6421d81e tunnel-mcp-fixture
+9209b92f0f969329404117dc6b990e02ce4ec7825024e881cd3f666553971693 tunnel-relay
+Candidate SHA-256
+9ed68528a188c67f1ed0ef6a0d8497b2ffb8e3633e9b817f3927c1524f332098 tunnel-exit-node
+fd4c3ee2704121ccb900972907389f2bf13e5680bec2f71733308e5a6421d81e tunnel-mcp-fixture
+fd5a0c4ba181f993905b8a1dab1a62ee46d526a9232a84a9d6ce72635c94ea1d tunnel-relay
