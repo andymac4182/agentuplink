@@ -1,0 +1,45 @@
+{
+  "catalog_tests_passed": 29,
+  "cluster_application_acceptance_passed": true,
+  "cluster_script_tests_passed": 10,
+  "completed_at": "2027-01-01T14:31:03Z",
+  "environment": "physical arm64 macOS, local Redis fixtures, Rust 1.100.1, one MBX Cargo job",
+  "hosted_run": {
+    "id": 53143155948,
+    "macos_m1": {
+      "canceled_before_steps_jobs": [
+        164568274949,
+        164582197310
+      ],
+      "queued_retry_job": 164587948362
+    },
+    "other_jobs_passed": 23
+  },
+  "live_tls_cluster_nodes": 6,
+  "log_sha256": {
+    "catalog.log": "b85e97cfebc4ce0b3d62207bc21ade028f448845e6a2b98093f59d36a272ab9f",
+    "cluster-script-test.log": "45629e08d8c41ba474e149425cf4477b6ed2d14afbd48b41a5dea35ddb36ae32",
+    "cluster.log": "3c46833493604196c98f851961080765eb5f57d4b7bc3184752ffd2aec9ad4f1",
+    "harness.log": "acc575176820fcdea5bf987759a0cd2b26eef66e85e0879708b2329e8a689f70",
+    "serve-config.log": "d007f1f159ab89f0e35b8da1fbb7d70bc909bcca069710a2c61c719de2e604a5"
+  },
+  "m1": {
+    "auth_rejections": 4,
+    "cli_echoes": 1,
+    "cli_smoke": 1,
+    "clients": 5,
+    "disconnects": 3,
+    "echo_requests": 22,
+    "list_assertions": 5,
+    "proxy_closes": 1,
+    "proxy_connections": 2,
+    "queue_rejections": 1,
+    "quota_assertions": 6,
+    "revocation_ms": 2
+  },
+  "redis_shutdown_logged": true,
+  "revision": "6d085e5ce4a0fc55ad7db7230e056aeb12d412dd",
+  "schema_version": 1,
+  "serve_config_validated": true,
+  "workspace_bins_built": true
+}
