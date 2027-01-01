@@ -622,7 +622,10 @@ async fn serve_with_listener_options_and_mode(
             if expected {
                 HANDSHAKES.started();
             } else if !HANDSHAKES.may_start(came, HANDSHAKE_PATIENCE).await {
-                tracing::debug!(%remote_addr, "too busy for one more handshake");
+                tracing::debug!(
+                    peer_ipv6 = remote_addr.is_ipv6(),
+                    "too busy for one more handshake"
+                );
                 return Ok(());
             }
             if let Some(placed) = &placed {
@@ -642,7 +645,11 @@ async fn serve_with_listener_options_and_mode(
                 placed,
             );
             if let Err(error) = served.await {
-                tracing::debug!(%remote_addr, ?error, "TLS/HTTP connection closed");
+                tracing::debug!(
+                    peer_ipv6 = remote_addr.is_ipv6(),
+                    ?error,
+                    "TLS/HTTP connection closed"
+                );
             }
             Ok::<(), TransportError>(())
         }
@@ -821,7 +828,7 @@ async fn serve_with_listener_options_and_mode(
                             )
                             .await
                             {
-                                tracing::debug!(%remote_addr, ?error, "TLS/HTTP connection closed");
+                                tracing::debug!(peer_ipv6 = remote_addr.is_ipv6(), ?error, "TLS/HTTP connection closed");
                             }
                             return Ok(());
                         }
@@ -1141,7 +1148,7 @@ fn set_accepted_nodelay(
     remote_addr: std::net::SocketAddr,
 ) {
     if let Err(error) = stream.set_nodelay(true) {
-        tracing::debug!(%remote_addr, %error, "TCP_NODELAY could not be set on an accepted socket");
+        tracing::debug!(peer_ipv6 = remote_addr.is_ipv6(), %error, "TCP_NODELAY could not be set on an accepted socket");
     }
     if let Some(diagnostics) = diagnostics {
         diagnostics.record_nodelay(stream.nodelay().unwrap_or(false));
@@ -1177,14 +1184,14 @@ fn configure_accepted_socket(
             .with_time(Duration::from_secs(30))
             .with_interval(Duration::from_secs(10));
         if let Err(error) = socket.set_tcp_keepalive(&asks) {
-            tracing::debug!(%remote_addr, %error, "keepalive could not be set for a caller");
+            tracing::debug!(peer_ipv6 = remote_addr.is_ipv6(), %error, "keepalive could not be set for a caller");
         }
     }
     #[cfg(target_os = "linux")]
     if let Some(name) = options.congestion
         && let Err(error) = SockRef::from(stream).set_tcp_congestion(name.as_bytes())
     {
-        tracing::debug!(%remote_addr, %error, "the host refused this congestion controller");
+        tracing::debug!(peer_ipv6 = remote_addr.is_ipv6(), %error, "the host refused this congestion controller");
     }
     if options.send_buffer_bytes.is_none() && options.diagnostics.is_none() {
         return Ok(());
@@ -1208,8 +1215,10 @@ fn configure_accepted_socket(
     if let Some(diagnostics) = &options.diagnostics {
         diagnostics.record_send_buffer_bytes(actual_bytes);
     }
+    // An ephemeral source address can identify a private endpoint or reuse
+    // its port later in a capture. Record the family without the IP or port.
     tracing::debug!(
-        %remote_addr,
+        peer_ipv6 = remote_addr.is_ipv6(),
         requested_send_buffer_bytes = options.send_buffer_bytes,
         accepted_send_buffer_bytes = actual_bytes,
         "configured accepted TCP socket"
