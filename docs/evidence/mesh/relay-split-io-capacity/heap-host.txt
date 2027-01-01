@@ -1,0 +1,7 @@
+Fri Jan  1 20:40:48 UTC 2027
+cbe96c6eae7a6d28bc13ef28793dcc3ec75453a8
+arm64
+27.0
+OpenSSL 3.6.4 25 Aug 2026 (Library: OpenSSL 3.6.4 25 Aug 2026)
+ad656fc02f6c1112e8bd76e0e050a8dcb83c85bc829a6441e68bb8eb3a0ac285  zone-reporter.dylib
+Fri Jan  1 20:41:56 UTC 2027

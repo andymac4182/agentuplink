@@ -20,12 +20,19 @@ def main():
     parser.add_argument("--pairs", type=int, choices=(1, 2, 4), default=4)
     parser.add_argument("--rounds", type=int, choices=(16, 512), default=512)
     parser.add_argument("--enable-tls-helper", action="store_true")
+    parser.add_argument("--candidate-relay-io-events", type=int, nargs=2, metavar=("IDLE", "BUSY"))
     args = parser.parse_args()
     if sys.platform != "darwin":
         parser.error("requires Darwin malloc zones")
     helper = "AGENTUPLINK_PROFILE_TLS_HELPER"
     if helper in os.environ:
         parser.error(f"unset {helper} before running the comparison")
+    idle = "AGENTUPLINK_PROFILE_IO_EVENTS"
+    busy = "AGENTUPLINK_PROFILE_BUSY_IO_EVENTS"
+    if idle in os.environ or busy in os.environ:
+        parser.error("unset both event-limit settings before the comparison")
+    if args.candidate_relay_io_events and min(args.candidate_relay_io_events) <= 0:
+        parser.error("event limits must be positive")
     os.environ["TOKIO_WORKER_THREADS"] = "1"
     if args.enable_tls_helper:
         os.environ[helper] = "1"
@@ -51,6 +58,9 @@ def main():
                 approved = {(bins / role).resolve(): verb for role, verb in roles.items()}
                 if not all(path.is_file() for path in approved):
                     raise RuntimeError("fixture binaries are missing")
+                settings = {}
+                if label == "candidate" and args.candidate_relay_io_events:
+                    settings = dict(zip((idle, busy), map(str, args.candidate_relay_io_events), strict=True))
                 with ExitStack() as cleanup:
                     reports = {}
 
@@ -76,9 +86,13 @@ def main():
                         streams=streams, size=size, rounds=args.rounds, stack_details=True,
                         skip_ready_memory=False, timing_only=False, after_close=True,
                     )
-                    with redirect_stdout(sys.stderr), patch.object(soak, "spawn", spawn), patch.dict(
-                        profile, {"memory": memory},
-                    ), profile["echo"].fixture(bins, 4 * 1024**2) as fixture:
+                    with (
+                        patch.dict(os.environ, settings),
+                        redirect_stdout(sys.stderr),
+                        patch.object(soak, "spawn", spawn),
+                        patch.dict(profile, {"memory": memory}),
+                        profile["echo"].fixture(bins, 4 * 1024**2) as fixture,
+                    ):
                         if set(reports) != {fixture.relay, fixture.devices["a"]["proc"]}:
                             raise RuntimeError("expected both and only the fixture's servers")
                         result = asyncio.run(profile["run"](fixture, workload, measure_counters=False))
@@ -86,7 +100,7 @@ def main():
                         raise RuntimeError("incomplete authenticated fixture")
                     print(json.dumps({
                         "method": "instrumented process-local malloc zone statistics",
-                        "pair": pair, "build": label, **result,
+                        "pair": pair, "build": label, "relay_io_events": settings, **result,
                     }), flush=True)
 
 

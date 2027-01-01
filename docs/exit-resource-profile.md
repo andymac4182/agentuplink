@@ -6766,3 +6766,25 @@ at `fb2fc37fb`. The experiment remains outside the four-metric gate.
 [Paired counters](evidence/mesh/relay-split-io-capacity/paired.csv)
 [Summary](evidence/mesh/relay-split-io-capacity/summary.csv)
 [Host and executable pins](evidence/mesh/relay-split-io-capacity/host.txt)
+
+The independent heap comparison used the same release in both arms,
+with the default against idle 256 and busy 32. All 16 fixtures verified
+393,216 exchanges, with zero warm-up rechecks. The reporter and fixture
+settings were otherwise identical.
+
+| Workload | Phase | Default live bytes | Split live bytes |
+| --- | --- | ---: | ---: |
+| 32 × 16 KiB | Ready | 1,328,336 | 1,304,784 |
+| 32 × 16 KiB | Open | 2,047,600 | 2,018,672 |
+| 64 × 1 KiB | Ready | 1,328,336 | 1,304,784 |
+| 64 × 1 KiB | Open | 2,569,968 | 2,540,144 |
+
+Every matched pair had lower instrumented open heap. At the medians,
+open heap fell by 28.3 and 29.1 KiB, respectively. Reproduce with the
+[process-local heap driver](experiments/process-local-heap/compare-auth-heap.py),
+the same experimental binary directory for both arms and
+`--candidate-relay-io-events 256 32`. The process-local reporter adds
+one thread and does not provide an official memory score.
+[Paired samples](evidence/mesh/relay-split-io-capacity/heap-paired.jsonl)
+[Summary](evidence/mesh/relay-split-io-capacity/heap-summary.csv)
+[Host and reporter pin](evidence/mesh/relay-split-io-capacity/heap-host.txt)
