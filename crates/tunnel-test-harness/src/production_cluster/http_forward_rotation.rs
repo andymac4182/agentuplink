@@ -946,6 +946,25 @@ impl Gate<'_> {
                         )
                     })
                     .collect::<Vec<_>>();
+                let stream_terminals = snapshot
+                    .stream_terminal_events
+                    .iter()
+                    .filter(|event| {
+                        event.session_id == self.session_id && event.stream_id == stream_id
+                    })
+                    .map(|event| {
+                        (
+                            event.reason,
+                            event.cause,
+                            event.authorization_failure_code,
+                            event.active_generation,
+                            event.rotations_completed,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                eprintln!(
+                    "http-forward rotation gate: stream terminal causes stream={stream_id} records={stream_terminals:?}"
+                );
                 let device = self.client.status_snapshot();
                 if let Ok(ingress) = self.ingress_snapshot().await {
                     eprintln!(
