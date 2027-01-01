@@ -284,6 +284,28 @@ control.
 The candidate cleared two upload floors and missed all four download floors.
 The control missed all eight floors. The full holdout remains open.
 
+
+### Lazy H2 receive deadline
+
+The [receive deadline experiment](experiments/lazy-h2-receive-deadline.patch)
+uses the same lazy timer for raw H2 receive and send-capacity polls. Its
+paused-clock control confirmed that ready data wins at the deadline and a
+pending read times out. The outer peer deadlines and flow-control accounting
+stay in use. Nine socket tests, eight in-memory tests and strict Clippy passed.
+Apply with `git apply --unidiff-zero` at `eec4a57cb`.
+
+The [32-window matched screen](evidence/mesh-mixed/lazy-h2-receive-deadline.json)
+used the immediate-send candidate as control and verified every window. The
+workloads, class limits and 95% throughput floors were unchanged.
+
+| H2 workload | Immediate-send median ratio | Lazy receive median ratio | Original floor |
+| --- | ---: | ---: | ---: |
+| Bulk upload | 93.1% | 92.3% | 95% |
+| Bulk download | 97.6% | 93.1% | 95% |
+
+Each binary cleared two of eight floors. The receive change stays
+experimental and the complete holdout remains open.
+
 ## Eight-stream holdout
 
 The split pool missed **1 of 32 latency limits** and

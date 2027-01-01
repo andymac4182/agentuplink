@@ -1,0 +1,108 @@
+diff --git a/crates/mesh-transport/src/http2.rs b/crates/mesh-transport/src/http2.rs
+index b570360bc1f1f20a47ef24b71e0a5438e5bac8c4..3393353d40d701fc619249a01e0d925e76129374 100644
+--- a/crates/mesh-transport/src/http2.rs
++++ b/crates/mesh-transport/src/http2.rs
+@@ -13,0 +14 @@ use std::{
++    pin::Pin,
+@@ -1023,3 +1024,9 @@ impl ReceiveBody {
+-                let next = timeout_at(deadline, self.stream.data())
+-                    .await
+-                    .map_err(|_| Error::Timeout)?;
++                let mut deadline_sleep = std::pin::pin!(None::<Sleep>);
++                let next = std::future::poll_fn(|context| {
++                    let next = self
++                        .stream
++                        .poll_data(context)
++                        .map(|next| next.transpose().map_err(|error| classify_h2_error(&error)));
++                    poll_h2_with_lazy_deadline(next, deadline, deadline_sleep.as_mut(), context)
++                })
++                .await?;
+@@ -1029 +1035,0 @@ impl ReceiveBody {
+-                let bytes = bytes.map_err(|error| classify_h2_error(&error))?;
+@@ -1044,0 +1051,29 @@ impl ReceiveBody {
++// Raw h2 polls do not consume Tokio's cooperative budget. Keep their
++// ready-first timeout behavior without creating a timer for ready polls.
++fn poll_h2_with_lazy_deadline<T>(
++    result: Poll<Result<T, Error>>,
++    deadline: Instant,
++    mut deadline_sleep: Pin<&mut Option<Sleep>>,
++    context: &mut Context<'_>,
++) -> Poll<Result<T, Error>> {
++    match result {
++        Poll::Ready(result) => Poll::Ready(result),
++        Poll::Pending => {
++            if deadline_sleep.as_ref().get_ref().is_none() {
++                deadline_sleep.set(Some(sleep_until(deadline)));
++            }
++            if deadline_sleep
++                .as_mut()
++                .as_pin_mut()
++                .expect("deadline sleep was initialized")
++                .poll(context)
++                .is_ready()
++            {
++                Poll::Ready(Err(Error::Timeout))
++            } else {
++                Poll::Pending
++            }
++        }
++    }
++}
++
+@@ -1063 +1098 @@ async fn send_h2_chunk(
+-            match stream
++            let capacity = stream
+@@ -1076,19 +1111,2 @@ async fn send_h2_chunk(
+-                }) {
+-                Poll::Ready(result) => Poll::Ready(result),
+-                Poll::Pending => {
+-                    if deadline_sleep.as_ref().get_ref().is_none() {
+-                        deadline_sleep.as_mut().set(Some(sleep_until(deadline)));
+-                    }
+-                    if deadline_sleep
+-                        .as_mut()
+-                        .as_pin_mut()
+-                        .expect("deadline sleep was initialized")
+-                        .poll(context)
+-                        .is_ready()
+-                    {
+-                        Poll::Ready(Err(Error::Timeout))
+-                    } else {
+-                        Poll::Pending
+-                    }
+-                }
+-            }
++                });
++            poll_h2_with_lazy_deadline(capacity, deadline, deadline_sleep.as_mut(), context)
+@@ -1268,0 +1287,31 @@ mod tests {
++
++    #[tokio::test(start_paused = true)]
++    async fn raw_h2_receive_deadline_keeps_ready_data_and_times_out_pending() {
++        let deadline = Instant::now() + Duration::from_secs(1);
++        tokio::time::advance(Duration::from_secs(1)).await;
++
++        let mut ready_sleep = std::pin::pin!(None::<Sleep>);
++        let ready = std::future::poll_fn(|context| {
++            Poll::Ready(poll_h2_with_lazy_deadline(
++                Poll::Ready(Ok(Some(Bytes::from_static(b"ready")))),
++                deadline,
++                ready_sleep.as_mut(),
++                context,
++            ))
++        })
++        .await;
++        assert_eq!(ready, Poll::Ready(Ok(Some(Bytes::from_static(b"ready")))));
++        assert!(ready_sleep.as_ref().get_ref().is_none());
++
++        let mut pending_sleep = std::pin::pin!(None::<Sleep>);
++        let pending: Poll<Result<Option<Bytes>, Error>> = std::future::poll_fn(|context| {
++            Poll::Ready(poll_h2_with_lazy_deadline(
++                Poll::Pending,
++                deadline,
++                pending_sleep.as_mut(),
++                context,
++            ))
++        })
++        .await;
++        assert_eq!(pending, Poll::Ready(Err(Error::Timeout)));
++    }
