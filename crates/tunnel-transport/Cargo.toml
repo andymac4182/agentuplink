@@ -70,7 +70,7 @@ mesh-http = { package = "meshmallow-http", path = "../mesh-http" }
 tunnel-identity = { path = "../tunnel-identity", features = ["peer-support"] }
 tunnel-rush = { path = "../tunnel-rush" }
 tunnel-tcp-start = { path = "../tunnel-tcp-start" }
-axum = { version = "0.8.9", default-features = false, features = ["http1", "http2", "tokio", "ws"] }
+axum = { version = "0.8.9", default-features = false, features = ["http1", "http2", "tokio"] }
 bytes = "1.12.2"
 futures-util = { version = "0.3.34", features = ["sink"] }
 h2 = "0.4.21"
@@ -96,6 +96,7 @@ tracing = "0.1.45"
 rustix = { version = "1.1.7", default-features = false, features = ["std"] }
 
 [dev-dependencies]
+axum = { version = "0.8.9", default-features = false, features = ["ws"] }
 tunnel-identity = { path = "../tunnel-identity", features = ["peer-generation"] }
 # The relay's own QUIC runtime, for `mesh_bench`.
 tunnel-masque = { path = "../tunnel-masque" }
