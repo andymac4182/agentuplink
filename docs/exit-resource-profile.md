@@ -4552,6 +4552,38 @@ pid=$(python3 -Bc 'import json,sys; print(json.load(open(sys.argv[1]))["pid"])' 
 python3 -B docs/experiments/summarize-auth-scheduler.py "$capture" "$pid" --time-profile
 ```
 
+### ThinLTO release comparison
+
+The control and candidate both use the published `2e0aef37d` source
+and locked dependencies. The candidate relay and exit are rebuilt
+with `CARGO_PROFILE_RELEASE_LTO=thin`. The MCP fixture is the original
+pinned executable in both arms. Four alternating pairs per workload
+verified all 393,216 exchanges at one configured worker per server.
+The [16 samples](release-thin-lto-samples.csv) and
+[host and binary manifest](release-thin-lto-host.txt) record the
+comparison.
+
+| Workload | Instructions/exchange | Switches/exchange | Open heap KiB | Touched stack KiB | Exchanges/s | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 × 16 KiB | 646,561 → 640,579 | 0.784 → 0.812 | 2,099.3 → 2,100.4 | 240 → 240 | 16,784 → 17,032 | 2.07 → 2.08 |
+| 64 × 1 KiB | 178,876 → 177,954 | 0.937 → 1.015 | 2,614.9 → 2,617.5 | 240 → 240 | 27,288 → 28,378 | 2.13 → 2.14 |
+
+ThinLTO reduced instructions in seven of eight pairs. Median switch
+counts rose 3.5% and 8.4%, with an increase in three of four pairs
+per workload. Open heap changed by at most 0.1% in the medians and
+the touched-stack totals matched in all trials. Keep the existing
+release profile for production.
+
+Build the candidate from the clean pinned source through MBX with:
+
+```sh
+CARGO_PROFILE_RELEASE_LTO=thin cargo build --locked --release \
+  -p tunnel-relay --bin tunnel-relay -p tunnel-exit-node --bin tunnel-exit-node
+```
+
+Use the same fixture binary and invoke the authenticated paired runner
+with four pairs, passing the pinned published release as the control.
+
 ### Checking the fivefold goal
 
 Before building or reserving a runner for the full comparison, verify
