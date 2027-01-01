@@ -6265,4 +6265,47 @@ pending handshake alongside another job, cancellation, worker idle
 exit and verified TLS over an in-memory stream. The current
 [production phase snapshots](evidence/mesh/current-production-resource/startup-stack-phases.json)
 show that either listener independently reaches 176 KiB on the relay
-during TLS alone. The paired phase comparison is pending.
+during TLS alone.
+
+The standard `vmmap` phase collector timed out in the pinned
+production control before device attach, first at six seconds and
+again at 30 seconds. The setup and cleanup completed in each failed
+arm. Both detailed and summary `vmmap` also timed out on an owned
+disposable Python process. The official matched resource checker and
+its stack measurement remain unchanged.
+
+The [independent phase runner](experiments/current-tls-helper-region-phases.py)
+reused the same fixtures with Darwin `proc_pidinfo`. It sums dirtied
+and swapped pages of stack-tagged regions as an unscored attribution.
+These counts have no per-thread attribution and have not been
+cross-calibrated with `vmmap` on the helper workload. The
+[nine captures](evidence/mesh/current-tls-helper/region-phases.jsonl)
+verified 9,216 exchanges across the ordinary, verified public-first
+and verified device-first orders.
+
+| Phase | Production KiB | Helper compiled, flag off KiB | Helper on KiB |
+| --- | ---: | ---: | ---: |
+| Listening, relay only | 144 | 144 | 144 |
+| Verified public TLS, relay only | 176 | 192 | 256 |
+| Verified device TLS, relay only | 176 | 208 | 256 |
+| Authenticated ready, combined | 240 | 272 | 208 |
+| Streams open, combined | 240 | 272 | 224 |
+| Streams closed, combined | 240 | 272 | 224 |
+
+The [summary](evidence/mesh/current-tls-helper/region-stack-summary.csv)
+shows the helper-on relay at 160 KiB with streams open, with the
+exit at 64 KiB. Enabled versus disabled in the same binary saved
+48 KiB. Enabled versus the production binary saved 16 KiB.
+The standalone TLS snapshots include the transient worker and reached
+256 KiB for the relay. The [host and pins](evidence/mesh/current-tls-helper/host.txt)
+identify the release source and executable digests. This diagnostic
+does not supply a fivefold score.
+
+Build the patched relay through MBX and pair it with the original
+exit and fixture. Run the unscored phase comparison with both binary
+directories.
+
+```sh
+mbx reserve --cpus 2 -- python3 -IB docs/experiments/current-tls-helper-region-phases.py \
+  "$PWD" PINNED_PRODUCTION PINNED_HELPER
+```
