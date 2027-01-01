@@ -16,7 +16,7 @@ use http::{Request, Response, StatusCode};
 use http_body_util::Full;
 use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpSocket};
 use tunnel_mcp_fixture::STDERR_MARKER;
 
 const CURRENT: &str = "mcp-2026-07-28";
@@ -505,10 +505,12 @@ async fn fixed_http_backends_cannot_redirect_challenge_encode_or_leak_headers() 
         assert!(!request.values().any(|value| value.contains("gateway.test")));
     }
 
-    // A closed port is a pre-dispatch 502 JSON-RPC error.
-    let closed = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    // Reserve the port without listening. Dropping a temporary listener
+    // before exchange lets another test accept the supposedly refused dial.
+    let closed = TcpSocket::new_v4().expect("socket");
+    closed.set_reuseaddr(false).expect("exclusive bind");
+    closed.bind(([127, 0, 0, 1], 0).into()).expect("bind");
     let url = format!("http://{}/mcp", closed.local_addr().expect("address"));
-    drop(closed);
     let export = http_export(CURRENT, &url, None);
     let response = within(exchange(&export, post(&as_refs(&headers), body.clone()))).await;
     assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
