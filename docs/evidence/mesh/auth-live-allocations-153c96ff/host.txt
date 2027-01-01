@@ -1,0 +1,8 @@
+Fri Jan  1 15:06:39 UTC 2027
+153c96ff1dc623e4d67ebd041325bf0f2b71876e
+Fri Jan  1 15:07:03 UTC 2027
+
+SHA-256 of the three release binaries
+1f0d5362fe431fbcd5fb95fb5e91769a00c4882e89082bbeaf6fc24d9a747aa2  tunnel-exit-node
+fd4c3ee2704121ccb900972907389f2bf13e5680bec2f71733308e5a6421d81e  tunnel-mcp-fixture
+a80f4f4485b97d67f392d442336f6f3c043b4f32dcf03e845992fd7ce161a6d4  tunnel-relay

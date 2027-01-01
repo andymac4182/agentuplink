@@ -5701,3 +5701,44 @@ remain below 5×. The comparison uses the unrounded ratio of medians
 of combined server totals. The lower-pairs column reports
 consistency separately. Without `--require-ratio` a valid comparison
 remains informational. Throughput does not count toward this check.
+
+### Attribute live heap after sharing verified peer certificates
+
+On the physical arm64 Mac, the exact published release
+`153c96ff1dc623e4d67ebd041325bf0f2b71876e` completed 16 rounds at
+32 × 16 KiB and at 64 × 1 KiB with one fixture worker. The capture
+verified all 1,536 exchanges. The [host and binary record](evidence/mesh/auth-live-allocations-153c96ff/host.txt)
+identifies the pinned release pair and fixture.
+
+| Workload | Relay ready bytes | Relay open bytes | Exit ready bytes | Exit open bytes |
+| --- | ---: | ---: | ---: | ---: |
+| 32 × 16 KiB | 864,880 | 1,364,416 | 489,696 | 647,616 |
+| 64 × 1 KiB | 864,880 | 1,782,896 | 489,696 | 717,856 |
+
+These totals count tracked live allocations under `MallocStackLogging`.
+Heap acceptance uses the separate uninstrumented matched comparison.
+The ready and growth reports are available for
+[32 streams](evidence/mesh/auth-live-allocations-153c96ff/32x16384-ready-summary.txt)
+and [64 streams](evidence/mesh/auth-live-allocations-153c96ff/64x1024-ready-summary.txt),
+with open-stream growth ranked for
+[32 streams](evidence/mesh/auth-live-allocations-153c96ff/32x16384-growth-summary.txt)
+and [64 streams](evidence/mesh/auth-live-allocations-153c96ff/64x1024-growth-summary.txt).
+
+At 64 streams, relay growth includes 196,608 bytes in Axum upgrade
+tasks, 116,480 in server TLS deframers, 98,304 in Hyper HTTP/1 upgrade
+connections, and 74,240 in stream admission. Exit stream insertion
+accounts for 67,648 bytes of growth. Receive sequence fingerprints
+account for 40,960 bytes in each process. Redis request argument
+encoding accounts for 38,400 bytes across 15 allocations at both
+workloads, so the two snapshots do not establish growth per stream
+for that group.
+
+```sh
+out="$(mktemp -d)"
+mbx reserve --cpus 2 -- python3 -IB docs/experiments/capture-auth-live-allocations.py \
+  scripts/auth_resource_profile.py PINNED_BINARIES "$out" --rounds 16
+for workload in 32x16384 64x1024; do
+  python3 -IB docs/experiments/summarize-auth-live-allocations.py "$out/$workload" --limit 18
+  python3 -IB docs/experiments/summarize-auth-live-allocations.py "$out/$workload" --limit 18 --ready
+done
+```
