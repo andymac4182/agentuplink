@@ -4932,10 +4932,10 @@ relay and fixture under a two-CPU reservation using the
 
 The [isolated exit patch](experiments/defer-exit-echo-progress.patch)
 first tests whether the canary expansion fits the ordinary reserve.
-It calculates per-stream response room and the exact complete-record
-prefix only if the ordinary reserve refuses growth and progress can
-start. Replay reserve, admission bounds and payload parsing use their
-existing checks. Workspace formatting and all 23 C240 queue-boundary
+If the ordinary reserve refuses growth, it calculates per-stream
+response room. It finds the exact complete-record prefix only when
+progress can start. Replay reserve, admission bounds and payload
+parsing use their existing checks. Workspace formatting and all 23 C240 queue-boundary
 tests passed.
 
 The [matched samples](evidence/mesh/exit-echo-pressure/paired.csv)
@@ -5025,6 +5025,45 @@ out="$(mktemp -d)"
 mbx reserve --cpus 2 -- python3 -IB docs/experiments/capture-auth-live-allocations.py \
   scripts/auth_resource_profile.py PINNED_BINARIES "$out"
 python3 -IB docs/experiments/summarize-auth-live-allocations.py "$out/64x1024" --limit 30
+```
+
+### Reuse the local consumer cancellation future
+
+The [isolated relay patch](experiments/local-consumer-close-future.patch)
+uses one pinned cancellation future across the local consumer
+read and write waits. The local write still checks stream closure
+first, then the same absolute authorization deadline, then the
+write. The same task retains the admission permits and performs
+terminal cleanup. Forwarded streams keep their current waits.
+
+The [compiler layout](evidence/mesh/local-consumer-cancellation-layout.jsonl)
+compares `2e0aef37d` with the patch under Rust 1.100.1 on arm64
+macOS. It measures the developer-profile types before allocator
+rounding. The 512-byte local task difference implies 16 KiB at 32
+open streams and 32 KiB at 64 if the corresponding release
+allocation changes by the same amount.
+
+| Type | Control bytes | Candidate bytes |
+| --- | ---: | ---: |
+| Local handler future | 1,584 | 1,136 |
+| Current-thread local upgrade task cell | 2,944 | 2,432 |
+| Current-thread forwarded upgrade task cell | 7,680 | 7,680 |
+
+The smaller handler's largest suspension is its ordinary write
+select at 1,135 bytes. Close, Pong and task cleanup suspend with
+1,007 bytes. Folding the close path alone would leave the current
+largest variant in place. Both layouts and workspace formatting
+passed. Local parked-write tests and authenticated release
+measurements are pending.
+
+Generate the compiler logs with the same command before and after
+applying the patch, then run the
+[layout extractor](experiments/summarize-consumer-task-layout.py).
+
+```sh
+RUSTC_BOOTSTRAP=tunnel_relay_engine CARGO_PROFILE_DEV_DEBUG=0 \
+  cargo rustc --locked --offline -p tunnel-relay-engine --lib -- -Zprint-type-sizes
+python3 -IB docs/experiments/summarize-consumer-task-layout.py control.log candidate.log
 ```
 
 ### Checking the fivefold goal

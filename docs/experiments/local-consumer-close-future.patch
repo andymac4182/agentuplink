@@ -1,0 +1,52 @@
+diff --git a/crates/tunnel-relay-engine/src/http/consumer.rs b/crates/tunnel-relay-engine/src/http/consumer.rs
+index 2d7633011..74f9a2159 100644
+--- a/crates/tunnel-relay-engine/src/http/consumer.rs
++++ b/crates/tunnel-relay-engine/src/http/consumer.rs
+@@ -775,11 +775,14 @@ pub(super) async fn handle_consumer_stream(
+         .to_std()
+         .unwrap_or_default();
+     let expires = tokio::time::sleep(expires_in);
+-    tokio::pin!(expires);
++    // Both wait points end the task as soon as this future completes.
++    // Keep one registration while reads and writes take turns.
++    let closed = registration.closed.clone().cancelled_owned();
++    tokio::pin!(expires, closed);
+     'connection: loop {
+         match tokio::select! {
+             biased;
+-            _ = registration.closed.cancelled() => { closure_cause = TaskClosureCause::StreamClosed; break; }
++            _ = &mut closed => { closure_cause = TaskClosureCause::StreamClosed; break; }
+             _ = &mut expires => { closure_cause = TaskClosureCause::Expired; break; }
+             message = socket.next() => message,
+         } {
+@@ -823,25 +826,17 @@ pub(super) async fn handle_consumer_stream(
+                     // The public WebSocket has no peer receive direction to
+                     // service while the write is outstanding.
+                     let write = handle.write_echo_record(&registration, record);
+-                    tokio::pin!(write);
+-                    let result = match write_until_closed_or_expired(
+-                        write.as_mut(),
+-                        &registration.closed,
+-                        &mut expires,
+-                        std::future::pending::<std::convert::Infallible>(),
+-                    )
+-                    .await
+-                    {
+-                        BoundedStreamWrite::Completed(result) => result,
+-                        BoundedStreamWrite::StreamClosed => {
++                    let result = tokio::select! {
++                        biased;
++                        _ = &mut closed => {
+                             closure_cause = TaskClosureCause::StreamClosed;
+                             break 'connection;
+                         }
+-                        BoundedStreamWrite::Expired => {
++                        _ = &mut expires => {
+                             closure_cause = TaskClosureCause::Expired;
+                             break 'connection;
+                         }
+-                        BoundedStreamWrite::PeerEvent(event) => match event {},
++                        result = write => result,
+                     };
+                     let response = match result {
+                         Ok(response) => response,
