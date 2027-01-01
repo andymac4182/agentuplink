@@ -4769,6 +4769,16 @@ TOKIO_WORKER_THREADS=1 python3 -IB docs/experiments/auth-warmup-queues.py \
   scripts/auth_resource_profile.py PINNED_BINARIES --local-status --trials 12
 ```
 
+A later [full-sequence diagnostic](auth-warmup-queue-drain.json) with
+the local status listener enabled completed ten arms on the physical
+Mac. The eleventh arm, the published 32 × 16 KiB control, failed the
+same 450 ms warm-up assertion with 461 queued bytes and no replay.
+Status reported zero session budget and zero control and active data
+queue depths 20.54 ms after the failure. The metrics scrape at
+21.93 ms confirmed zero queue and replay with the expected topology.
+The post-failure snapshot leaves the original charge owner unresolved.
+The partial diagnostic exits with a failure and has no comparative score.
+
 ### Compact TLS receive scratch reuse on the relay
 
 The [scratch-pool experiment](experiments/tls-compact-scratch-pool.patch)

@@ -1,0 +1,45 @@
+{
+  "platform": "macOS 27.0 arm64, physical Mac",
+  "started_at": "2027-01-01T06:31:24Z",
+  "exited_at": "2027-01-01T06:33:51Z",
+  "control_revision": "2e0aef37da7ee74adb7cbe999849a42c696078b5",
+  "candidate": "relay compact TLS receive scratch pool",
+  "complete_arms": 10,
+  "failed_arm": 11,
+  "failed_build": "base",
+  "payload_bytes": 16384,
+  "phase": "warm-up",
+  "warmup_rounds": 8,
+  "initial_settle_ms": 450,
+  "exit_code": 1,
+  "diagnostic": "settled-queue-failure",
+  "streams": 32,
+  "original_assertion": "expected 32 settled streams, observed {'streams': 32.0, 'device_sessions': 1.0, 'device_sockets': 2.0, 'queue_bytes': 461.0, 'replay_bytes': 0.0}",
+  "status_elapsed_ms": 20.54,
+  "local_status": {
+    "sessions_total": 1,
+    "sessions": [
+      {
+        "phase": "active",
+        "session_budget_bytes_in_use": 0,
+        "retained_streams": 32,
+        "control_queue_in_use": 0,
+        "active_data_queue_in_use": 0,
+        "candidate_data_queue_in_use": null,
+        "reported_cursors": 16,
+        "relay_unacked_max": 0,
+        "exit_undelivered_max": 0
+      }
+    ]
+  },
+  "gauges": [
+    {
+      "elapsed_ms": 21.93,
+      "streams": 32.0,
+      "device_sessions": 1.0,
+      "device_sockets": 2.0,
+      "queue_bytes": 0.0,
+      "replay_bytes": 0.0
+    }
+  ]
+}
