@@ -1,0 +1,2 @@
+First attempt stopped after seven complete arms. It is excluded from the matched summary.
+RuntimeError: expected 64 settled streams, observed {'streams': 64.0, 'device_sessions': 1.0, 'device_sockets': 2.0, 'queue_bytes': 1848.0, 'replay_bytes': 0.0}

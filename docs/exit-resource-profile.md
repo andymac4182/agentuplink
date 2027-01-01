@@ -6816,3 +6816,26 @@ screen measured counters and latency. The wider limit remains experimental.
 [Summary](evidence/mesh/relay-split-io-capacity/wide-summary.csv)
 [Host](evidence/mesh/relay-split-io-capacity/wide-host.txt)
 [Memory preflight](evidence/mesh/relay-split-io-capacity/wide-memory-preflight.txt)
+
+The [independent heap rerun](evidence/mesh/relay-split-io-capacity/wide-heap-paired.jsonl)
+held the binary and reporter fixed and verified 393,216 exchanges in 16
+arms. The first attempt stopped in a 64-stream default arm with 1,848
+bytes still queued at the required settled check. The complete rerun
+used the same queue assertion and workload.
+
+| Workload | Phase | Default live bytes | 512/32 live bytes | Lower pairs |
+| --- | --- | ---: | ---: | ---: |
+| 32 × 16 KiB | Ready | 1,327,824 | 1,312,432 | 4/4 |
+| 32 × 16 KiB | Open | 2,041,200 | 2,024,560 | 3/4 |
+| 64 × 1 KiB | Ready | 1,327,824 | 1,312,464 | 4/4 |
+| 64 × 1 KiB | Open | 2,564,016 | 2,548,016 | 4/4 |
+
+The wider capacity reduced median instrumented open heap by 16.3 KiB
+and 15.6 KiB. Use the
+[process-local heap driver](experiments/process-local-heap/compare-auth-heap.py)
+with the same pinned binary directory for both arms and
+`--candidate-relay-io-events 512 32`. The reporter adds a thread, and
+these figures remain outside the official memory score.
+[Summary](evidence/mesh/relay-split-io-capacity/wide-heap-summary.csv)
+[First attempt](evidence/mesh/relay-split-io-capacity/wide-heap-first-attempt.txt)
+[Host and reporter pin](evidence/mesh/relay-split-io-capacity/wide-heap-host.txt)
