@@ -83,7 +83,7 @@ pub(super) struct FakeLink {
     epoch: u64,
     rank: usize,
     /// Becomes true when the link's task has ended.
-    ended: watch::Receiver<bool>,
+    ended: tokio::sync::watch::Receiver<bool>,
     _permit: OwnedSemaphorePermit,
 }
 
@@ -101,7 +101,7 @@ impl FakeLink {
     ) -> Arc<Self> {
         let usage = LinkUsage::new(max_streams);
         let closed = Arc::new(AtomicBool::new(false));
-        let (end, ended) = watch::channel(false);
+        let (end, ended) = tokio::sync::watch::channel(false);
         let unused = IdleEviction::new(usage.clone(), IDLE).claimed();
         let (stop, flag) = (cancel.clone(), closed.clone());
         tokio::spawn(async move {

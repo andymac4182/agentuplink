@@ -41,9 +41,10 @@ use std::{
     time::Duration,
 };
 
+use arc_swap::ArcSwap;
 use thiserror::Error;
 use tokio::{
-    sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot},
     time::{Instant, sleep_until, timeout_at},
 };
 use tokio_util::sync::CancellationToken;
@@ -393,7 +394,7 @@ impl<L> fmt::Debug for Checkout<L> {
 pub struct Pool<A: PoolAdapter> {
     commands: mpsc::Sender<Command<A>>,
     /// The links that drain, as last published by the pool's task.
-    draining: watch::Receiver<Vec<Weak<A::Link>>>,
+    draining: Arc<ArcSwap<Vec<Weak<A::Link>>>>,
     permits: Arc<Semaphore>,
     cancel: CancellationToken,
     permit_grace: Duration,
@@ -444,16 +445,16 @@ impl<A: PoolAdapter> Pool<A> {
     ) -> Result<Self, PoolError> {
         limits.validate()?;
         let (commands, receiver) = mpsc::channel(COMMAND_QUEUE);
-        let (view, draining) = watch::channel(Vec::new());
+        let draining = Arc::new(ArcSwap::from_pointee(Vec::new()));
         let pool = Self {
             commands,
-            draining,
+            draining: Arc::clone(&draining),
             permits: Arc::clone(&permits),
             cancel: cancel.clone(),
             permit_grace: limits.permit_grace,
             drain_timeout: limits.drain_timeout,
         };
-        let task = PoolTask::new(limits, cancel, view, permits, adapter);
+        let task = PoolTask::new(limits, cancel, draining, permits, adapter);
         tokio::spawn(actor::run(receiver, task));
         Ok(pool)
     }
@@ -718,7 +719,7 @@ impl<A: PoolAdapter> Pool<A> {
     /// How many replaced links still finish their requests.
     #[must_use]
     pub fn draining(&self) -> usize {
-        let draining = self.draining.borrow();
+        let draining = self.draining.load();
         draining.iter().filter(|it| it.strong_count() > 0).count()
     }
 

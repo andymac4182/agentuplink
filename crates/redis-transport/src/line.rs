@@ -13,7 +13,7 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf},
     task::unconstrained,
-    time::{Instant, Sleep, sleep_until, timeout_at},
+    time::{Instant, Sleep, sleep_until},
 };
 
 use crate::{
@@ -28,23 +28,27 @@ const LOOK: usize = 512;
 /// Short transaction pipelines keep one command tag per position on the stack.
 const INLINE: usize = 16;
 
-/// Run `future` with a deadline, allocating its timer only when the future
-/// first needs to wait.
+/// Run `future` with a deadline, initializing its timer only when it first
+/// needs to wait.
 pub(crate) async fn timeout_after_pending<F: Future>(
     deadline: Instant,
     future: F,
 ) -> Result<F::Output, ()> {
     let mut future = pin!(future);
-    let mut timer: Option<Pin<Box<Sleep>>> = None;
+    let mut timer = pin!(None::<Sleep>);
     poll_fn(|context| match future.as_mut().poll(context) {
         Poll::Ready(output) => Poll::Ready(Ok(output)),
         Poll::Pending => {
             if deadline <= Instant::now() {
                 return Poll::Ready(Err(()));
             }
+            if timer.as_mut().as_pin_mut().is_none() {
+                timer.as_mut().set(Some(sleep_until(deadline)));
+            }
             if timer
-                .get_or_insert_with(|| Box::pin(sleep_until(deadline)))
                 .as_mut()
+                .as_pin_mut()
+                .expect("sleep initialized above")
                 .poll(context)
                 .is_ready()
             {
@@ -313,7 +317,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Line<S> {
         let mut written = 0;
         self.busy = true;
         let stream = &mut self.stream;
-        let write = timeout_at(
+        let write = timeout_after_pending(
             deadline,
             poll_fn(|context| {
                 while written < bytes.len() {
@@ -414,7 +418,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Line<S> {
         let mut written = 0;
         self.busy = true;
         let stream = &mut self.stream;
-        let write = timeout_at(
+        let write = timeout_after_pending(
             deadline,
             poll_fn(|context| {
                 while written < bytes.len() {
@@ -521,7 +525,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Line<S> {
         let mut written = 0;
         self.busy = true;
         let stream = &mut self.stream;
-        let write = timeout_at(
+        let write = timeout_after_pending(
             deadline,
             poll_fn(|context| {
                 loop {
@@ -593,11 +597,30 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Line<S> {
         self.scanner.renew();
         let mut queued = std::mem::take(&mut self.pending);
         let mut at = 0;
-        let mut frame = Vec::with_capacity(LOOK);
+        let mut frame = Vec::new();
+        if !queued.is_empty() {
+            match self.scanner.scan(&queued, 1) {
+                Ok(Scan::Whole(end)) => {
+                    if end < queued.len() {
+                        self.pending = queued.split_off(end);
+                    }
+                    self.busy = false;
+                    return Ok(queued);
+                }
+                Ok(Scan::More) => frame = std::mem::take(&mut queued),
+                Err(violation) => {
+                    return Err(Error::new(
+                        Kind::Protocol(violation),
+                        Stage::Reply,
+                        Sent::Unknown,
+                    ));
+                }
+            }
+        }
         let stream = &mut self.stream;
         let scanner = &mut self.scanner;
         let pending = &mut self.pending;
-        let read = timeout_at(
+        let read = timeout_after_pending(
             deadline,
             poll_fn(|context| {
                 loop {
@@ -605,13 +628,24 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Line<S> {
                         let input = &queued[at..];
                         match scanner.scan(input, 1) {
                             Ok(Scan::Whole(end)) => {
+                                if frame.is_empty() {
+                                    if end < queued.len() {
+                                        *pending = queued.split_off(end);
+                                    }
+                                    return Poll::Ready(Ok(std::mem::take(&mut queued)));
+                                }
                                 frame.extend_from_slice(&input[..end]);
                                 pending.extend_from_slice(&input[end..]);
                                 return Poll::Ready(Ok(std::mem::take(&mut frame)));
                             }
                             Ok(Scan::More) => {
-                                frame.extend_from_slice(input);
-                                at = queued.len();
+                                if frame.is_empty() {
+                                    frame = std::mem::take(&mut queued);
+                                    at = 0;
+                                } else {
+                                    frame.extend_from_slice(input);
+                                    at = queued.len();
+                                }
                             }
                             Err(violation) => {
                                 return Poll::Ready(Err(Kind::Protocol(violation)));
@@ -768,6 +802,89 @@ mod tests {
     use std::{io, time::Duration};
 
     use super::*;
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn stream_reply_returns_an_exact_buffered_frame_without_copying_it() {
+        let (stream, _peer) = tokio::io::duplex(64);
+        let mut line = Line::new(stream, ReplyLimits::default());
+        line.pending = b":1\r\n".to_vec();
+        let pointer = line.pending.as_ptr();
+
+        let reply = line
+            .read_stream_reply(Instant::now() + Duration::from_secs(1))
+            .await
+            .unwrap();
+
+        assert_eq!(reply, b":1\r\n");
+        assert_eq!(reply.as_ptr(), pointer);
+        assert!(line.pending.is_empty());
+        assert!(!line.busy);
+    }
+
+    #[tokio::test]
+    async fn stream_reply_splits_a_pipelined_tail_from_the_buffered_frame() {
+        let (stream, _peer) = tokio::io::duplex(64);
+        let mut line = Line::new(stream, ReplyLimits::default());
+        line.pending = b":1\r\n:2\r\n".to_vec();
+        let pointer = line.pending.as_ptr();
+
+        let reply = line
+            .read_stream_reply(Instant::now() + Duration::from_secs(1))
+            .await
+            .unwrap();
+
+        assert_eq!(reply, b":1\r\n");
+        assert_eq!(reply.as_ptr(), pointer);
+        assert_eq!(line.pending, b":2\r\n");
+        assert!(!line.busy);
+    }
+
+    #[tokio::test]
+    async fn stream_reply_completes_a_partial_buffered_frame_from_the_socket() {
+        let (stream, mut peer) = tokio::io::duplex(64);
+        peer.write_all(b"\n").await.unwrap();
+        let mut line = Line::new(stream, ReplyLimits::default());
+        line.pending = b":123\r".to_vec();
+
+        let reply = line
+            .read_stream_reply(Instant::now() + Duration::from_secs(1))
+            .await
+            .unwrap();
+
+        assert_eq!(reply, b":123\r\n");
+        assert!(line.pending.is_empty());
+        assert!(!line.busy);
+    }
+
+    #[tokio::test]
+    async fn expired_stream_reply_deadline_does_not_set_busy() {
+        let (stream, _peer) = tokio::io::duplex(64);
+        let mut line = Line::new(stream, ReplyLimits::default());
+
+        let error = line
+            .read_stream_reply(Instant::now() - Duration::from_secs(1))
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.kind(), &Kind::TimedOut);
+        assert!(!line.busy);
+    }
+
+    #[tokio::test]
+    async fn stream_reply_protocol_violation_in_pending_bytes_leaves_line_busy() {
+        let (stream, _peer) = tokio::io::duplex(64);
+        let mut line = Line::new(stream, ReplyLimits::default());
+        line.pending = b"!x\r\n".to_vec();
+
+        let error = line
+            .read_stream_reply(Instant::now() + Duration::from_secs(1))
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error.kind(), Kind::Protocol(_)));
+        assert!(line.busy);
+    }
 
     #[derive(Debug, PartialEq, Eq)]
     enum Step {

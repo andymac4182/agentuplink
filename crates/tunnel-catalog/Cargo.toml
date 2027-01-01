@@ -12,6 +12,7 @@ publish = false
 fleet-fixture = []
 
 [dependencies]
+arc-swap = "1.9.5"
 tunnel-authority-core = { path = "../tunnel-authority-core" }
 redis-transport = { path = "../redis-transport" }
 async-trait = "0.1.95"

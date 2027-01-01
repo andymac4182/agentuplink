@@ -2,6 +2,7 @@
 
 use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
 
+use arc_swap::ArcSwap;
 use axum::Router;
 use tokio::{
     sync::{Notify, watch},
@@ -66,7 +67,7 @@ pub struct Registry {
     service: Arc<Shared>,
     root: Store,
     adapters: Vec<Arc<dyn Adapter>>,
-    tenants: watch::Sender<Arc<Tenants>>,
+    tenants: ArcSwap<Tenants>,
     /// A request named a tenant that is not known.
     asked: Notify,
     /// Changes each time the directory was looked at.
@@ -157,7 +158,7 @@ impl Registry {
             service,
             root,
             adapters,
-            tenants: watch::Sender::new(Arc::default()),
+            tenants: ArcSwap::from_pointee(Tenants::default()),
             asked: Notify::new(),
             looked: watch::Sender::new(()),
             tasks,
@@ -166,7 +167,7 @@ impl Registry {
     }
 
     pub fn by_label(&self, label: &str) -> Found {
-        match self.tenants.borrow().get(label) {
+        match self.tenants.load().get(label) {
             Some(Some(open)) => Found::Open(open.clone()),
             Some(None) => Found::Closed,
             None => Found::Unknown,
@@ -196,7 +197,7 @@ impl Registry {
     }
 
     fn serve(&self, directory: Directory) -> Vec<String> {
-        let before = self.tenants.borrow().clone();
+        let before = self.tenants.load_full();
         let mut after = Tenants::default();
         let mut left_out = Vec::new();
         for (label, entry) in directory.tenants {
@@ -228,7 +229,7 @@ impl Registry {
                 old.streams.cancel();
             }
         }
-        self.tenants.send_replace(Arc::new(after));
+        self.tenants.store(Arc::new(after));
         left_out
     }
 

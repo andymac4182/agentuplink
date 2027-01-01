@@ -8,6 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+arc-swap = "1.9.5"
 mesh-http = { package = "meshmallow-http", path = "../mesh-http" }
 aws-lc-rs = "1.20.0"
 axum = { version = "0.8.9", features = ["ws"] }

@@ -1,6 +1,6 @@
 //! A catalog lane handle backed by one `redis-transport::Shared` connection.
 
-use redis_transport::{Error, Reply, Request, Script, Shared};
+use redis_transport::{Error, PreparedScript, Reply, Request, Shared};
 use tokio::time::Instant;
 
 #[derive(Clone)]
@@ -21,14 +21,16 @@ impl BatchedConnection {
         self.shared.run(request, deadline).await
     }
 
-    pub(super) async fn script<K: AsRef<[u8]>, A: AsRef<[u8]>>(
+    pub(super) async fn prepared_script<K: AsRef<[u8]>, A: AsRef<[u8]>>(
         &mut self,
-        script: Script<'_>,
+        script: &PreparedScript,
         keys: &[K],
         arguments: &[A],
         deadline: Instant,
     ) -> Result<Reply, Error> {
-        self.shared.script(script, keys, arguments, deadline).await
+        self.shared
+            .prepared_script(script, keys, arguments, deadline)
+            .await
     }
 
     pub(super) fn is_lost(&self) -> bool {

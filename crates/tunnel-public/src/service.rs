@@ -13,6 +13,7 @@ use std::{
     time::Duration,
 };
 
+use arc_swap::ArcSwap;
 use axum::{
     Router,
     body::Body,
@@ -327,7 +328,7 @@ pub(crate) enum Listens {
 #[derive(Clone, Debug)]
 struct AskedName(String);
 
-pub(crate) type Tls = watch::Receiver<Arc<rustls::ServerConfig>>;
+pub(crate) type Tls = Arc<ArcSwap<rustls::ServerConfig>>;
 
 /// The listener's TLS configuration and the task that follows its files.
 #[allow(clippy::type_complexity)]
@@ -358,19 +359,20 @@ pub(crate) fn certificates(
         )
         .map_err(|error| failed("listener certificate", error))
     };
-    let (sender, receiver) = watch::channel(load()?);
+    let tls = Arc::new(ArcSwap::new(load()?));
+    let updater = Arc::clone(&tls);
     let reload = async move {
         loop {
             tokio::time::sleep(CERTIFICATE_CHECK).await;
             match load() {
                 Ok(config) => {
-                    sender.send_replace(config);
+                    updater.store(config);
                 }
                 Err(error) => tracing::warn!("public: keeping the old certificate: {error}"),
             }
         }
     };
-    Ok(Some((receiver, reload)))
+    Ok(Some((tls, reload)))
 }
 
 /// Connections that wait to be accepted: after a restart every connector
@@ -436,7 +438,7 @@ async fn accept(
             tunnel_connector::keep_asking(&socket);
         }
         let front = front.clone();
-        let tls = tls.as_ref().map(|tls| tls.borrow().clone());
+        let tls = tls.as_ref().map(|tls| tls.load_full());
         let stop = stop.clone();
         tasks.spawn(async move {
             let held = if terminated {

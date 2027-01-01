@@ -281,18 +281,13 @@ impl Store for RedisStore {
             match &self.connection {
                 Connection::Shared(shared) => {
                     shared
-                        .script(
-                            script.as_script(),
-                            &[&physical],
-                            &[&self.range_end],
-                            deadline,
-                        )
+                        .prepared_script(script, &[&physical], &[&self.range_end], deadline)
                         .await?
                 }
                 Connection::Managed(owner) => {
                     owner
-                        .script_with(
-                            script.as_script(),
+                        .prepared_script_with(
+                            script,
                             &[&physical],
                             &[&self.range_end],
                             deadline,

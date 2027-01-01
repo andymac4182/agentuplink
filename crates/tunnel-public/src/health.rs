@@ -180,7 +180,7 @@ async fn accept(
             tokio::time::sleep(Duration::from_millis(100)).await;
             continue;
         };
-        let tls = tls.as_ref().map(|tls| tls.borrow().clone());
+        let tls = tls.as_ref().map(|tls| tls.load_full());
         let (pins, trouble) = (pins.clone(), trouble.clone());
         // One answer, and not much time for it.
         let answered = async move {

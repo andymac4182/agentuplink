@@ -14,8 +14,8 @@ use crate::{
     PublishedOutcome, PublishedValue,
 };
 use bytes::Bytes;
-use redis_transport::{Error as RedisError, Owner, Request, Script, Sent, Shared, Value};
-use std::time::Duration;
+use redis_transport::{Error as RedisError, Owner, PreparedScript, Request, Sent, Shared, Value};
+use std::{sync::LazyLock, time::Duration};
 use tokio::time::Instant;
 use uuid::Uuid;
 
@@ -137,6 +137,25 @@ if ttl<0 or ttl>30000 then return -1 end
 local value=redis.call('GET',KEYS[1])
 return {value,ttl}"#;
 
+fn prepare_static_script(source: &'static [u8]) -> PreparedScript {
+    PreparedScript::new(
+        std::str::from_utf8(source).expect("static Redis script source is valid UTF-8"),
+    )
+}
+
+static ACQUIRE_PREPARED: LazyLock<PreparedScript> =
+    LazyLock::new(|| prepare_static_script(ACQUIRE));
+static HOLDER_PREPARED: LazyLock<PreparedScript> = LazyLock::new(|| prepare_static_script(HOLDER));
+static RENEW_PREPARED: LazyLock<PreparedScript> = LazyLock::new(|| prepare_static_script(RENEW));
+static PUBLISH_PREPARED: LazyLock<PreparedScript> =
+    LazyLock::new(|| prepare_static_script(PUBLISH));
+static RELEASE_PREPARED: LazyLock<PreparedScript> =
+    LazyLock::new(|| prepare_static_script(RELEASE));
+static COMPLETE_PREPARED: LazyLock<PreparedScript> =
+    LazyLock::new(|| prepare_static_script(COMPLETE));
+static READ_PUBLISHED_PREPARED: LazyLock<PreparedScript> =
+    LazyLock::new(|| prepare_static_script(READ_PUBLISHED));
+
 /// A cloneable Redis backend over caller-selected Redis transport.
 #[derive(Clone)]
 pub struct RedisBackend {
@@ -231,7 +250,7 @@ impl RedisBackend {
     async fn eval<T>(
         &self,
         operation: BackendOperation,
-        source: &'static [u8],
+        prepared: &'static LazyLock<PreparedScript>,
         keys: &[&[u8]],
         args: &[&[u8]],
         write: bool,
@@ -245,20 +264,13 @@ impl RedisBackend {
             ));
         };
         let reply = if self.prepared_scripts {
-            let source_str = std::str::from_utf8(source).map_err(|_| {
-                error(
-                    operation,
-                    OperationCertainty::NotApplied,
-                    BackendErrorKind::Capacity,
-                )
-            })?;
-            let mut hash = [0u8; 40];
-            let script = Script::prepare(source_str, &mut hash);
             match &self.connection {
                 RedisConnection::Shared(shared) => {
-                    shared.script(script, keys, args, deadline).await
+                    shared.prepared_script(prepared, keys, args, deadline).await
                 }
-                RedisConnection::Managed(owner) => owner.script(script, keys, args, deadline).await,
+                RedisConnection::Managed(owner) => {
+                    owner.prepared_script(prepared, keys, args, deadline).await
+                }
             }
         } else {
             let key_count: &'static [u8] = match keys.len() {
@@ -274,7 +286,7 @@ impl RedisBackend {
                 }
             };
             let request = Request::new("EVAL")
-                .arg(source)
+                .arg(prepared.source().as_bytes())
                 .arg(key_count)
                 .args(keys)
                 .args(args);
@@ -307,7 +319,7 @@ impl LeaseBackend for RedisBackend {
             let started = Instant::now();
             self.eval(
                 BackendOperation::Acquire,
-                ACQUIRE,
+                &ACQUIRE_PREPARED,
                 &[&owner, &generation],
                 &[token_string.as_bytes(), ttl.as_slice()],
                 true,
@@ -374,7 +386,7 @@ impl LeaseBackend for RedisBackend {
             let generation_arg = lease.generation.to_string();
             self.eval(
                 BackendOperation::Renew,
-                RENEW,
+                &RENEW_PREPARED,
                 &[&owner, &generation],
                 &[
                     current.as_bytes(),
@@ -412,7 +424,7 @@ impl LeaseBackend for RedisBackend {
             }
             self.eval(
                 BackendOperation::Publish,
-                PUBLISH,
+                &PUBLISH_PREPARED,
                 &[&owner, &generation, &result],
                 &[
                     current.as_bytes(),
@@ -440,7 +452,7 @@ impl LeaseBackend for RedisBackend {
             let started = Instant::now();
             self.eval(
                 BackendOperation::ReadHolder,
-                HOLDER,
+                &HOLDER_PREPARED,
                 &[&owner, &generation],
                 &[],
                 false,
@@ -484,7 +496,7 @@ impl LeaseBackend for RedisBackend {
             let started = Instant::now();
             self.eval(
                 BackendOperation::ReadPublished,
-                READ_PUBLISHED,
+                &READ_PUBLISHED_PREPARED,
                 &[&result],
                 &[],
                 false,
@@ -528,7 +540,7 @@ impl LeaseBackend for RedisBackend {
             let generation_arg = lease.generation.to_string();
             self.eval(
                 BackendOperation::Release,
-                RELEASE,
+                &RELEASE_PREPARED,
                 &[&owner, &generation],
                 &[current.as_bytes(), generation_arg.as_bytes()],
                 true,
@@ -562,7 +574,7 @@ impl LeaseBackend for RedisBackend {
             }
             self.eval(
                 BackendOperation::Complete,
-                COMPLETE,
+                &COMPLETE_PREPARED,
                 &[&owner, &generation, &result],
                 &[
                     current.as_bytes(),
@@ -723,6 +735,23 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
     use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
     use tokio::task::JoinSet;
+
+    #[test]
+    fn prepared_static_scripts_preserve_original_source_bytes() {
+        let scripts = [
+            (ACQUIRE, &*ACQUIRE_PREPARED),
+            (HOLDER, &*HOLDER_PREPARED),
+            (RENEW, &*RENEW_PREPARED),
+            (PUBLISH, &*PUBLISH_PREPARED),
+            (RELEASE, &*RELEASE_PREPARED),
+            (COMPLETE, &*COMPLETE_PREPARED),
+            (READ_PUBLISHED, &*READ_PUBLISHED_PREPARED),
+        ];
+
+        for (source, prepared) in scripts {
+            assert_eq!(prepared.source().as_bytes(), source);
+        }
+    }
 
     async fn read_command(peer: &mut DuplexStream) -> Vec<Vec<u8>> {
         let mut head = [0u8; 1];

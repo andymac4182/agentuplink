@@ -27,7 +27,7 @@ end
 /// permits the transport to send EVAL, so unknown mutations are never replayed.
 pub(super) struct CachedReadOnlyScript {
     pub(super) source: &'static str,
-    pub(super) hash: String,
+    standalone: PreparedScript,
     cluster: OnceLock<PreparedScript>,
 }
 
@@ -35,16 +35,23 @@ impl CachedReadOnlyScript {
     pub(super) fn new(source: &'static str) -> Self {
         Self {
             source,
-            hash: PreparedScript::new(source).hash().to_owned(),
+            standalone: PreparedScript::new(source),
             cluster: OnceLock::new(),
         }
     }
 
-    pub(super) fn for_cluster(&self) -> (&str, &str) {
-        let guarded = self
-            .cluster
-            .get_or_init(|| PreparedScript::new(fenced_cluster_source(self.source)));
-        (guarded.source(), guarded.hash())
+    pub(super) fn standalone(&self) -> &PreparedScript {
+        &self.standalone
+    }
+
+    pub(super) fn for_cluster(&self) -> &PreparedScript {
+        self.cluster
+            .get_or_init(|| PreparedScript::new(fenced_cluster_source(self.source)))
+    }
+
+    #[cfg(test)]
+    pub(super) fn hash(&self) -> &str {
+        self.standalone.hash()
     }
 }
 

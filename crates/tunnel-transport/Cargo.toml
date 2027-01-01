@@ -64,7 +64,7 @@ name = "peer_stalls"
 required-features = ["http3"]
 
 [dependencies]
-arc-swap = "1.9"
+arc-swap = "1.9.5"
 mesh-transport = { path = "../mesh-transport", version = "0.2.0", default-features = false, features = ["http2", "pinned-origin"] }
 mesh-http = { package = "meshmallow-http", path = "../mesh-http" }
 tunnel-identity = { path = "../tunnel-identity", features = ["peer-support"] }

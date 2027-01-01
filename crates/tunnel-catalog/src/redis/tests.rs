@@ -70,7 +70,7 @@ fn cached_read_scripts_keep_fixed_hashes_and_have_no_mutating_calls() {
     for (cached, source) in scripts {
         assert_eq!(cached.source, source);
         assert_eq!(
-            cached.hash,
+            cached.hash(),
             redis_transport::PreparedScript::new(source).hash()
         );
         // These literal calls are audited as reads. A new operation or

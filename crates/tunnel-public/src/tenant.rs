@@ -1,9 +1,14 @@
 //! Everything a request to one tenant needs.
 
-use std::{collections::HashMap, net::IpAddr, sync::Arc};
+use std::{
+    collections::hash_map::RandomState,
+    hash::BuildHasher,
+    net::IpAddr,
+    sync::{Arc, OnceLock},
+};
 
+use arc_swap::ArcSwapOption;
 use http::HeaderMap;
-use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tunnel_catalog::{AddressAccess, AddressAddition, PublicAddress, RedisCatalog};
 use tunnel_connector::{ConnectorToken, LoopbackOrigin};
@@ -28,38 +33,119 @@ use crate::{
 const RESERVE_ATTEMPTS: usize = 4;
 const WINDOW_SECONDS: u32 = 5 * 60;
 
+#[derive(Clone)]
+struct OwnerEntry {
+    name: Box<str>,
+    account: Arc<str>,
+}
+
 /// Whose each name was when it was last served.
 ///
 /// Only a guess at which person to read while the address itself is being
-/// read.  Both reads start after the request came, and the address says whose
+/// read. Both reads start after the request came, and the address says whose
 /// it is now: a guess that was wrong costs a second read and decides nothing.
 #[derive(Default)]
-pub(crate) struct Owners(watch::Sender<HashMap<String, Arc<str>>>);
+pub(crate) struct Owners(OnceLock<OwnersTable>);
+
+struct OwnersTable {
+    hasher: RandomState,
+    buckets: Box<[ArcSwapOption<Vec<OwnerEntry>>]>,
+}
+
+impl OwnersTable {
+    const BUCKETS: usize = 256;
+    const BUCKET_CAP: usize = 16;
+
+    fn new() -> Self {
+        Self {
+            hasher: RandomState::new(),
+            buckets: (0..Self::BUCKETS)
+                .map(|_| ArcSwapOption::empty())
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        }
+    }
+
+    #[inline]
+    fn bucket_index(&self, name: &str) -> usize {
+        BuildHasher::hash_one(&self.hasher, name) as usize & (Self::BUCKETS - 1)
+    }
+}
 
 impl Owners {
-    /// Names are forgotten together when there are more.
-    const MOST: usize = 32_768;
-
     fn guess(&self, name: &str) -> Option<Arc<str>> {
-        self.0.borrow().get(name).cloned()
+        let table = self.0.get()?;
+        let bucket = table.buckets[table.bucket_index(name)].load();
+        bucket
+            .as_ref()?
+            .iter()
+            .find(|entry| entry.name.as_ref() == name)
+            .map(|entry| Arc::clone(&entry.account))
     }
 
     fn saw(&self, name: &str, account: &str) {
-        self.0.send_if_modified(|owners| {
-            if owners.get(name).is_some_and(|known| **known == *account) {
-                return false;
+        let table = self.0.get_or_init(OwnersTable::new);
+        let bucket = &table.buckets[table.bucket_index(name)];
+        if bucket.load().as_ref().is_some_and(|entries| {
+            entries
+                .iter()
+                .any(|entry| entry.name.as_ref() == name && entry.account.as_ref() == account)
+        }) {
+            return;
+        }
+        let _ = bucket.rcu(|current| {
+            if current.as_ref().is_some_and(|entries| {
+                entries
+                    .iter()
+                    .any(|entry| entry.name.as_ref() == name && entry.account.as_ref() == account)
+            }) {
+                return current.clone();
             }
-            if owners.len() >= Self::MOST {
-                owners.clear();
+            let mut next = current
+                .as_ref()
+                .map_or_else(Vec::new, |entries| entries.as_ref().clone());
+            if let Some(entry) = next.iter_mut().find(|entry| entry.name.as_ref() == name) {
+                entry.account = Arc::from(account);
+            } else {
+                if next.len() >= OwnersTable::BUCKET_CAP {
+                    next.remove(0);
+                }
+                next.push(OwnerEntry {
+                    name: name.into(),
+                    account: Arc::from(account),
+                });
             }
-            owners.insert(name.to_owned(), account.into());
-            true
+            Some(Arc::new(next))
         });
     }
 
     fn forget(&self, name: &str) {
-        self.0
-            .send_if_modified(|owners| owners.remove(name).is_some());
+        let Some(table) = self.0.get() else {
+            return;
+        };
+        let bucket = &table.buckets[table.bucket_index(name)];
+        if !bucket
+            .load()
+            .as_ref()
+            .is_some_and(|entries| entries.iter().any(|entry| entry.name.as_ref() == name))
+        {
+            return;
+        }
+        let _ = bucket.rcu(|current| {
+            let entries = current.as_ref()?;
+            let next: Vec<_> = entries
+                .iter()
+                .filter(|entry| entry.name.as_ref() != name)
+                .cloned()
+                .collect();
+            if next.len() == entries.len() {
+                current.clone()
+            } else if next.is_empty() {
+                None
+            } else {
+                Some(Arc::new(next))
+            }
+        });
     }
 }
 
@@ -372,21 +458,106 @@ mod tests {
     }
 
     #[test]
-    fn a_guess_follows_the_newest_owner_and_is_bounded() {
+    fn a_guess_follows_the_newest_owner_and_can_be_forgotten() {
         let owners = Owners::default();
+        assert!(owners.0.get().is_none());
         assert_eq!(owners.guess("laptop"), None);
         owners.saw("laptop", "ann");
         owners.saw("laptop", "bob");
         assert_eq!(owners.guess("laptop").as_deref(), Some("bob"));
         owners.forget("laptop");
         assert_eq!(owners.guess("laptop"), None);
-        for name in 0..=Owners::MOST {
-            owners.saw(&name.to_string(), "ann");
-        }
-        assert_eq!(owners.0.borrow().len(), 1);
+    }
+
+    #[test]
+    fn a_same_owner_is_idempotent() {
+        let owners = Owners::default();
+        owners.saw("laptop", "ann");
+        let table = owners.0.get().unwrap();
+        let bucket = &table.buckets[table.bucket_index("laptop")];
+        let before_bucket = bucket.load().as_ref().unwrap().clone();
+        let before_account = owners.guess("laptop").unwrap();
+        owners.saw("laptop", "ann");
+        let after_bucket = bucket.load().as_ref().unwrap().clone();
+        let after_account = owners.guess("laptop").unwrap();
+        assert!(Arc::ptr_eq(&before_bucket, &after_bucket));
+        assert!(Arc::ptr_eq(&before_account, &after_account));
+    }
+
+    #[test]
+    fn colliding_names_coexist_and_forgetting_one_keeps_the_other() {
+        let owners = Owners::default();
+        let table = owners.0.get_or_init(OwnersTable::new);
+        let names = names_in_one_bucket(table, 2);
+        assert_eq!(table.bucket_index(&names[0]), table.bucket_index(&names[1]));
+        owners.saw(&names[0], "ann");
+        owners.saw(&names[1], "bob");
+
+        assert_eq!(owners.guess(&names[0]).as_deref(), Some("ann"));
+        assert_eq!(owners.guess(&names[1]).as_deref(), Some("bob"));
+
+        owners.forget(&names[0]);
+
+        assert_eq!(owners.guess(&names[0]), None);
+        assert_eq!(owners.guess(&names[1]).as_deref(), Some("bob"));
+    }
+
+    #[test]
+    fn updating_a_name_keeps_its_colliding_neighbor() {
+        let owners = Owners::default();
+        let table = owners.0.get_or_init(OwnersTable::new);
+        let names = names_in_one_bucket(table, 2);
+        owners.saw(&names[0], "ann");
+        owners.saw(&names[1], "bob");
+
+        owners.saw(&names[0], "carol");
+
+        assert_eq!(owners.guess(&names[0]).as_deref(), Some("carol"));
+        assert_eq!(owners.guess(&names[1]).as_deref(), Some("bob"));
         assert_eq!(
-            owners.guess(&Owners::MOST.to_string()).as_deref(),
-            Some("ann")
+            table.buckets[table.bucket_index(&names[0])]
+                .load()
+                .as_ref()
+                .unwrap()
+                .len(),
+            2
         );
+    }
+
+    #[test]
+    fn a_bucket_evicts_only_its_oldest_entry_at_capacity() {
+        let owners = Owners::default();
+        let table = owners.0.get_or_init(OwnersTable::new);
+        let names = names_in_one_bucket(table, OwnersTable::BUCKET_CAP + 1);
+        for (index, name) in names.iter().enumerate() {
+            owners.saw(name, if index == 0 { "oldest" } else { "newer" });
+        }
+
+        assert_eq!(owners.guess(&names[0]), None);
+        for name in names.iter().skip(1) {
+            assert_eq!(owners.guess(name).as_deref(), Some("newer"));
+        }
+        let bucket = &table.buckets[table.bucket_index(&names[0])];
+        assert_eq!(
+            bucket.load().as_ref().unwrap().len(),
+            OwnersTable::BUCKET_CAP
+        );
+    }
+
+    fn names_in_one_bucket(table: &OwnersTable, count: usize) -> Vec<String> {
+        let first = "owner-bucket-anchor".to_owned();
+        let bucket = table.bucket_index(&first);
+        let mut names = vec![first];
+        for suffix in 0..1_000_000 {
+            if names.len() == count {
+                break;
+            }
+            let candidate = format!("owner-bucket-{suffix}");
+            if table.bucket_index(&candidate) == bucket {
+                names.push(candidate);
+            }
+        }
+        assert_eq!(names.len(), count, "could not find enough colliding names");
+        names
     }
 }

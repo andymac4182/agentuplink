@@ -14,7 +14,7 @@ include = ["/src/**", "/README.md", "/LICENSE"]
 # Nothing of this repository, no HTTP and no telemetry backend: another
 # program uses the crate as it is.  The caller brings the TLS provider.
 [dependencies]
-arc-swap = "1.9"
+arc-swap = "1.9.5"
 atomic-waker = "1.1.2"
 crossbeam-queue = "0.3"
 tokio = { version = "1.55.1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }

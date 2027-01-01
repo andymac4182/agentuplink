@@ -35,7 +35,7 @@ fn finding_a_link_with_room_takes_a_few_steps_for_each_link() {
         ..limits()
     };
     for links in [32_usize, 128, 448] {
-        let (view, _) = watch::channel(Vec::new());
+        let view = Arc::new(ArcSwap::from_pointee(Vec::new()));
         let stop = CancellationToken::new();
         let permits = Arc::new(Semaphore::new(links));
         let mut pool = Task::new(limits.clone(), stop, view, permits, FakeAdapter::default());
@@ -68,7 +68,7 @@ fn dial_pool(max_destinations: usize) -> Task {
             ..limits()
         },
         CancellationToken::new(),
-        watch::Sender::new(Vec::new()),
+        Arc::new(ArcSwap::from_pointee(Vec::new())),
         Arc::new(Semaphore::new(4)),
         FakeAdapter::default(),
     )

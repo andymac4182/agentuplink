@@ -16,7 +16,7 @@ use std::fmt;
 
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    time::{Instant, timeout_at},
+    time::Instant,
 };
 
 use crate::{
@@ -270,7 +270,8 @@ where
             return Err(Error::unsent(Kind::TimedOut, stage));
         }
 
-        let result = timeout_at(deadline, self.pull_from(&mut stream, stage)).await;
+        let result =
+            crate::line::timeout_after_pending(deadline, self.pull_from(&mut stream, stage)).await;
         match result {
             Ok(Ok(chunk)) => {
                 self.stream = Some(stream);
@@ -327,7 +328,7 @@ where
         };
         let offset_text = offset.to_string();
         let mut sent = Sent::No;
-        let result = timeout_at(
+        let result = crate::line::timeout_after_pending(
             deadline,
             write_command(
                 &mut stream,
@@ -608,7 +609,7 @@ where
     let mut stream = verified.line.into_stream();
     let mut stage = Stage::ReplicationHandshake;
     let mut sent = Sent::No;
-    let result = timeout_at(deadline, async {
+    let result = crate::line::timeout_after_pending(deadline, async {
         let (response, state, ack) = match request {
             ReplicationRequest::Sync => {
                 let line = send_command_line(

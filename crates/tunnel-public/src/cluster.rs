@@ -9,8 +9,8 @@
 
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
+use arc_swap::ArcSwap;
 use redis_transport::Request;
-use tokio::sync::watch;
 use tunnel_http_bridge::Relays;
 use uuid::Uuid;
 
@@ -48,7 +48,7 @@ pub struct Cluster {
     whereabouts: Arc<dyn Whereabouts>,
     /// What relays that know the proxy said.  A process never unlearns it, and
     /// its name is never used again.
-    known: watch::Sender<BTreeMap<String, u32>>,
+    known: ArcSwap<BTreeMap<String, u32>>,
 }
 
 impl Cluster {
@@ -57,7 +57,7 @@ impl Cluster {
             store,
             name,
             whereabouts,
-            known: watch::Sender::default(),
+            known: ArcSwap::from_pointee(BTreeMap::new()),
         }
     }
 
@@ -102,18 +102,20 @@ impl Cluster {
     }
 
     async fn knows(&self, relay: String, wanted: u32) -> bool {
-        if let Some(known) = self.known.borrow().get(&relay) {
-            return *known >= wanted;
+        if let Some(known) = self.known.load().get(&relay).copied() {
+            return known >= wanted;
         }
         let ask = Request::new("GET").arg(self.key(&relay));
         let said: Result<Option<u32>, _> = self.store.query_read(ask).await;
         let said = said.ok().flatten().unwrap_or_default();
         if said >= REQUESTS {
-            self.known.send_modify(|known| {
+            let _ = self.known.rcu(|known| {
+                let mut known = known.as_ref().clone();
                 if known.len() >= MAX_KNOWN {
                     known.clear();
                 }
-                known.insert(relay, said);
+                known.insert(relay.clone(), said);
+                Arc::new(known)
             });
         }
         said >= wanted

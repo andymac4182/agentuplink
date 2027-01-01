@@ -1,4 +1,5 @@
 use crate::{AuthenticatedConsumer, Catalog, CatalogError};
+use arc_swap::ArcSwap;
 use chrono::{DateTime, Utc};
 use jsonwebtoken::{
     Algorithm, AlgorithmFamily, DecodingKey, DecodingKeyKind, Validation, decode, decode_header,
@@ -179,7 +180,7 @@ impl OidcConfig {
 const MAX_OIDC_REFRESH_VALID_FOR: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// One immutable set of keys and its monotonic freshness deadline.  A
-/// refresh replaces this value as one watch message, so a verifier never sees
+/// refresh swaps this value through `ArcSwap`, so a verifier never sees
 /// a partially updated JWKS set.
 #[derive(Debug)]
 struct OidcKeySnapshot {
@@ -191,7 +192,10 @@ struct OidcKeySnapshot {
 enum OidcKeySource {
     Provider(Arc<dyn crate::CallerAuthenticator>),
     Static(Arc<OidcKeySnapshot>),
-    Refreshable(watch::Receiver<Arc<OidcKeySnapshot>>),
+    Refreshable {
+        snapshot: Arc<ArcSwap<OidcKeySnapshot>>,
+        _closed: watch::Receiver<()>,
+    },
 }
 
 /// Publishes complete, short-lived key snapshots to one or more shared
@@ -200,29 +204,32 @@ enum OidcKeySource {
 /// approved keys and never accepts token-provided key material.
 #[derive(Clone, Debug)]
 pub struct OidcKeyPublisher {
-    sender: watch::Sender<Arc<OidcKeySnapshot>>,
+    snapshot: Arc<ArcSwap<OidcKeySnapshot>>,
+    closed_signal: watch::Sender<()>,
     valid_for: Duration,
 }
 
 impl OidcKeyPublisher {
     /// Atomically replace the current remote key set.  An invalid update is
-    /// rejected before the watch value or its freshness deadline changes.
+    /// rejected before the published key set or its freshness deadline changes.
     pub fn replace(&self, keys: Vec<ApprovedJwk>) -> Result<(), OidcError> {
         validate_key_set(&keys, true)?;
         let snapshot = Arc::new(OidcKeySnapshot {
             keys: Arc::from(keys.into_boxed_slice()),
             expires_at: Some(Instant::now() + self.valid_for),
         });
-        self.sender
-            .send(snapshot)
-            .map_err(|_| OidcError::InvalidConfiguration)
+        if self.closed_signal.is_closed() {
+            return Err(OidcError::InvalidConfiguration);
+        }
+        self.snapshot.store(snapshot);
+        Ok(())
     }
 
     /// Resolves when every shared verifier clone has been dropped.  A JWKS
     /// refresh task can select this future beside its fetch interval and stop
     /// without owning a cancellation lock or a detached task.
     pub async fn closed(&self) {
-        self.sender.closed().await;
+        self.closed_signal.closed().await;
     }
 }
 
@@ -388,18 +395,26 @@ impl OidcVerifier {
             keys: Arc::from(config.approved_keys.clone().into_boxed_slice()),
             expires_at: Some(Instant::now() + valid_for),
         });
-        let (sender, receiver) = watch::channel(snapshot);
+        let snapshot = Arc::new(ArcSwap::from(snapshot));
+        let (closed_signal, receiver) = watch::channel(());
         let verifier = Self {
             config: Arc::new(config),
-            key_source: OidcKeySource::Refreshable(receiver),
+            key_source: OidcKeySource::Refreshable {
+                snapshot: Arc::clone(&snapshot),
+                _closed: receiver,
+            },
         };
-        let publisher = OidcKeyPublisher { sender, valid_for };
+        let publisher = OidcKeyPublisher {
+            snapshot,
+            closed_signal,
+            valid_for,
+        };
         Ok((verifier, publisher))
     }
 
     /// Return the immutable policy configuration.  In refreshable mode,
     /// `approved_keys` is the bootstrap snapshot only.  Runtime signature
-    /// trust comes from the current immutable snapshot held by the watch;
+    /// trust comes from the current immutable `ArcSwap` snapshot;
     /// callers must not use this accessor to inspect dynamic keys.
     pub fn config(&self) -> &OidcConfig {
         &self.config
@@ -796,7 +811,7 @@ impl ValidatedClaims {
 
 impl OidcKeySource {
     fn is_refreshable(&self) -> bool {
-        matches!(self, Self::Refreshable(_))
+        matches!(self, Self::Refreshable { .. })
     }
 }
 
@@ -812,7 +827,7 @@ impl OidcVerifier {
         let snapshot = match &self.key_source {
             OidcKeySource::Provider(_) => return Err(OidcError::UnknownKey),
             OidcKeySource::Static(snapshot) => Arc::clone(snapshot),
-            OidcKeySource::Refreshable(receiver) => receiver.borrow().clone(),
+            OidcKeySource::Refreshable { snapshot, .. } => snapshot.load_full(),
         };
         if snapshot.is_fresh() {
             Ok(snapshot)

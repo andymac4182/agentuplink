@@ -366,12 +366,7 @@ impl Store {
         arguments: &[String],
     ) -> Result<Reply, StoreError> {
         self.owner
-            .script(
-                script.as_script(),
-                keys,
-                arguments,
-                Instant::now() + RESPONSE_TIMEOUT,
-            )
+            .prepared_script(script, keys, arguments, Instant::now() + RESPONSE_TIMEOUT)
             .await
             .map_err(StoreError::Redis)
     }

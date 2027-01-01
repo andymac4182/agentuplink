@@ -690,6 +690,72 @@ async fn owner_prepared_script_uses_direct_path_and_handles_noscript_fallback() 
 }
 
 #[tokio::test]
+async fn owner_prepared_script_with_safe_read_falls_back_and_retries_disconnects() {
+    let (owner, mut peers, _, _) = owner_with_waiting(Ready, Duration::ZERO, None, 8);
+    let prepared = redis_transport::PreparedScript::new("return 7");
+    let fallback = {
+        let owner = owner.clone();
+        let prepared = prepared.clone();
+        tokio::spawn(async move {
+            owner
+                .prepared_script_with(
+                    &prepared,
+                    &[] as &[&str],
+                    &[] as &[&str],
+                    far(),
+                    RetryPolicy::SafeRead,
+                )
+                .await
+        })
+    };
+    // Owner connects lazily, so initiate the request before waiting for its peer.
+    tokio::task::yield_now().await;
+    let mut first = peers.recv().await.unwrap();
+    expect(&mut first, "*1\r\n$4\r\nPING\r\n").await;
+    first.write_all(b"+PONG\r\n").await.unwrap();
+    expect(&mut first, &script_wire("EVALSHA", prepared.hash())).await;
+    first.write_all(b"-NOSCRIPT missing\r\n").await.unwrap();
+    expect(&mut first, &script_wire("EVAL", prepared.source())).await;
+    first.write_all(b":7\r\n").await.unwrap();
+    assert_eq!(bulk(fallback.await.unwrap().unwrap()), "7");
+
+    let retry_script = redis_transport::PreparedScript::new("return 9");
+    let retry = {
+        let owner = owner.clone();
+        let retry_script = retry_script.clone();
+        tokio::spawn(async move {
+            owner
+                .prepared_script_with(
+                    &retry_script,
+                    &[] as &[&str],
+                    &[] as &[&str],
+                    far(),
+                    RetryPolicy::SafeRead,
+                )
+                .await
+        })
+    };
+    expect(&mut first, &script_wire("EVALSHA", retry_script.hash())).await;
+    drop(first);
+
+    let mut second = tokio::time::timeout(Duration::from_secs(2), peers.recv())
+        .await
+        .expect("owner did not reconnect")
+        .unwrap();
+    expect(&mut second, "*1\r\n$4\r\nPING\r\n").await;
+    second.write_all(b"+PONG\r\n").await.unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        expect(&mut second, &script_wire("EVALSHA", retry_script.hash())),
+    )
+    .await
+    .expect("safe-read script was not retried after disconnect");
+    second.write_all(b":9\r\n").await.unwrap();
+    assert_eq!(bulk(retry.await.unwrap().unwrap()), "9");
+    let _ = owner.shutdown(far()).await;
+}
+
+#[tokio::test]
 async fn actor_script_keeps_noscript_fallback_across_a_reconnect() {
     let (owner, mut peers, _, _) = owner_with_waiting(Ready, Duration::ZERO, None, 8);
     let write = {

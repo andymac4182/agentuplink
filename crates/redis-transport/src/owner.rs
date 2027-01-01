@@ -1161,6 +1161,21 @@ impl Owner {
         arguments: &[A],
         deadline: Instant,
     ) -> Result<Reply, Error> {
+        self.prepared_script_with(script, keys, arguments, deadline, RetryPolicy::Never)
+            .await
+    }
+
+    /// Run a [`PreparedScript`] under `policy` without recomputing its SHA-1.
+    /// A safe-read policy may repeat the script after a disconnect, so use it
+    /// only when repeating the script cannot produce an unintended side effect.
+    pub async fn prepared_script_with<K: AsRef<[u8]>, A: AsRef<[u8]>>(
+        &self,
+        script: &PreparedScript,
+        keys: &[K],
+        arguments: &[A],
+        deadline: Instant,
+        policy: RetryPolicy,
+    ) -> Result<Reply, Error> {
         let request = |command, body| {
             Request::new(command)
                 .arg(body)
@@ -1172,7 +1187,7 @@ impl Owner {
             request("EVALSHA", script.hash()),
             OpKind::Unknown,
             deadline,
-            RetryPolicy::Never,
+            policy,
             Some(|| ScriptFallback::new(script.source(), keys, arguments)),
         )
         .await

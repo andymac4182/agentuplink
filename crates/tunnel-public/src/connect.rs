@@ -8,11 +8,18 @@
 //!
 //! An address that anyone may open is still its owner's alone here.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst},
+    },
+    time::Duration,
+};
 
 use axum::{body::Body, response::Response};
 use http::{Request, Version, request::Parts};
-use tokio::{sync::watch, time::Instant};
+use tokio::sync::Notify;
+use tokio::time::Instant;
 use tunnel_catalog::PublicAddress;
 use tunnel_connect::{
     Asked, Client as Connection, Form, Refusal, carrier, carry, name_device, token,
@@ -64,26 +71,45 @@ pub(crate) fn refuse(refusal: Refusal, form: Form, version: Version) -> Response
 
 /// The connections that share one of HTTP/2.
 #[derive(Clone, Default)]
-pub(crate) struct Streams(Arc<watch::Sender<usize>>);
+pub(crate) struct Streams(Arc<StreamsInner>);
+
+#[derive(Default)]
+struct StreamsInner {
+    open: AtomicUsize,
+    activity: AtomicU64,
+    changed: Notify,
+}
 
 impl Streams {
     /// Returns once there was none for `idle`, however short the last was.
     pub async fn unused(&self, idle: Duration) {
-        let mut open = self.0.subscribe();
         loop {
-            let changed = if *open.borrow_and_update() > 0 {
-                open.changed().await.is_ok()
-            } else {
-                matches!(tokio::time::timeout(idle, open.changed()).await, Ok(Ok(())))
-            };
-            if !changed {
-                return;
+            let notified = self.0.changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let activity = self.0.activity.load(SeqCst);
+            if self.0.open.load(SeqCst) > 0 {
+                notified.await;
+                continue;
+            }
+            match tokio::time::timeout(idle, notified).await {
+                Ok(()) => continue,
+                Err(_)
+                    if self.0.open.load(SeqCst) == 0
+                        && self.0.activity.load(SeqCst) == activity =>
+                {
+                    return;
+                }
+                Err(_) => {}
             }
         }
     }
 
     fn open(self) -> Counted {
-        self.0.send_modify(|open| *open += 1);
+        self.0.activity.fetch_add(1, SeqCst);
+        if self.0.open.fetch_add(1, SeqCst) == 0 {
+            self.0.changed.notify_waiters();
+        }
         Counted(self)
     }
 }
@@ -92,7 +118,9 @@ struct Counted(Streams);
 
 impl Drop for Counted {
     fn drop(&mut self) {
-        self.0.0.send_modify(|open| *open -= 1);
+        if self.0.0.open.fetch_sub(1, SeqCst) == 1 {
+            self.0.0.changed.notify_waiters();
+        }
     }
 }
 
@@ -311,5 +339,27 @@ mod tests {
         };
         let (after, ()) = tokio::join!(unused, used);
         assert_eq!(after.as_secs(), 29 + 29 + 300 + 30);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rapid_connection_restarts_the_idle_timer() {
+        const IDLE: Duration = Duration::from_secs(30);
+        let streams = Streams::default();
+        let waiting = streams.clone();
+        let unused = tokio::spawn(async move { waiting.unused(IDLE).await });
+        tokio::task::yield_now().await;
+
+        tokio::time::advance(Duration::from_secs(29)).await;
+        tokio::task::yield_now().await;
+        drop(streams.clone().open());
+        tokio::task::yield_now().await;
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert!(!unused.is_finished());
+
+        tokio::time::advance(Duration::from_secs(29)).await;
+        tokio::task::yield_now().await;
+        unused.await.unwrap();
     }
 }

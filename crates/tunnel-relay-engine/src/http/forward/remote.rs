@@ -930,11 +930,11 @@ pub(crate) async fn handle_peer_http_stream(
     let (down_finished_tx, mut down_finished) = watch::channel(false);
     let (down_tx, down_rx, down_stats) = channel(HANDOFF_CAPACITY);
     let verdict = Arc::new(OwnerVerdict::default());
-    let (method_tx, method_rx) = watch::channel(None);
+    let method = Arc::new(std::sync::OnceLock::new());
     let request_writer = OwnerRequestWriter::new(
         actor_writer,
         export.profile.request.clone(),
-        method_tx,
+        Arc::clone(&method),
         export.interposer.clone(),
         Arc::clone(&verdict),
         owner_principal_binding,
@@ -944,7 +944,7 @@ pub(crate) async fn handle_peer_http_stream(
     let response_writer = OwnerResponseWriter::new(
         hop_writer,
         export.profile.response.clone(),
-        method_rx,
+        method,
         Arc::clone(&verdict),
         up_tx.clone(),
     )

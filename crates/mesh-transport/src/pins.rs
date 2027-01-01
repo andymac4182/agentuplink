@@ -2,6 +2,8 @@
 //! authorization of the principal it identifies belong to each caller.
 
 use std::sync::Arc;
+
+use arc_swap::ArcSwap;
 use tokio::sync::watch;
 
 /// Maximum number of key slots in a dynamic snapshot, including rotations.
@@ -93,24 +95,31 @@ fn check_count(observed: usize) -> Result<(), TooManyPins> {
 
 /// Latest verified set with bounded fan-out through a single watch channel.
 #[derive(Clone, Debug)]
-pub struct PinUpdates<P>(watch::Sender<PinSnapshot<P>>);
+pub struct PinUpdates<P> {
+    updates: watch::Sender<PinSnapshot<P>>,
+    latest: Arc<ArcSwap<PinSnapshot<P>>>,
+}
 
 impl<P: Ord + Clone> PinUpdates<P> {
     /// Start with an existing set, or no approvals.
     pub fn new(pins: Option<PinSet<P>>) -> Result<Self, TooManyPins> {
         check_count(pins.as_ref().map_or(0, PinSet::len))?;
-        let (updates, _) = watch::channel(PinSnapshot { pins, revision: 0 });
-        Ok(Self(updates))
+        let initial = PinSnapshot { pins, revision: 0 };
+        let (updates, _) = watch::channel(initial.clone());
+        Ok(Self {
+            updates,
+            latest: Arc::new(ArcSwap::from(Arc::new(initial))),
+        })
     }
 
     /// Retain the current set without copying its keys.
     pub fn snapshot(&self) -> PinSnapshot<P> {
-        self.0.borrow().clone()
+        (**self.latest.load()).clone()
     }
 
     /// Watch future revisions.
     pub fn subscribe(&self) -> watch::Receiver<PinSnapshot<P>> {
-        self.0.subscribe()
+        self.updates.subscribe()
     }
 
     /// Enforce the input limit before sorting, even for repeated keys.
@@ -139,9 +148,13 @@ impl<P: Ord + Clone> PinUpdates<P> {
     fn publish(&self, pins: Option<PinSet<P>>) {
         // Advance under the same write as the replacement. Concurrent
         // publishers must not both observe the same previous revision.
-        self.0.send_modify(move |snapshot| {
-            snapshot.revision = snapshot.revision.saturating_add(1);
-            snapshot.pins = pins;
+        self.updates.send_modify(|snapshot| {
+            let next = PinSnapshot {
+                pins,
+                revision: snapshot.revision.saturating_add(1),
+            };
+            self.latest.store(Arc::new(next.clone()));
+            *snapshot = next;
         });
     }
 }
@@ -214,6 +227,7 @@ mod tests {
     #[test]
     fn concurrent_publications_advance_revision_once_each() {
         let shared = PinUpdates::new(None).unwrap();
+        let receiver = shared.subscribe();
         let original = shared.snapshot();
         std::thread::scope(|scope| {
             for value in 0..4 {
@@ -229,5 +243,19 @@ mod tests {
         assert_eq!(original.revision(), 0);
         assert_eq!(shared.snapshot().len(), 1);
         assert_eq!(shared.snapshot().revision(), 4 * 128);
+        assert_eq!(shared.snapshot(), receiver.borrow().clone());
+    }
+
+    #[test]
+    fn snapshots_match_subscribers_after_replace_and_clear() {
+        let updates = PinUpdates::new(None).unwrap();
+        let receiver = updates.subscribe();
+
+        updates.replace([11, 7]).unwrap();
+        assert_eq!(updates.snapshot(), receiver.borrow().clone());
+
+        updates.replace([]).unwrap();
+        assert_eq!(updates.snapshot(), receiver.borrow().clone());
+        assert!(updates.snapshot().is_empty());
     }
 }

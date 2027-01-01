@@ -48,6 +48,7 @@ use crate::{
     error::{Error, Kind, Sent, Stage, Violation, broken},
     line::unasked,
     pipeline::{Held, RetainedBudget},
+    recycle::{BUSY_INPUT, FIRST_INPUT},
     reply::{ReplyLimits, Scan, Scanner, Value, Values},
     request::{Caller, FIRST_BUFFER, LOOSE_BUFFER, Parcel, Place, Reply, Request, extend_short},
     script::{PreparedScript, Script},
@@ -1225,9 +1226,6 @@ struct Driver<S> {
     pending_at: Option<usize>,
 }
 
-/// What a connection reads into at first, and a busy one.
-const FIRST_INPUT: usize = 2 * 1024;
-const BUSY_INPUT: usize = 32 * 1024;
 /// Most that is taken from the mailbox in one step.
 const ARRIVED: usize = 64;
 /// A batch's buffer with more room than this is not kept.
@@ -1340,7 +1338,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
             && self.waiting.is_empty()
             && self.out.is_empty()
         {
-            self.input = Box::default();
+            crate::recycle::return_read_scratch(std::mem::take(&mut self.input));
         }
         self.keep_time(context)
     }
@@ -1609,7 +1607,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
             return Poll::Ready(Err(ready!(unasked(&mut self.stream, context))));
         }
         if self.input.is_empty() {
-            self.input = vec![0; FIRST_INPUT].into_boxed_slice();
+            self.input = crate::recycle::take_read_scratch(FIRST_INPUT);
         }
         let mut buffer = ReadBuf::new(&mut self.input);
         if let Err(error) = ready!(Pin::new(&mut self.stream).poll_read(context, &mut buffer)) {
@@ -1623,7 +1621,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
         let room = input.len();
         let answered = self.answer(&input[..count]);
         if count == room && room < BUSY_INPUT {
-            input = vec![0; BUSY_INPUT].into_boxed_slice();
+            crate::recycle::return_read_scratch(input);
+            input = crate::recycle::take_read_scratch(BUSY_INPUT);
         }
         self.input = input;
         Poll::Ready(answered.map(|()| (count, room)).map_err(Kind::Protocol))
@@ -1867,6 +1866,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
     fn rest(&mut self) {
         crate::recycle::trim_large();
         self.input = Box::default();
+        crate::recycle::trim_read_scratch();
         if self.out.is_empty() {
             self.out = Vec::new();
         }
@@ -1921,6 +1921,7 @@ impl<S> Driver<S> {
 
 impl<S> Drop for Driver<S> {
     fn drop(&mut self) {
+        crate::recycle::return_read_scratch(std::mem::take(&mut self.input));
         if self.room.outcome.get().is_some() {
             return;
         }

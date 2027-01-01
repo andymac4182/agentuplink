@@ -10,8 +10,9 @@ use std::{
     time::Duration,
 };
 
+use arc_swap::ArcSwap;
 use tokio::{
-    sync::{Semaphore, mpsc, oneshot, watch},
+    sync::{Semaphore, mpsc, oneshot},
     time::Instant,
 };
 use tokio_util::sync::CancellationToken;
@@ -394,7 +395,7 @@ pub(super) struct PoolTask<A: PoolAdapter> {
     /// at the drain budget, or when its epoch is retired.
     draining: Vec<DrainingLink<A>>,
     /// Where `draining` is published for synchronous readers.
-    draining_view: watch::Sender<Vec<Weak<A::Link>>>,
+    draining_view: Arc<ArcSwap<Vec<Weak<A::Link>>>>,
     /// The permits of all links.
     permits: Arc<Semaphore>,
     /// The transport's own memory.
@@ -405,7 +406,7 @@ impl<A: PoolAdapter> PoolTask<A> {
     pub(super) fn new(
         limits: PoolLimits,
         cancel: CancellationToken,
-        draining_view: watch::Sender<Vec<Weak<A::Link>>>,
+        draining_view: Arc<ArcSwap<Vec<Weak<A::Link>>>>,
         permits: Arc<Semaphore>,
         adapter: A,
     ) -> Self {
@@ -422,8 +423,9 @@ impl<A: PoolAdapter> PoolTask<A> {
     }
 
     fn publish_draining(&self) {
-        self.draining_view
-            .send_replace(self.draining.iter().map(|it| it.link.clone()).collect());
+        self.draining_view.store(Arc::new(
+            self.draining.iter().map(|it| it.link.clone()).collect(),
+        ));
     }
 
     fn handle(&mut self, command: Command<A>) {

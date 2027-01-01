@@ -4,10 +4,8 @@
 
 use std::{sync::Arc, time::Duration};
 
-use tokio::{
-    sync::{Semaphore, watch},
-    time::Instant,
-};
+use arc_swap::ArcSwapOption;
+use tokio::{sync::Semaphore, time::Instant};
 
 use crate::https::FetchError;
 
@@ -17,19 +15,19 @@ const FETCH_INTERVAL: Duration = Duration::from_secs(30);
 
 pub struct Cached<T> {
     what: &'static str,
-    value: watch::Sender<Option<(Arc<T>, Instant)>>,
+    value: ArcSwapOption<(Arc<T>, Instant)>,
     /// One fetch at a time, and when the last one began.
     turn: Semaphore,
-    tried: watch::Sender<Option<Instant>>,
+    tried: ArcSwapOption<Instant>,
 }
 
 impl<T> Cached<T> {
     pub fn new(what: &'static str) -> Self {
         Self {
             what,
-            value: watch::Sender::new(None),
+            value: ArcSwapOption::empty(),
             turn: Semaphore::new(1),
-            tried: watch::Sender::new(None),
+            tried: ArcSwapOption::empty(),
         }
     }
 
@@ -42,30 +40,32 @@ impl<T> Cached<T> {
         fetch: impl Future<Output = Result<T, FetchError>>,
     ) -> Option<Arc<T>> {
         let fresh = |stored: &(Arc<T>, Instant)| usable(&stored.0) && stored.1.elapsed() < TTL;
-        let stored = self.value.borrow().clone();
-        if let Some(stored) = stored.filter(fresh) {
-            return Some(stored.0);
+        let stored = self.value.load_full();
+        if let Some(stored) = stored.filter(|stored| fresh(stored)) {
+            return Some(stored.0.clone());
         }
         let _turn = self.turn.acquire().await.ok()?;
         // Whoever had the turn before may have brought what is needed.
-        let stored = self.value.borrow().clone();
-        let tried = *self.tried.borrow();
-        if stored.as_ref().is_some_and(fresh)
-            || tried.is_some_and(|tried| tried.elapsed() < FETCH_INTERVAL)
+        let stored = self.value.load_full();
+        let tried = self.tried.load_full();
+        if stored.as_ref().is_some_and(|stored| fresh(stored))
+            || tried
+                .as_deref()
+                .is_some_and(|tried| tried.elapsed() < FETCH_INTERVAL)
         {
-            return stored.map(|stored| stored.0);
+            return stored.map(|stored| stored.0.clone());
         }
-        self.tried.send_replace(Some(Instant::now()));
+        self.tried.store(Some(Arc::new(Instant::now())));
         match fetch.await {
             Ok(value) => {
                 let value = Arc::new(value);
                 self.value
-                    .send_replace(Some((value.clone(), Instant::now())));
+                    .store(Some(Arc::new((value.clone(), Instant::now()))));
                 Some(value)
             }
             Err(error) => {
                 tracing::warn!("public: {}: {error}", self.what);
-                stored.map(|stored| stored.0)
+                stored.map(|stored| stored.0.clone())
             }
         }
     }

@@ -4212,6 +4212,7 @@ dependencies = [
 name = "tunnel-catalog"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "async-trait",
  "aws-lc-rs",
  "base64 0.23.1",
@@ -4670,6 +4671,7 @@ dependencies = [
 name = "tunnel-public"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "aws-lc-rs",
  "axum",
  "base64 0.23.1",

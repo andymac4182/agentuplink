@@ -77,17 +77,17 @@
 //! authority still fails exactly the commands that observed it.
 
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     sync::{
-        Arc, OnceLock,
+        Arc, LazyLock, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
 
+use arc_swap::ArcSwap;
 use redis_transport::{
-    Decode, Error as TransportError, Kind as TransportKind, PreparedScript, Request, Script, Sent,
-    Value,
+    Decode, Error as TransportError, Kind as TransportKind, PreparedScript, Request, Sent, Value,
 };
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -97,6 +97,15 @@ use super::{
     eval_command, redis_timeout,
 };
 use crate::{CatalogConnectionError, CatalogError, UnknownWriteCause};
+
+type BoundScriptMap = HashMap<Box<str>, Arc<PreparedScript>>;
+type BoundScriptCache = ArcSwap<BoundScriptMap>;
+const BOUND_SCRIPT_CACHE_CAPACITY: usize = 128;
+
+static STANDALONE_BOUND_SCRIPTS: LazyLock<BoundScriptCache> =
+    LazyLock::new(|| ArcSwap::from_pointee(HashMap::new()));
+static FENCED_BOUND_SCRIPTS: LazyLock<BoundScriptCache> =
+    LazyLock::new(|| ArcSwap::from_pointee(HashMap::new()));
 
 /// The closed conflict label returned when a reconnect reaches a primary
 /// whose `run_id` differs from the bound identity and the namespace does not
@@ -381,7 +390,7 @@ struct BindingState {
     shared: Arc<BindingShared>,
     mode: BindingMode,
     run: BoundRun,
-    published: watch::Sender<BoundRun>,
+    published: Arc<ArcSwap<BoundRun>>,
     /// The `witness_disables` value already applied to `mode`.
     witness_disables_seen: u64,
     /// Runs refused for continuity; they stay refused in this process even if
@@ -453,7 +462,7 @@ impl BindingState {
         if !self.bound_run_is(run_id) {
             run_id.clone_into(&mut self.run.run_id);
             self.run.rebinds += 1;
-            self.published.send_replace(self.run.clone());
+            self.published.store(Arc::new(self.run.clone()));
         }
     }
 
@@ -533,7 +542,7 @@ pub(super) async fn persistence_verified(connection: &mut BatchedConnection) -> 
 /// request to stop the witness, which it applies before its next command.
 pub(super) struct RunBinding {
     shared: Arc<BindingShared>,
-    bound: watch::Receiver<BoundRun>,
+    bound: Arc<ArcSwap<BoundRun>>,
     commands: mpsc::Sender<BindingCommand>,
 }
 
@@ -550,14 +559,14 @@ impl Default for RunBinding {
             file_failed: AtomicBool::new(false),
             file_unsound: AtomicBool::new(false),
         });
-        let (published, bound) = watch::channel(BoundRun::default());
+        let bound = Arc::new(ArcSwap::from_pointee(BoundRun::default()));
         let (commands, queue) = mpsc::channel(ACTOR_QUEUE_BOUND);
         tokio::spawn(run_binding(
             BindingState {
                 shared: Arc::clone(&shared),
                 mode: BindingMode::Pinned,
                 run: BoundRun::default(),
-                published,
+                published: Arc::clone(&bound),
                 witness_disables_seen: 0,
                 continuity_refused: VecDeque::new(),
             },
@@ -597,7 +606,7 @@ impl RunBinding {
 
     /// The run the catalog is currently bound to.
     pub(super) fn run_id(&self) -> String {
-        let bound = self.bound.borrow();
+        let bound = self.bound.load();
         if bound.rebinds == 0 {
             self.shared.initial_run.get().cloned().unwrap_or_default()
         } else {
@@ -607,7 +616,7 @@ impl RunBinding {
 
     /// How many times the binding has moved to a new run in this process.
     pub(super) fn rebinds(&self) -> u64 {
-        self.bound.borrow().rebinds
+        self.bound.load().rebinds
     }
 
     fn initialize(&self, run_id: &str) {
@@ -1193,7 +1202,7 @@ struct LaneActor {
     connector: Connector,
     group: Arc<LaneGroup>,
     state: LaneState<BatchedConnection>,
-    telemetry: watch::Sender<LaneTelemetry>,
+    telemetry: Arc<ArcSwap<LaneTelemetry>>,
     reconnect_attempts: Arc<AtomicU64>,
     /// The change to another connector under way, if there is one.
     #[cfg(test)]
@@ -1329,12 +1338,12 @@ impl LaneActor {
             LanePhase::Reconnecting(_) => (false, true, None),
             LanePhase::Disconnected => (false, false, None),
         };
-        self.telemetry.send_replace(LaneTelemetry {
+        self.telemetry.store(Arc::new(LaneTelemetry {
             carrier: connector_carrier(&self.connector),
             connected,
             reconnecting,
             diagnostics,
-        });
+        }));
     }
 
     /// Decide, without I/O, what the caller does next.
@@ -1476,7 +1485,7 @@ async fn change_finished(
 pub(super) struct AuthorityLane {
     group: Arc<LaneGroup>,
     commands: mpsc::Sender<LaneCommand>,
-    telemetry: watch::Receiver<LaneTelemetry>,
+    telemetry: Arc<ArcSwap<LaneTelemetry>>,
     reconnect_attempts: Arc<AtomicU64>,
 }
 
@@ -1501,12 +1510,12 @@ impl AuthorityLane {
         let verified_generation = group.loss_generation.load(Ordering::Acquire);
         let (commands, queue) = mpsc::channel(ACTOR_QUEUE_BOUND);
         let reconnect_attempts = Arc::new(AtomicU64::new(0));
-        let (telemetry, observed) = watch::channel(LaneTelemetry {
+        let telemetry = Arc::new(ArcSwap::from_pointee(LaneTelemetry {
             carrier: connector_carrier(&connector),
             connected: true,
             reconnecting: false,
             diagnostics: Some(connection.transport_diagnostics()),
-        });
+        }));
         tokio::spawn(
             LaneActor {
                 connector,
@@ -1519,7 +1528,7 @@ impl AuthorityLane {
                     },
                     connection_generation: 0,
                 },
-                telemetry,
+                telemetry: Arc::clone(&telemetry),
                 reconnect_attempts: Arc::clone(&reconnect_attempts),
                 #[cfg(test)]
                 change: None,
@@ -1529,7 +1538,7 @@ impl AuthorityLane {
         Self {
             group,
             commands,
-            telemetry: observed,
+            telemetry,
             reconnect_attempts,
         }
     }
@@ -1549,10 +1558,10 @@ impl AuthorityLane {
     }
 
     /// Read the lane's current carrier and its bounded transport counters.
-    /// This is an in-memory watch and atomic snapshot; it never queues behind
+    /// This is an in-memory atomic snapshot; it never queues behind
     /// the lane actor or waits on Redis.
     pub(super) fn diagnostics(&self) -> super::RedisLaneDiagnostics {
-        let telemetry = self.telemetry.borrow();
+        let telemetry = self.telemetry.load();
         super::RedisLaneDiagnostics {
             carrier: telemetry.carrier,
             connected: telemetry.connected,
@@ -1673,11 +1682,9 @@ impl AuthorityLane {
             DispatchedFailure::Definite
         };
         reject_reserved_script_args(args, bound_run_id())?;
-        let guarded = fence.map(|_| super::scripts::fenced_cluster_source(script));
-        let source = guarded.as_deref().unwrap_or(script);
         self.execute_before(
             async |connection, run_id, deadline| {
-                run_bound_script(connection, source, keys, args, run_id, deadline, fence).await
+                run_bound_script(connection, script, keys, args, run_id, deadline, fence).await
             },
             dispatched,
             deadline,
@@ -1695,10 +1702,14 @@ impl AuthorityLane {
         self.group.validate_cluster_script_keys(keys)?;
         reject_reserved_script_args(args, bound_run_id())?;
         let fence = self.group.fence(script.source)?;
+        let prepared = if fence.is_some() {
+            script.for_cluster()
+        } else {
+            script.standalone()
+        };
         self.execute(
             async |connection, run_id, deadline| {
-                run_bound_script_cached(connection, script, keys, args, run_id, deadline, fence)
-                    .await
+                run_prepared_script(connection, prepared, keys, args, run_id, deadline, fence).await
             },
             DispatchedFailure::Definite,
         )
@@ -2002,48 +2013,42 @@ async fn run_bound_script<T: for<'a> Decode<'a>>(
     deadline: tokio::time::Instant,
     fence: Option<&ClusterFence>,
 ) -> Result<T, TransportError> {
-    let prepared = PreparedScript::new(source);
-    run_prepared_script(
-        connection,
-        prepared.as_script(),
-        keys,
-        args,
-        run_id,
-        deadline,
-        fence,
-    )
-    .await
+    let prepared = if fence.is_some() {
+        cached_bound_script(&FENCED_BOUND_SCRIPTS, source, true)
+    } else {
+        cached_bound_script(&STANDALONE_BOUND_SCRIPTS, source, false)
+    };
+    run_prepared_script(connection, &prepared, keys, args, run_id, deadline, fence).await
 }
 
-async fn run_bound_script_cached<T: for<'a> Decode<'a>>(
-    connection: &mut BatchedConnection,
-    cached: &CachedReadOnlyScript,
-    keys: &[String],
-    args: &[String],
-    run_id: &str,
-    deadline: tokio::time::Instant,
-    fence: Option<&ClusterFence>,
-) -> Result<T, TransportError> {
-    let (source, hash) = if fence.is_some() {
-        cached.for_cluster()
+fn cached_bound_script(
+    cache: &BoundScriptCache,
+    source: &str,
+    fenced: bool,
+) -> Arc<PreparedScript> {
+    if let Some(script) = cache.load().get(source).cloned() {
+        return script;
+    }
+
+    let prepared = Arc::new(PreparedScript::new(if fenced {
+        super::scripts::fenced_cluster_source(source)
     } else {
-        (cached.source, cached.hash.as_str())
-    };
-    run_prepared_script(
-        connection,
-        Script { source, hash },
-        keys,
-        args,
-        run_id,
-        deadline,
-        fence,
-    )
-    .await
+        source.to_owned()
+    }));
+    cache.rcu(|scripts| {
+        if scripts.contains_key(source) || scripts.len() >= BOUND_SCRIPT_CACHE_CAPACITY {
+            return Arc::clone(scripts);
+        }
+        let mut updated = (**scripts).clone();
+        updated.insert(source.into(), Arc::clone(&prepared));
+        Arc::new(updated)
+    });
+    cache.load().get(source).cloned().unwrap_or(prepared)
 }
 
 async fn run_prepared_script<T: for<'a> Decode<'a>>(
     connection: &mut BatchedConnection,
-    script: Script<'_>,
+    script: &PreparedScript,
     keys: &[String],
     args: &[String],
     run_id: &str,
@@ -2052,7 +2057,7 @@ async fn run_prepared_script<T: for<'a> Decode<'a>>(
 ) -> Result<T, TransportError> {
     let (script_keys, bound_args) = bind_script_inputs(keys, args, run_id, fence);
     let reply = connection
-        .script(script, &script_keys, &bound_args, deadline)
+        .prepared_script(script, &script_keys, &bound_args, deadline)
         .await?;
     command::decode(reply.value())
 }
@@ -2097,6 +2102,41 @@ mod tests {
         net::{TcpListener, TcpStream},
         task::JoinSet,
     };
+
+    #[test]
+    fn bound_script_caches_keep_standalone_and_fenced_sources_separate() {
+        let standalone_cache = ArcSwap::from_pointee(HashMap::new());
+        let fenced_cache = ArcSwap::from_pointee(HashMap::new());
+        let source = "return 'cache isolation'";
+
+        let standalone = cached_bound_script(&standalone_cache, source, false);
+        let standalone_hit = cached_bound_script(&standalone_cache, source, false);
+        let fenced = cached_bound_script(&fenced_cache, source, true);
+        let fenced_hit = cached_bound_script(&fenced_cache, source, true);
+
+        assert!(Arc::ptr_eq(&standalone, &standalone_hit));
+        assert!(Arc::ptr_eq(&fenced, &fenced_hit));
+        assert_eq!(standalone.source(), source);
+        assert!(fenced.source().contains("table.remove(KEYS)"));
+        assert_ne!(standalone.hash(), fenced.hash());
+        assert_eq!(standalone_cache.load().len(), 1);
+        assert_eq!(fenced_cache.load().len(), 1);
+    }
+
+    #[test]
+    fn bound_script_cache_stops_at_128_entries() {
+        let cache = ArcSwap::from_pointee(HashMap::new());
+        for index in 0..BOUND_SCRIPT_CACHE_CAPACITY {
+            let source = format!("return {index}");
+            cached_bound_script(&cache, &source, false);
+        }
+        assert_eq!(cache.load().len(), BOUND_SCRIPT_CACHE_CAPACITY);
+
+        let uncached = cached_bound_script(&cache, "return 'over capacity'", false);
+        let uncached_again = cached_bound_script(&cache, "return 'over capacity'", false);
+        assert!(!Arc::ptr_eq(&uncached, &uncached_again));
+        assert_eq!(cache.load().len(), BOUND_SCRIPT_CACHE_CAPACITY);
+    }
 
     with_each_carrier! {
         #[tokio::test]
@@ -2188,7 +2228,9 @@ mod tests {
         assert_eq!(command.name, "EVALSHA");
         assert_eq!(
             command.args[0],
-            CachedReadOnlyScript::new("return 'fresh'").hash.as_bytes()
+            CachedReadOnlyScript::new("return 'fresh'")
+                .hash()
+                .as_bytes()
         );
         assert!(server.script_commands.try_recv().is_err());
         drop(catalog);
@@ -2229,7 +2271,7 @@ mod tests {
         let first = server.next_script_command().await;
         let second = server.next_script_command().await;
         assert_eq!(first.name, "EVALSHA");
-        assert_eq!(first.args[0].as_slice(), script.hash.as_bytes());
+        assert_eq!(first.args[0].as_slice(), script.hash().as_bytes());
         assert_eq!(first.args[1].as_slice(), b"9");
         assert_eq!(first.args[16].as_slice(), b"lane-run-a");
         assert_eq!(second.name, "EVAL");
@@ -2344,7 +2386,7 @@ mod tests {
                 };
                 let cmd = server.next_script_command().await;
                 assert_eq!(cmd.name, "EVALSHA");
-                assert_eq!(cmd.args[0], expected.hash.as_bytes());
+                assert_eq!(cmd.args[0], expected.hash().as_bytes());
                 assert!(server.script_commands.try_recv().is_err());
             }
         }
@@ -2435,7 +2477,7 @@ mod tests {
             let first = server.next_script_command().await;
             let retry = server.next_script_command().await;
             assert_eq!(first.name, "EVALSHA");
-            assert_eq!(first.args[0], script.hash.as_bytes());
+            assert_eq!(first.args[0], script.hash().as_bytes());
             assert_eq!(first.args[1], keys.to_string().as_bytes());
             assert_eq!(retry.name, "EVAL");
             assert!(retry.args[0].as_slice() == script.source.as_bytes());
@@ -2458,7 +2500,7 @@ mod tests {
             check(read(None, query).await.unwrap(), keys == 3);
             let warm = server.next_script_command().await;
             assert_eq!(warm.name, "EVALSHA");
-            assert_eq!(warm.args[0], script.hash.as_bytes());
+            assert_eq!(warm.args[0], script.hash().as_bytes());
             assert!(warm.args[3 + keys].is_empty());
             assert!(server.script_commands.try_recv().is_err());
         }
@@ -2500,7 +2542,7 @@ mod tests {
                 let first = server.next_script_command().await;
                 let second = server.next_script_command().await;
                 assert_eq!(first.name, "EVALSHA");
-                assert_eq!(first.args[0].as_slice(), script.hash.as_bytes());
+                assert_eq!(first.args[0].as_slice(), script.hash().as_bytes());
                 assert_eq!(first.args[1].as_slice(), keys);
                 assert_eq!(second.name, "EVAL");
                 assert!(second.args[0].as_slice() == script.source.as_bytes());
@@ -2557,7 +2599,7 @@ mod tests {
         let second = server.next_script_command().await;
         assert_eq!(first.name, "EVALSHA");
         assert_eq!(second.name, "EVAL");
-        assert_eq!(first.args[0].as_slice(), script.hash.as_bytes());
+        assert_eq!(first.args[0].as_slice(), script.hash().as_bytes());
         assert_eq!(first.args[1].as_slice(), b"2");
         assert_eq!(&first.args[1..], &second.args[1..]);
         assert_eq!(first.args[2].as_slice(), b"key-one");
@@ -2919,7 +2961,7 @@ mod tests {
                             "EVALSHA" | "EVAL" => {
                                 let cached = command.name == "EVALSHA";
                                 let matches_script = |script: &CachedReadOnlyScript| command.args.first().is_some_and(|arg| {
-                                    arg.as_slice() == script.hash.as_bytes()
+                                    arg.as_slice() == script.hash().as_bytes()
                                         || arg.as_slice() == script.source.as_bytes()
                                 });
                                 let challenge = matches_script(&super::super::DEVICE_CHALLENGE_SCRIPT);
@@ -3758,10 +3800,12 @@ mod tests {
         );
         let guard = group.fence(read).unwrap();
         let cached = CachedReadOnlyScript::new(read);
-        let (source, hash) = cached.for_cluster();
-        assert_ne!(hash, cached.hash);
-        assert_eq!(PreparedScript::new(source).hash(), hash);
-        assert!(source.contains("table.remove(KEYS)"));
+        let cluster = cached.for_cluster();
+        assert_ne!(cluster.hash(), cached.hash());
+        assert_eq!(PreparedScript::new(cluster.source()).hash(), cluster.hash());
+        let standalone = cached.standalone();
+        assert_eq!(standalone.source(), cached.source);
+        assert!(cluster.source().contains("table.remove(KEYS)"));
         let placeholder = bound_run_id();
         let input_keys = ["{realm}:record".into()];
         let input_args = [

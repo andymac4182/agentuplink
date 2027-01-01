@@ -23,7 +23,6 @@ use std::future::Future;
 use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
-use tokio::sync::watch;
 use tunnel_http_bridge::{
     BodyZstdRefusal, CarrierClosed, CarrierWriter, Execution, FrameSender, ResetDetail,
     count_refused_record,
@@ -74,7 +73,7 @@ impl OwnerVerdict {
 pub(crate) struct OwnerRequestWriter<W> {
     inner: W,
     reader: RequestReader,
-    method: watch::Sender<Option<Method>>,
+    method: Arc<OnceLock<Method>>,
     tracker: RecordTracker,
     hold: Option<Arc<dyn HttpRelayInterposer>>,
     verdict: Arc<OwnerVerdict>,
@@ -93,7 +92,7 @@ impl<W: CarrierWriter> OwnerRequestWriter<W> {
     pub(crate) fn new(
         inner: W,
         policy: RequestPolicy,
-        method: watch::Sender<Option<Method>>,
+        method: Arc<OnceLock<Method>>,
         hold: Option<Arc<dyn HttpRelayInterposer>>,
         verdict: Arc<OwnerVerdict>,
         binding: Option<(&'static str, String)>,
@@ -142,7 +141,7 @@ impl<W: CarrierWriter> OwnerRequestWriter<W> {
                             return Err(CodecError::InvalidHeader(HeaderRule::NotAllowed));
                         }
                     }
-                    self.method.send_replace(Some(head.method));
+                    let _ = self.method.set(head.method);
                 }
                 Some(_) => {}
                 None => return Ok(()),
@@ -304,7 +303,7 @@ pub(crate) struct OwnerResponseWriter<W> {
     inner: W,
     reader: Option<ResponseReader>,
     policy: ResponsePolicy,
-    method: watch::Receiver<Option<Method>>,
+    method: Arc<OnceLock<Method>>,
     verdict: Arc<OwnerVerdict>,
     /// The owner→device direction, reset with the owner's detail.
     other: FrameSender,
@@ -317,7 +316,7 @@ impl<W: CarrierWriter> OwnerResponseWriter<W> {
     pub(crate) fn new(
         inner: W,
         policy: ResponsePolicy,
-        method: watch::Receiver<Option<Method>>,
+        method: Arc<OnceLock<Method>>,
         verdict: Arc<OwnerVerdict>,
         other: FrameSender,
     ) -> Self {
@@ -350,7 +349,7 @@ impl<W: CarrierWriter> OwnerResponseWriter<W> {
     fn validate(&mut self, chunk: &[u8]) -> Result<(), HttpErrorCode> {
         if self.reader.is_none() {
             // A response can only answer a request head the owner validated.
-            let method = (*self.method.borrow()).ok_or(HttpErrorCode::BadRecord)?;
+            let method = self.method.get().copied().ok_or(HttpErrorCode::BadRecord)?;
             self.reader = Some(
                 ResponseReader::new(self.policy.clone(), method).with_body_zstd(self.body_zstd),
             );
@@ -363,7 +362,7 @@ impl<W: CarrierWriter> OwnerResponseWriter<W> {
             match reader.read(&mut input) {
                 Ok(Some(ResponseEvent::Head(head))) => {
                     if let Some(watch) = &self.watch {
-                        let connects = *self.method.borrow() == Some(Method::Connect);
+                        let connects = self.method.get().copied() == Some(Method::Connect);
                         if connects && super::missed(head.status) {
                             watch.answered_of_target();
                         } else {
@@ -600,7 +599,7 @@ mod tests {
         let writer = OwnerRequestWriter::new(
             RefusingWriter { stall },
             policy,
-            watch::channel(None).0,
+            Arc::new(OnceLock::new()),
             None,
             Arc::new(OwnerVerdict::default()),
             None,
@@ -631,7 +630,7 @@ mod tests {
         let length = head.len();
         let writer = super::super::FinObserved {
             inner,
-            finished: watch::channel(false).0,
+            finished: tokio::sync::watch::channel(false).0,
         };
         let (tx, rx, stats) = channel(length);
         tx.send_data(head).await.unwrap();
@@ -663,13 +662,13 @@ mod tests {
     async fn a_forged_head_injected_past_ingress_never_reaches_the_device() {
         let (request_policy, _) = policies();
         let mut actor = Recorder::default();
-        let (method_tx, _method_rx) = watch::channel(None);
+        let method = Arc::new(OnceLock::new());
         let verdict = Arc::new(OwnerVerdict::default());
         let (to_ingress, mut from_owner, _) = channel(1 << 16);
         let mut writer = OwnerRequestWriter::new(
             actor.clone(),
             request_policy,
-            method_tx,
+            method,
             None,
             Arc::clone(&verdict),
             None,
@@ -742,7 +741,7 @@ mod tests {
             let mut writer = OwnerRequestWriter::new(
                 actor.clone(),
                 binding_policy(),
-                watch::channel(None).0,
+                Arc::new(OnceLock::new()),
                 None,
                 Arc::clone(&verdict),
                 Some((name, owned.to_owned())),
@@ -784,7 +783,7 @@ mod tests {
         let mut writer = OwnerRequestWriter::new(
             actor.clone(),
             binding_policy(),
-            watch::channel(None).0,
+            Arc::new(OnceLock::new()),
             None,
             Arc::clone(&verdict),
             Some((name, owned.to_owned())),
@@ -809,7 +808,7 @@ mod tests {
         let mut writer = OwnerRequestWriter::new(
             actor.clone(),
             binding_policy(),
-            watch::channel(None).0,
+            Arc::new(OnceLock::new()),
             None,
             Arc::new(OwnerVerdict::default()),
             Some((name, owned.to_owned())),
@@ -825,7 +824,7 @@ mod tests {
         let mut writer = OwnerRequestWriter::new(
             actor.clone(),
             request_policy.clone(),
-            watch::channel(None).0,
+            Arc::new(OnceLock::new()),
             None,
             Arc::new(OwnerVerdict::default()),
             None,
@@ -847,7 +846,7 @@ mod tests {
         let mut writer = OwnerRequestWriter::new(
             actor.clone(),
             request_policy.clone(),
-            watch::channel(None).0,
+            Arc::new(OnceLock::new()),
             None,
             Arc::new(OwnerVerdict::default()),
             None,
@@ -864,7 +863,7 @@ mod tests {
         let mut writer = OwnerRequestWriter::new(
             actor.clone(),
             request_policy.clone(),
-            watch::channel(None).0,
+            Arc::new(OnceLock::new()),
             None,
             Arc::clone(&verdict),
             None,
@@ -888,13 +887,13 @@ mod tests {
     async fn valid_records_pass_through_byte_for_byte_and_unbuffered() {
         let (request_policy, response_policy) = policies();
         let mut actor = Recorder::default();
-        let (method_tx, method_rx) = watch::channel(None);
+        let method = Arc::new(OnceLock::new());
         let (to_ingress, _rx, _) = channel(1 << 16);
         let verdict = Arc::new(OwnerVerdict::default());
         let mut writer = OwnerRequestWriter::new(
             actor.clone(),
             request_policy.clone(),
-            method_tx,
+            Arc::clone(&method),
             None,
             Arc::clone(&verdict),
             None,
@@ -917,7 +916,7 @@ mod tests {
         let mut response = OwnerResponseWriter::new(
             hop.clone(),
             response_policy.clone(),
-            method_rx,
+            method,
             Arc::clone(&verdict),
             to_device,
         );
@@ -960,7 +959,7 @@ mod tests {
             let mut response = OwnerResponseWriter::new(
                 Recorder::default(),
                 policy.clone(),
-                watch::channel(Some(method)).1,
+                Arc::new(OnceLock::from(method)),
                 Arc::new(OwnerVerdict::default()),
                 to_device,
             )
@@ -986,7 +985,7 @@ mod tests {
             let writer = OwnerResponseWriter::new(
                 Recorder::default(),
                 policy.clone(),
-                watch::channel(Some(Method::Post)).1,
+                Arc::new(OnceLock::from(Method::Post)),
                 Arc::new(OwnerVerdict::default()),
                 to_device,
             )
@@ -1053,7 +1052,7 @@ mod tests {
         let mut response = OwnerResponseWriter::new(
             hop.clone(),
             response_policy.clone(),
-            watch::channel(Some(Method::Post)).1,
+            Arc::new(OnceLock::from(Method::Post)),
             Arc::clone(&verdict),
             to_device,
         );
@@ -1081,7 +1080,7 @@ mod tests {
         let mut early = OwnerResponseWriter::new(
             hop.clone(),
             response_policy,
-            watch::channel(None).1,
+            Arc::new(OnceLock::new()),
             Arc::new(OwnerVerdict::default()),
             to_device,
         );
@@ -1260,7 +1259,7 @@ mod tests {
             let writer = OwnerResponseWriter::new(
                 far.clone(),
                 response_policy,
-                watch::channel(Some(Method::Post)).1,
+                Arc::new(OnceLock::from(Method::Post)),
                 Arc::clone(&verdict),
                 other,
             )
@@ -1270,7 +1269,7 @@ mod tests {
             let writer = OwnerRequestWriter::new(
                 far.clone(),
                 request_policy,
-                watch::channel(None).0,
+                Arc::new(OnceLock::new()),
                 None,
                 Arc::clone(&verdict),
                 None,
@@ -1451,7 +1450,7 @@ mod tests {
             let mut writer = OwnerRequestWriter::new(
                 actor.clone(),
                 request_policy.clone(),
-                watch::channel(None).0,
+                Arc::new(OnceLock::new()),
                 Some(Arc::clone(&hold) as Arc<dyn HttpRelayInterposer>),
                 Arc::new(OwnerVerdict::default()),
                 None,
@@ -1484,7 +1483,7 @@ mod tests {
         let mut writer = OwnerRequestWriter::new(
             actor.clone(),
             request_policy.clone(),
-            watch::channel(None).0,
+            Arc::new(OnceLock::new()),
             Some(Arc::clone(&hold) as Arc<dyn HttpRelayInterposer>),
             Arc::new(OwnerVerdict::default()),
             None,
@@ -1575,7 +1574,7 @@ mod tests {
         let mut writer = OwnerRequestWriter::new(
             actor.clone(),
             request_policy.clone(),
-            watch::channel(None).0,
+            Arc::new(OnceLock::new()),
             Some(Arc::clone(&hold) as Arc<dyn HttpRelayInterposer>),
             Arc::new(OwnerVerdict::default()),
             None,
@@ -1610,7 +1609,7 @@ mod tests {
         let mut writer = OwnerRequestWriter::new(
             actor.clone(),
             request_policy.clone(),
-            watch::channel(None).0,
+            Arc::new(OnceLock::new()),
             Some(Arc::clone(&hold) as Arc<dyn HttpRelayInterposer>),
             Arc::new(OwnerVerdict::default()),
             None,
