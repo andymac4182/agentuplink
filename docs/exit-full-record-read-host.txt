@@ -1,0 +1,23 @@
+Source revision
+2e0aef37da7ee74adb7cbe999849a42c696078b5
+
+Release binary checksums
+control tunnel-exit-node 9ed68528a188c67f1ed0ef6a0d8497b2ffb8e3633e9b817f3927c1524f332098
+control tunnel-mcp-fixture fd4c3ee2704121ccb900972907389f2bf13e5680bec2f71733308e5a6421d81e
+control tunnel-relay 9209b92f0f969329404117dc6b990e02ce4ec7825024e881cd3f666553971693
+candidate tunnel-exit-node 17691a9011249311b5af0b2d4fad64a932696e3bf36facf34a339f24cd71670c
+candidate tunnel-mcp-fixture fd4c3ee2704121ccb900972907389f2bf13e5680bec2f71733308e5a6421d81e
+candidate tunnel-relay 9209b92f0f969329404117dc6b990e02ce4ec7825024e881cd3f666553971693
+
+Instruction-counter preflight
+{"instructions": 224002879, "mach_calls": 0, "switches": 1, "threads": 1, "unix_calls": 2}
+
+Host record
+Fri Jan  1 04:37:34 UTC 2027
+arm64
+27.0
+14:37  up 57 days, 23:29, 1 user, load averages: 3.40 7.61 7.17
+OpenSSL 3.6.4 25 Aug 2026 (Library: OpenSSL 3.6.4 25 Aug 2026)
+Redis server v=8.10.3 sha=00000000:1 malloc=libc bits=64 build=8322dd68b29d6d09
+Fri Jan  1 04:41:33 UTC 2027
+14:41  up 57 days, 23:33, 1 user, load averages: 2.57 5.32 6.30

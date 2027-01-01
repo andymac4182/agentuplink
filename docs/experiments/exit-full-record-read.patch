@@ -1,0 +1,75 @@
+diff --git a/crates/tunnel-exit-core/src/reach.rs b/crates/tunnel-exit-core/src/reach.rs
+index 49ba166c9..bf0ffc7f2 100644
+--- a/crates/tunnel-exit-core/src/reach.rs
++++ b/crates/tunnel-exit-core/src/reach.rs
+@@ -121,7 +121,12 @@ async fn connect(
+     Ok(connector
+         .connect(name, tcp)
+         .await
+-        .map(MaybeTlsStream::Rustls)
++        .map(|mut stream| {
++            if role == GatewayHandshakeRole::Data {
++                stream.get_mut().1.prefer_full_record_reads();
++            }
++            MaybeTlsStream::Rustls(stream)
++        })
+         .map_err(WsError::Io))
+ }
+
+diff --git a/vendor/rustls/src/conn.rs b/vendor/rustls/src/conn.rs
+index 8cc377723..934e456ff 100644
+--- a/vendor/rustls/src/conn.rs
++++ b/vendor/rustls/src/conn.rs
+@@ -767,6 +767,14 @@ impl<Data> ConnectionCommon<Data> {
+         self.core.state = Ok(new);
+     }
+
++    /// Prefer capacity for a full wire record on steady-state reads.
++    ///
++    /// Use this for a bulk connection to trade idle buffer space for fewer
++    /// reads. Handshake buffering and TLS record limits are unaffected.
++    pub fn prefer_full_record_reads(&mut self) {
++        self.deframer_buffer.prefer_full_record = true;
++    }
++
+     /// Read TLS content from `rd` into the internal buffer.
+     ///
+     /// Due to the internal buffering, `rd` can supply TLS messages in arbitrary-sized chunks (like
+diff --git a/vendor/rustls/src/msgs/deframer/buffers.rs b/vendor/rustls/src/msgs/deframer/buffers.rs
+index 7b6c9be83..1e1ca6c66 100644
+--- a/vendor/rustls/src/msgs/deframer/buffers.rs
++++ b/vendor/rustls/src/msgs/deframer/buffers.rs
+@@ -161,6 +161,9 @@ pub(crate) struct DeframerVecBuffer {
+
+     /// What size prefix of `buf` is used.
+     used: usize,
++
++    #[cfg(feature = "std")]
++    pub(crate) prefer_full_record: bool,
+ }
+
+ impl DeframerVecBuffer {
+@@ -217,7 +220,11 @@ impl DeframerVecBuffer {
+                 Ok(new_bytes)
+             }
+             Err(error) => {
+-                if compact && self.used == 0 && error.kind() == io::ErrorKind::WouldBlock {
++                if compact
++                    && !self.prefer_full_record
++                    && self.used == 0
++                    && error.kind() == io::ErrorKind::WouldBlock
++                {
+                     // Keep large reads available during a run of ready data.
+                     // Once the socket stalls, release excess empty storage.
+                     self.buf.truncate(COMPACT_READ_SIZE);
+@@ -258,7 +265,9 @@ impl DeframerVecBuffer {
+         // make sure to reduce the buffer size again (large messages should be rare).
+         // Also, reduce the buffer size if there are neither full nor partial messages in it,
+         // which usually means that the other side suspended sending data.
+-        let requested = if compact {
++        let requested = if compact && self.prefer_full_record {
++            MAX_WIRE_SIZE
++        } else if compact {
+             let mut requested = self.used + COMPACT_READ_SIZE;
+             if self.used >= HEADER_SIZE && self.buf.len() < requested {
+                 // Use the existing validated header length as a capacity hint.

@@ -4450,6 +4450,39 @@ pid=$(python3 -Bc 'import json,sys; print(json.load(open(sys.argv[1]))["pid"])' 
 python3 -B docs/experiments/summarize-auth-record-reads.py "$capture/syscall.xml" "$pid"
 ```
 
+#### Matched comparison of larger exit reads
+
+The [experiment](experiments/exit-full-record-read.patch) uses the
+existing maximum wire-record capacity for steady-state reads on the
+exit's authenticated WebSocket data connection. The preference is set
+after TLS completes. It applies to the normal data socket and a
+rotation candidate. The control socket, relay and fixture use the
+published behavior. Record parsing and size limits are unchanged.
+
+The [16 paired samples](exit-full-record-read-samples.csv) compare
+against published `2e0aef37d` with the same relay and fixture binaries
+and one configured worker per server. All 393,216 exchanges verified.
+The [host record](exit-full-record-read-host.txt) contains the
+counter preflight, records host load at the start and end of the
+reservation and pins the executables by SHA-256.
+
+| Workload | Instructions/exchange | Switches/exchange | Open heap KiB | Touched stack KiB | Exchanges/s | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 × 16 KiB | 663,377 → 656,746 | 0.925 → 0.898 | 2,094.2 → 2,117.3 | 240 → 240 | 13,447 → 14,397 | 2.11 → 2.15 |
+| 64 × 1 KiB | 180,957 → 184,576 | 0.995 → 1.080 | 2,614.5 → 2,640.3 | 240 → 240 | 25,900 → 23,685 | 2.12 → 2.69 |
+
+The 16 KiB workload used fewer instructions in three of four pairs,
+with a 1.0% median reduction. Its switch count fell in two pairs.
+The 1 KiB workload's median switch count rose 8.6% and p99 rose
+26.5%. Ready heap rose in all eight pairs, by about 18 KiB in seven
+and 57 KiB in one. Keep the compact device read buffer in production.
+
+Apply the patch to `2e0aef37d` in a separate worktree and build with
+`cargo build --locked --release -p tunnel-exit-node --bin tunnel-exit-node`
+through MBX. Place that exit beside the pinned published relay and MCP
+fixture. Use the matched runner for four pairs, with the pinned
+published binary directory as the control.
+
 ### Checking the fivefold goal
 
 Before building or reserving a runner for the full comparison, verify
