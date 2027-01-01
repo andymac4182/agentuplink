@@ -1,0 +1,7 @@
+Fri Jan  1 19:31:22 UTC 2027
+fb2fc37fbfa0dfc06ee04a564ad1cbd61d3a9b5d
+bd165e3f9d7867c73f2b24c9ae215ffafbdc20de
+dd9eebd9036a14fc162c788dad2b5bb1bb9f89a0
+arm64
+27.0
+Fri Jan  1 19:32:12 UTC 2027

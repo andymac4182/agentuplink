@@ -6531,3 +6531,20 @@ these counters with the [helper timing driver](experiments/current-tls-helper-ti
 and the compact binary directory with `--stock PINNED_PRODUCTION`.
 [Paired measurements](evidence/mesh/compact-relay-command-stack/timing-production.csv)
 [Host and executable pins](evidence/mesh/compact-relay-command-stack/timing-production-host.txt)
+
+#### Stack regions after relay worker idle
+
+Three pinned Mac fixtures used the production, combined TLS and
+compact command releases. All three authenticated, remained idle
+for 12 seconds with zero consumers, and then verified 1,024 exchanges
+each. The relay went from two live threads to one in all three arms.
+A 2.03 MiB stack-tagged region with one dirty page was present at
+readiness. After idle, an additional stack-tagged region still had
+one dirty 16 KiB page even though it mapped only 32 KiB. The aggregate
+relay totals remained 176 KiB on production, 144 KiB on combined TLS
+and 128 KiB on compact command across the idle interval. The snapshots
+do not identify what retained the smaller region. Waiting for worker
+exit alone provided no measured stack saving.
+[Phase records](evidence/mesh/relay-idle-stack/phases.jsonl)
+[Host and revisions](evidence/mesh/relay-idle-stack/host.txt)
+[Reproducer](experiments/relay-idle-stack-phases.py)
