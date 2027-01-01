@@ -1,0 +1,181 @@
+diff --git a/crates/tunnel-transport/examples/mesh_bench/carrier.rs b/crates/tunnel-transport/examples/mesh_bench/carrier.rs
+index 1d43d3e75..d3df4f48a 100644
+--- a/crates/tunnel-transport/examples/mesh_bench/carrier.rs
++++ b/crates/tunnel-transport/examples/mesh_bench/carrier.rs
+@@ -525,0 +526,9 @@ impl Receive {
++    /// Read a charged peer response chunk for the narrow H2 lease-release
++    /// experiment. Other benchmark carriers continue through `receive`.
++    pub async fn receive_owned_peer(&mut self) -> Result<Option<mesh_http::ReceivedChunk>, Error> {
++        match self {
++            Self::H3Client(stream) => Ok(timeout(OPERATION, stream.recv_owned_chunk()).await??),
++            _ => Err("--h2-drop-before-verify requires the authenticated peer client".into()),
++        }
++    }
++
+diff --git a/crates/tunnel-transport/examples/mesh_bench/load.rs b/crates/tunnel-transport/examples/mesh_bench/load.rs
+index d17fbe9f5..3ee8aa17b 100644
+--- a/crates/tunnel-transport/examples/mesh_bench/load.rs
++++ b/crates/tunnel-transport/examples/mesh_bench/load.rs
+@@ -289,0 +290,2 @@ struct Outcome {
++    h2_drop_before_verify_enabled: bool,
++    h2_drop_before_verify_completed: u64,
+@@ -377,0 +380,2 @@ impl Outcome {
++        self.h2_drop_before_verify_enabled |= other.h2_drop_before_verify_enabled;
++        self.h2_drop_before_verify_completed += other.h2_drop_before_verify_completed;
+@@ -465,0 +470,7 @@ impl Outcome {
++        if self.h2_drop_before_verify_enabled {
++            let _ = write!(
++                text,
++                ",\"h2_drop_before_verify\":{{\"successful_started_in_window\":{}}}",
++                self.h2_drop_before_verify_completed,
++            );
++        }
+@@ -858 +869 @@ async fn call<const VERIFY_PAYLOAD: bool>(
+-        None,
++        ExchangeDiagnostics::default(),
+@@ -863,0 +875,6 @@ async fn call<const VERIFY_PAYLOAD: bool>(
++#[derive(Default)]
++struct ExchangeDiagnostics {
++    opened_at: Option<Instant>,
++    drop_before_final_verify: bool,
++}
++
+@@ -873 +890 @@ async fn exchange_body<const VERIFY_PAYLOAD: bool>(
+-    opened_at: Option<Instant>,
++    diagnostics: ExchangeDiagnostics,
+@@ -874,0 +892,4 @@ async fn exchange_body<const VERIFY_PAYLOAD: bool>(
++    let ExchangeDiagnostics {
++        opened_at,
++        drop_before_final_verify: h2_drop_before_final_verify,
++    } = diagnostics;
+@@ -902,3 +923,24 @@ async fn exchange_body<const VERIFY_PAYLOAD: bool>(
+-    while let Some(part) = exchange.receive.receive().await? {
+-        if VERIFY_PAYLOAD {
+-            verify_reply_chunk(&part)?;
++    let mut final_chunk: Option<mesh_http::ReceivedChunk> = None;
++    if h2_drop_before_final_verify {
++        if !VERIFY_PAYLOAD || output == 0 {
++            return Err("--h2-drop-before-verify requires a verified nonempty reply".into());
++        }
++        while let Some(part) = exchange.receive.receive_owned_peer().await? {
++            if let Some(previous) = final_chunk.take() {
++                let previous = previous.into_bytes();
++                verify_reply_chunk(&previous)?;
++            }
++            received += part.as_ref().len() as u64;
++            if received == output {
++                final_chunk = Some(part);
++            } else {
++                let part = part.into_bytes();
++                verify_reply_chunk(&part)?;
++            }
++        }
++    } else {
++        while let Some(part) = exchange.receive.receive().await? {
++            if VERIFY_PAYLOAD {
++                verify_reply_chunk(&part)?;
++            }
++            received += part.len() as u64;
+@@ -906 +947,0 @@ async fn exchange_body<const VERIFY_PAYLOAD: bool>(
+-        received += part.len() as u64;
+@@ -907,0 +949,10 @@ async fn exchange_body<const VERIFY_PAYLOAD: bool>(
++    let exact_bytes = if h2_drop_before_final_verify {
++        let bytes = payload_bytes(input, output, received)?;
++        let final_chunk =
++            final_chunk.ok_or("exact nonempty response had no final charged chunk")?;
++        drop(exchange);
++        verify_reply_chunk(final_chunk.as_ref())?;
++        Some(bytes)
++    } else {
++        None
++    };
+@@ -911 +962,4 @@ async fn exchange_body<const VERIFY_PAYLOAD: bool>(
+-    let bytes = payload_bytes(input, output, received)?;
++    let bytes = match exact_bytes {
++        Some(bytes) => bytes,
++        None => payload_bytes(input, output, received)?,
++    };
+@@ -1261,0 +1316,2 @@ pub(super) async fn run(
++    let mode = options.text("mode", "h3");
++    let adapter = options.text("adapter", "relay");
+@@ -1269,0 +1326,27 @@ pub(super) async fn run(
++    let h2_drop_before_verify = match options.number("h2-drop-before-verify", 0) {
++        0 => false,
++        1 => true,
++        _ => return Err("--h2-drop-before-verify must be 0 or 1".into()),
++    };
++    if h2_drop_before_verify
++        && (!measure || peer_measure.is_none() || mode != "http2" || adapter != "relay")
++    {
++        return Err(
++            "--h2-drop-before-verify requires --measure 1, --peer-measure 1, and --mode http2"
++                .into(),
++        );
++    }
++    if h2_drop_before_verify {
++        let mut has_bulk = false;
++        for load in phases.iter().flat_map(|phase| phase.split('+')) {
++            if load.split(',').next() == Some("bulk") {
++                has_bulk = true;
++                if number(&parse(load), "pause-ms", 0) != 0 {
++                    return Err("--h2-drop-before-verify requires bulk pause-ms=0".into());
++                }
++            }
++        }
++        if !has_bulk {
++            return Err("--h2-drop-before-verify requires a finite bulk phase".into());
++        }
++    }
+@@ -1274,2 +1356,0 @@ pub(super) async fn run(
+-    let mode = options.text("mode", "h3");
+-    let adapter = options.text("adapter", "relay");
+@@ -1366,0 +1448 @@ pub(super) async fn run(
++                            h2_drop_before_verify,
+diff --git a/crates/tunnel-transport/examples/mesh_bench/load/measured.rs b/crates/tunnel-transport/examples/mesh_bench/load/measured.rs
+index e970e2217..ef036d224 100644
+--- a/crates/tunnel-transport/examples/mesh_bench/load/measured.rs
++++ b/crates/tunnel-transport/examples/mesh_bench/load/measured.rs
+@@ -16,2 +16,2 @@ use super::{
+-    Bodies, CallRecorder, Client, Error, MAX_MEASURED_CALL_TIMEOUT, Outcome, PostOpenSample,
+-    ReplyMismatch, Window, admitted, exchange_body, number,
++    Bodies, CallRecorder, Client, Error, ExchangeDiagnostics, MAX_MEASURED_CALL_TIMEOUT, Outcome,
++    PostOpenSample, ReplyMismatch, Window, admitted, exchange_body, number,
+@@ -31,0 +32 @@ pub(super) struct Measured {
++    h2_drop_before_final_verify: bool,
+@@ -62,0 +64 @@ impl Measured {
++            h2_drop_before_final_verify: false,
+@@ -75,0 +78 @@ impl Measured {
++        h2_drop_before_final_verify: bool,
+@@ -78,0 +82,8 @@ impl Measured {
++        let h2_drop_before_final_verify = h2_drop_before_final_verify && class == WorkClass::Bulk;
++        if h2_drop_before_final_verify
++            && (route != "/call" || measured.output == 0 || !pause.is_zero())
++        {
++            return Err(
++                "--h2-drop-before-verify requires a nonempty finite /call reply and pause=0".into(),
++            );
++        }
+@@ -80,0 +92 @@ impl Measured {
++        measured.h2_drop_before_final_verify = h2_drop_before_final_verify;
+@@ -127 +139,4 @@ impl Measured {
+-                opened_at,
++                ExchangeDiagnostics {
++                    opened_at,
++                    drop_before_final_verify: self.h2_drop_before_final_verify,
++                },
+@@ -166,4 +181,7 @@ impl Measured {
+-        let mut outcome = Outcome::default();
+-        if self.post_open_diagnostic {
+-            outcome.post_open = Some(super::PostOpenTotals::new(self.pause.as_nanos()));
+-        }
++        let mut outcome = Outcome {
++            h2_drop_before_verify_enabled: self.h2_drop_before_final_verify,
++            post_open: self
++                .post_open_diagnostic
++                .then(|| super::PostOpenTotals::new(self.pause.as_nanos())),
++            ..Default::default()
++        };
+@@ -195,0 +214,3 @@ impl Measured {
++                    if id.is_some() && self.h2_drop_before_final_verify {
++                        outcome.h2_drop_before_verify_completed += 1;
++                    }

@@ -1,0 +1,110 @@
+{
+  "base_revision": "94acd5048489f8b1bd1229839a741724bd4ef338",
+  "binary_sha256": "90b102f3f91ab4f790558b31fc21e7291a605370bd84ea235195df467581ef89",
+  "checks": [
+    "format",
+    "strict example Clippy",
+    "release build",
+    "patch reapplies byte for byte"
+  ],
+  "configuration": {
+    "connection_count": 1,
+    "duration_seconds": 4,
+    "final_data_end_stream": true,
+    "isolated_bulk_slots": 7,
+    "isolated_rpc_slots": 1,
+    "offered_workers": 8,
+    "payload_bytes": 32768,
+    "worker_threads": 2
+  },
+  "drained_verified": 128,
+  "early_release_verified": 640071,
+  "ended_at": "2027-01-01T17:43:11Z",
+  "exit_status": 0,
+  "frozen_policy_sha256": "77c66769c99bb97a83f8ccce9646ea39f0835c025c18251b4176d856aa4fc1e0",
+  "in_window_verified": 1280731,
+  "patch_sha256": "2632ba31923a396aab4c0031fb853a05ef714d41437b9e4dc3eae3a07ccd9a93",
+  "results": [
+    {
+      "floor": 0.95,
+      "profile": "bulk-down",
+      "rates": {
+        "drop_before_verify": {
+          "isolated": 629153792.0,
+          "shared": 663543808.0
+        },
+        "verify_before_drop": {
+          "isolated": 620273664.0,
+          "shared": 682811392.0
+        }
+      },
+      "ratios": {
+        "drop_before_verify": 0.9481721996567859,
+        "verify_before_drop": 0.9084114167796428
+      },
+      "repeat": 1
+    },
+    {
+      "floor": 0.95,
+      "profile": "bulk-down",
+      "rates": {
+        "drop_before_verify": {
+          "isolated": 630865920.0,
+          "shared": 680624128.0
+        },
+        "verify_before_drop": {
+          "isolated": 637706240.0,
+          "shared": 682352640.0
+        }
+      },
+      "ratios": {
+        "drop_before_verify": 0.9268932646478263,
+        "verify_before_drop": 0.9345699021549912
+      },
+      "repeat": 2
+    },
+    {
+      "floor": 0.95,
+      "profile": "bulk-down",
+      "rates": {
+        "drop_before_verify": {
+          "isolated": 639008768.0,
+          "shared": 685367296.0
+        },
+        "verify_before_drop": {
+          "isolated": 635396096.0,
+          "shared": 685260800.0
+        }
+      },
+      "ratios": {
+        "drop_before_verify": 0.9323595854798418,
+        "verify_before_drop": 0.9272325164375373
+      },
+      "repeat": 3
+    },
+    {
+      "floor": 0.95,
+      "profile": "bulk-down",
+      "rates": {
+        "drop_before_verify": {
+          "isolated": 629489664.0,
+          "shared": 684883968.0
+        },
+        "verify_before_drop": {
+          "isolated": 631218176.0,
+          "shared": 673792000.0
+        }
+      },
+      "ratios": {
+        "drop_before_verify": 0.9191187024544281,
+        "verify_before_drop": 0.9368145896656535
+      },
+      "repeat": 4
+    }
+  ],
+  "scope": "synthetic H2 slot release before final payload verification",
+  "source_revision": "d711ac23367d31e4b179b0543227758c74386e20",
+  "started_at": "2027-01-01T17:42:04Z",
+  "trials_sha256": "82eb989fed15a3e4fdd4e042ff898d90ec4782d06ae795879027399656bdd87c",
+  "windows": 16
+}

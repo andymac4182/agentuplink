@@ -396,6 +396,29 @@ and serves as a control. The ordinary wire ending cleared one of eight
 floors. The final-DATA arm cleared zero. The product finish path and
 its separate peer admission check remain in use.
 
+### Return the H2 exchange before final payload verification
+
+The [overlap diagnostic](experiments/h2-drop-before-verify.patch) holds
+the last received chunk and its byte charge, waits for clean body EOF,
+checks the exact response length, then drops the exchange before
+verifying the chunk. All prior chunks follow the ordinary path. An
+operation counts after its payload has been verified. The fixture reads
+the request through FIN before responding, so this control does not
+require a new product guarantee about simultaneous upload and download.
+Apply the patch with `git apply --unidiff-zero` at `94acd5048` after
+restoring the native final-DATA experiment.
+
+The [16 matched windows](evidence/mesh-mixed/h2-drop-before-verify.json)
+keep final DATA enabled in both arms. They verified 1,280,731 in-window
+downloads and 128 drained completions. The early-release counter matched
+all 640,071 verified submissions in that arm, including drain.
+Median isolated/shared throughput was 93.09% with ordinary teardown
+and 92.96% with early release. Both arms missed all four 95% floors.
+Median isolated throughput fell from 633.3 to 630.2 MB/s while
+shared throughput stayed near 682.7 MB/s. The observed result does not
+support moving final verification out of the exchange as an isolation
+fix. It applies to this single unpaused download profile.
+
 ## Eight-stream holdout
 
 The split pool missed **1 of 32 latency limits** and
