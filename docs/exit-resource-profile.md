@@ -4277,9 +4277,14 @@ The integration at `6bd0046dff` passed workspace formatting,
 strict locked Clippy, and 7,242 workspace tests across 306 suites
 with 479 ignored. The same revision passed all 92 registered M7
 gates on the physical Mac, including Redis Cluster, Redis restart,
-signed recovery, and the diagnostics captures. M1 authenticated echo
-also passed. M1 durability and the M2 acceptance campaign are
-running on the same revision.
+signed recovery, and the diagnostics captures. M1 authenticated
+echo and AOF restart passed on the same revision. M2 passed the
+accelerated rotation and fault cases, then three actual 300-second
+rotations with 114,865 verified records and zero replay. The
+Docker container and image inventories matched before and after
+the live suite. The measured driver change is integrated as
+`c4c1f5a55b`. A fresh clean-baseline measurement of the integrated
+release remains open.
 
 ### Checking the fivefold goal
 
