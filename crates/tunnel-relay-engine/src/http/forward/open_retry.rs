@@ -694,7 +694,7 @@ impl Retry {
     async fn after_move(
         &mut self,
         state: &HttpState,
-        target: &ForwardTarget<'_>,
+        target: &mut ForwardTarget<'_>,
         held: Held<'_>,
         refused: Refused,
         slot_by: Option<Instant>,
@@ -743,12 +743,30 @@ impl Retry {
                     WayTo::Gone => peer.left(owner).await,
                     WayTo::LostLately | WayTo::Lost => return Whereabouts::Unknown,
                 }
-            } else if let (true, Some(owner)) = (refusal.ends_owner(), &owner) {
-                peer.left(owner).await;
             }
             peer.whereabouts(scope).await
         };
         let ready = async {
+            // Forget the ended session even if a sibling takes this call.
+            if let (true, Some(owner)) = (refusal.ends_owner(), &owner)
+                && timeout_at(deadline, peer.left(owner)).await.is_err()
+            {
+                return false;
+            }
+            // A typed movement refusal proves non-dispatch. For a streamed
+            // request, forward_remote also recovered the entire body. Give
+            // a free sibling one chance before waiting on the old member.
+            // The same deadline and fresh checks below cover both paths.
+            if crate::relay_beacon::ROLLING_UPDATE
+                && state.limits.exit_group_move
+                && target.group.is_some()
+                && refusal.while_moving()
+                && self
+                    .move_to_another_exit(state, target, held.slot, deadline)
+                    .await
+            {
+                return true;
+            }
             match timeout_at(deadline, whereabouts).await {
                 Err(_) | Ok(Whereabouts::Unknown) => false,
                 Ok(Whereabouts::Away { until, mut arrival }) => {

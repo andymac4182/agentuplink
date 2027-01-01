@@ -65,8 +65,16 @@ B exists today only for calls that waited for a place: these send the request
 after the owner's answer (`RequestStart::Admitted`). All others are in the
 next table after step 2.
 
-C is what a call may follow its exit to another relay after today (M7-C238),
-and the second step below adds nothing to it. A stream that is refused below
+In case C a call may follow a moving exit to another relay (M7-C238).
+With both `rolling-update` and `exit_group_move`, a group call can first
+try a free sibling on an explicit owner change or recovery refusal. A call
+sent with its envelope needs the owner's non-dispatch proof and its entire
+body back. The same one-move limit covers this and cases A and B. With
+no free sibling, the original movement wait still applies. Rechecking
+grants, the caller, readiness and ownership uses the original deadline.
+Rotation freezes, permission failures and ambiguous outcomes do not qualify.
+
+A stream that is refused below
 the relays' own answer (`H3_REQUEST_REJECTED`, `REFUSED_STREAM`, a GOAWAY) is
 certain by its protocol, but once the request has begun to go out this page
 doesn't use it: the caller gets a refusal.

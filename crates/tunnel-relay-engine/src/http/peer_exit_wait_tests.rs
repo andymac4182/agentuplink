@@ -821,6 +821,77 @@ async fn every_group_call_leaves_an_exit_that_recovers_at_another_owner() {
     ingress.finish_all(WaitOutcome::Admitted, 2).await;
 }
 
+/// No slot wait: the ingress sends the request with the envelope. A typed
+/// refusal before dispatch lets it use the sibling without waiting for the
+/// original member to return or recover.
+#[cfg(feature = "rolling-update")]
+#[tokio::test]
+async fn a_group_call_without_a_slot_wait_moves_on_an_explicit_owner_refusal() {
+    use crate::http::gated_catalog::CONSUMERS;
+    use crate::peer_fault_diagnostics::PeerFaultCause::{OwnerChanged, OwnerNotReady};
+
+    for (label, expected) in [
+        ("peer-group-left", OwnerChanged),
+        ("peer-group-recovering", OwnerNotReady),
+    ] {
+        let slot = Arc::default();
+        let mut ingress = ProxyIngress::with_exports(
+            label,
+            Duration::from_secs(5),
+            1,
+            crate::RelayLimits {
+                exit_group_move: true,
+                ..Default::default()
+            },
+            None,
+            proxy_exports(),
+            OwnerAnswers::Held(Arc::clone(&slot)),
+        )
+        .await;
+        let [group, local] = [Uuid::new_v4(), Uuid::new_v4()];
+        ingress.join(group).await;
+        ingress.gate.read_groups_together();
+        let mut sibling = ingress.exit_at(&ingress.relays.ingress, local, group).await;
+
+        // Force the remote member to win, then free the sibling before
+        // the owner checks its claim. The call itself never queues.
+        ingress.slots.clear();
+        let held = hold_slots(&ingress.scoped, local, 1).await;
+        let catalog = slot.get().expect("owner catalog");
+        catalog.hold(CONSUMERS);
+        let selector = format!("x-exit-node-group-id: {group}");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let call = answer(ingress.send(&selector, 0).await);
+        timeout(BUDGET, catalog.until_held(1))
+            .await
+            .expect("owner received the request");
+        drop(held);
+        let scope = OwnerScope::new(tenant_id(), local);
+        until(|| async { ingress.scoped.in_flight(scope).await == 0 }).await;
+        let _carrier = if expected == OwnerChanged {
+            ingress.relays.take_the_device_offline().await;
+            None
+        } else {
+            let owner = &ingress.relays.fixture.handle;
+            let key = ingress.relays.key.clone();
+            Some(owner.take_carrier_for_test(key).await)
+        };
+        catalog.release(CONSUMERS);
+
+        tokio::time::timeout_at(deadline, sibling.answer_open())
+            .await
+            .expect("sibling OPEN within the original move deadline");
+        assert_refused(&call.await.expect("reply"), 503, "DEVICE_REJECTED", "");
+        let snapshot = ingress.relays.ingress.snapshot().await.expect("snapshot");
+        let faults = snapshot.peer_fault_diagnostics.recent;
+        assert_eq!(faults.len(), 1, "no owner retry: {faults:?}");
+        assert_eq!(faults[0].cause, expected);
+        assert_eq!(ingress.relays.more_opens(), 0);
+        assert!(sibling.open_within(QUIET).await.is_none(), "one OPEN");
+        ingress.finish_all(WaitOutcome::Admitted, 0).await;
+    }
+}
+
 /// A group call with no other exit to go to waits for its own.
 #[tokio::test]
 async fn a_group_call_with_no_other_exit_waits_for_its_own() {

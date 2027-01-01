@@ -1203,3 +1203,5 @@ re-verification event times must match the row's `Completed at` timestamp.
 - 2027-01-01T20:50:23+10:00 — [M7-C232 and M7-C263](tasks.md) simultaneous join coverage (open). Local proxy and readiness regressions cover the admission gap, expiry and trust withdrawal.
 
 - 2027-01-01T21:21:04+10:00 — [M7-C232 and M7-C263](tasks.md) slow joining pool (open). The fixed group POST waited beyond the default refusal and reached one exit after the probes recovered.
+
+- 2027-01-01T23:31:08+10:00 — [M7-C238 and GROUP-05](tasks.md) moving group member (open). The HTTP/3 test `a_group_call_without_a_slot_wait_moves_on_an_explicit_owner_refusal` changes the selected owner or removes its carrier before admission. A free sibling receives one OPEN before the original two-second deadline. The fixture rejects that OPEN deliberately. An ambiguous transport failure still cannot move an already sent request. The rolling-update focused tests passed locally. Full fault qualification remains separate.
