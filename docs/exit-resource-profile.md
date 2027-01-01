@@ -5127,8 +5127,25 @@ replay before counters started.
 Ready heap fell about 72.6 KiB on both workloads. Open heap was
 lower in three of four large-message pairs and all four
 small-message pairs. The instruction and switch effects were mixed.
-A repeat with the same pinned binaries and live acceptance are
-pending before product qualification.
+#### Repeat with the same pinned binaries
+
+The [repeat](evidence/mesh/shared-tls-peer-certificates/repeat-paired.csv)
+verified another 393,216 exchanges with the
+[same executable hashes](evidence/mesh/shared-tls-peer-certificates/repeat-host.txt)
+and [zero warm-up rechecks](evidence/mesh/shared-tls-peer-certificates/repeat-rechecks.jsonl).
+
+| Workload | Instructions/exchange | Switches/exchange | Ready heap KiB | Open heap KiB | Touched stack KiB | Exchanges/s | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 × 16 KiB | 644,987 → 642,691 | 0.776 → 0.765 | 1,409.7 → 1,337.1 | 2,100.0 → 2,031.2 | 240 → 240 | 17,100 → 17,494 | 2.096 → 2.102 |
+| 64 × 1 KiB | 178,671 → 178,759 | 0.942 → 0.977 | 1,409.7 → 1,337.0 | 2,624.3 → 2,546.8 | 240 → 240 | 28,735 → 27,062 | 2.123 → 2.454 |
+
+Open heap fell in every repeat pair. The 1 KiB p99 rose about
+15.6%, while p99 fell slightly in the first series. Across both
+series, the 1 KiB p99 medians were 2.166 and 2.228 ms and open
+heap fell in all eight 1 KiB pairs. The certificate patch is
+still experimental. A timing-only follow-up uses two identical
+control arms to quantify fixture variation at 64 streams before
+any runtime promotion.
 
 ### Reuse the local consumer cancellation future
 
