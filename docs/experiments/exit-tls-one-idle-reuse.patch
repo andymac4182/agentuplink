@@ -1,0 +1,350 @@
+diff --git a/crates/tunnel-exit-core/src/lib.rs b/crates/tunnel-exit-core/src/lib.rs
+index c360e8ccc..b43ba2f72 100644
+--- a/crates/tunnel-exit-core/src/lib.rs
++++ b/crates/tunnel-exit-core/src/lib.rs
+@@ -1254,11 +1254,32 @@ async fn open_socket_noting_refusal(
+     transport
+         .prove(&mut socket, base_subprotocol, ticket, cancellation)
+         .await?;
++    if base_subprotocol == DATA_SUBPROTOCOL {
++        enable_large_record_buffer_reuse(&mut socket);
++    }
+     #[cfg(feature = "masque")]
+     transport.pin_auto_transport(ConnectionTransport::WebSocket);
+     Ok(socket)
+ }
+
++/// Keep one rustls receive allocation warm only for the authenticated data
++/// WebSocket above. Plain sockets and the `cfg(masque)` MASQUE variant do not
++/// own this rustls buffer and keep their existing behavior.
++fn enable_large_record_buffer_reuse(socket: &mut ClientWebSocket) {
++    #[cfg(feature = "masque")]
++    let socket = match socket {
++        ClientWebSocket::WebSocket(socket) => socket.as_mut(),
++        ClientWebSocket::Masque(_) => return,
++    };
++    #[cfg(not(feature = "masque"))]
++    let socket = socket;
++
++    let MaybeTlsStream::Rustls(stream) = socket.get_mut() else {
++        return;
++    };
++    stream.get_mut().1.set_large_record_buffer_reuse(true);
++}
++
+ fn insert_gateway_credential(
+     headers: &mut HeaderMap,
+     name: &http::HeaderName,
+diff --git a/vendor/rustls/src/conn.rs b/vendor/rustls/src/conn.rs
+index 8cc377723..4cadaca5f 100644
+--- a/vendor/rustls/src/conn.rs
++++ b/vendor/rustls/src/conn.rs
+@@ -447,6 +447,18 @@ pub struct ConnectionCommon<Data> {
+ }
+
+ impl<Data> ConnectionCommon<Data> {
++    /// Opt in to retaining a large TLS record receive buffer through one empty
++    /// compact-read `WouldBlock` after a structurally validated record has
++    /// required buffer growth. The allowance is consumed by the first empty
++    /// poll; a later idle poll releases the empty storage as usual. This is a
++    /// per-connection receive-buffer policy and is disabled by default. If no
++    /// later read poll occurs, the retained allocation remains until this
++    /// connection is dropped.
++    #[cfg(feature = "std")]
++    pub fn set_large_record_buffer_reuse(&mut self, enabled: bool) {
++        self.deframer_buffer.set_large_record_reuse(enabled);
++    }
++
+     /// Processes any new packets read by a previous call to
+     /// [`Connection::read_tls`].
+     ///
+diff --git a/vendor/rustls/src/msgs/deframer/buffers.rs b/vendor/rustls/src/msgs/deframer/buffers.rs
+index 7b6c9be83..534800285 100644
+--- a/vendor/rustls/src/msgs/deframer/buffers.rs
++++ b/vendor/rustls/src/msgs/deframer/buffers.rs
+@@ -12,6 +12,20 @@ use crate::msgs::message::{HEADER_SIZE, MAX_WIRE_SIZE, read_opaque_message_heade
+ #[cfg(feature = "std")]
+ const COMPACT_READ_SIZE: usize = 1536;
+
++/// A compact read may keep storage for one idle poll after a validated record
++/// whose complete on-the-wire size is at least this large.
++#[cfg(feature = "std")]
++const LARGE_RECORD_REUSE_THRESHOLD: usize = 8 * 1024;
++
++#[cfg(feature = "std")]
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++enum LargeRecordReuse {
++    #[default]
++    Disabled,
++    Enabled,
++    Armed,
++}
++
+ /// Conversion from a slice within a larger buffer into
+ /// a `Range` offset within.
+ #[derive(Debug)]
+@@ -161,9 +175,28 @@ pub(crate) struct DeframerVecBuffer {
+
+     /// What size prefix of `buf` is used.
+     used: usize,
++
++    /// Opt-in for retaining a large compact-read buffer through one empty
++    /// `WouldBlock`. Kept off by default, including for handshake and control
++    /// connections.
++    #[cfg(feature = "std")]
++    large_record_reuse: LargeRecordReuse,
+ }
+
+ impl DeframerVecBuffer {
++    #[cfg(feature = "std")]
++    pub(crate) fn set_large_record_reuse(&mut self, enabled: bool) {
++        match (self.large_record_reuse, enabled) {
++            (LargeRecordReuse::Disabled, true) => {
++                self.large_record_reuse = LargeRecordReuse::Enabled;
++            }
++            (_, false) => self.large_record_reuse = LargeRecordReuse::Disabled,
++            // Keep an armed allowance if enabling is repeated before its idle
++            // poll; setting the opt-in must be idempotent.
++            _ => {}
++        }
++    }
++
+     /// Discard `taken` bytes from the start of our buffer.
+     pub(crate) fn discard(&mut self, taken: usize) {
+         #[allow(clippy::comparison_chain)]
+@@ -218,10 +251,21 @@ impl DeframerVecBuffer {
+             }
+             Err(error) => {
+                 if compact && self.used == 0 && error.kind() == io::ErrorKind::WouldBlock {
+-                    // Keep large reads available during a run of ready data.
+-                    // Once the socket stalls, release excess empty storage.
+-                    self.buf.truncate(COMPACT_READ_SIZE);
+-                    self.buf.shrink_to(COMPACT_READ_SIZE);
++                    let reuse_large_buffer = self.large_record_reuse
++                        == LargeRecordReuse::Armed
++                        && self.buf.capacity() <= MAX_WIRE_SIZE;
++                    // An allowance describes exactly one empty poll. If the
++                    // retained buffer is outside the record bound, release it
++                    // just as we do for every other empty compact read.
++                    if self.large_record_reuse == LargeRecordReuse::Armed {
++                        self.large_record_reuse = LargeRecordReuse::Enabled;
++                    }
++                    if !reuse_large_buffer {
++                        // Keep large reads available during a run of ready data.
++                        // Once the socket stalls, release excess empty storage.
++                        self.buf.truncate(COMPACT_READ_SIZE);
++                        self.buf.shrink_to(COMPACT_READ_SIZE);
++                    }
+                 }
+                 Err(error)
+             }
+@@ -266,7 +310,17 @@ impl DeframerVecBuffer {
+                 if let Ok((_, _, len)) =
+                     read_opaque_message_header(&mut Reader::init(self.filled()))
+                 {
+-                    requested = requested.max(HEADER_SIZE + usize::from(len));
++                    let record_capacity = HEADER_SIZE + usize::from(len);
++                    if self.large_record_reuse == LargeRecordReuse::Enabled
++                        && record_capacity >= LARGE_RECORD_REUSE_THRESHOLD
++                        && record_capacity > requested
++                        && record_capacity <= allow_max
++                    {
++                        // Arm only when this validated record, rather than the
++                        // ordinary compact read-ahead, requires the growth.
++                        self.large_record_reuse = LargeRecordReuse::Armed;
++                    }
++                    requested = requested.max(record_capacity);
+                 }
+             }
+             requested
+@@ -386,6 +440,190 @@ mod compact_read_tests {
+         assert_eq!(buffer.buf.len(), COMPACT_READ_SIZE);
+     }
+
++    #[test]
++    fn enabled_large_record_reuses_storage_for_one_empty_poll() {
++        let body_len: u16 = 16 * 1024;
++        let [high, low] = body_len.to_be_bytes();
++        let mut record = Vec::from([23, 3, 3, high, low]);
++        record.resize(HEADER_SIZE + usize::from(body_len), 0xa5);
++        let mut socket = record.as_slice();
++        let mut buffer = DeframerVecBuffer::default();
++        buffer.set_large_record_reuse(true);
++
++        assert_eq!(
++            buffer.read(&mut socket, false, true).unwrap(),
++            COMPACT_READ_SIZE
++        );
++        assert_eq!(
++            buffer
++                .read(&mut socket, false, true)
++                .unwrap(),
++            record.len() - COMPACT_READ_SIZE
++        );
++        buffer.set_large_record_reuse(true);
++        assert_eq!(buffer.large_record_reuse, LargeRecordReuse::Armed);
++        assert_eq!(buffer.filled(), record);
++
++        buffer.discard(record.len());
++        assert_eq!(
++            buffer
++                .read(&mut Pending, false, true)
++                .unwrap_err()
++                .kind(),
++            io::ErrorKind::WouldBlock
++        );
++        assert_eq!(buffer.buf.len(), record.len());
++        assert_eq!(buffer.large_record_reuse, LargeRecordReuse::Enabled);
++
++        let mut second_record = record.clone();
++        second_record[HEADER_SIZE..].fill(0x5a);
++        let mut second_socket = second_record.as_slice();
++        assert_eq!(
++            buffer
++                .read(&mut second_socket, false, true)
++                .unwrap(),
++            second_record.len()
++        );
++        assert!(second_socket.is_empty());
++        assert_eq!(buffer.filled(), second_record);
++
++        buffer.discard(second_record.len());
++        assert_eq!(
++            buffer
++                .read(&mut Pending, false, true)
++                .unwrap_err()
++                .kind(),
++            io::ErrorKind::WouldBlock
++        );
++        assert_eq!(buffer.buf.len(), COMPACT_READ_SIZE);
++    }
++
++    #[test]
++    fn actual_allocation_above_wire_bound_is_not_retained() {
++        let body_len: u16 = 16 * 1024;
++        let [high, low] = body_len.to_be_bytes();
++        let mut record = Vec::from([23, 3, 3, high, low]);
++        record.resize(HEADER_SIZE + usize::from(body_len), 0xa5);
++        let mut socket = record.as_slice();
++        let mut buffer = DeframerVecBuffer::default();
++        buffer.buf.reserve_exact(MAX_WIRE_SIZE + 1);
++        buffer.set_large_record_reuse(true);
++
++        buffer.read(&mut socket, false, true).unwrap();
++        buffer.read(&mut socket, false, true).unwrap();
++        assert!(buffer.buf.len() <= MAX_WIRE_SIZE);
++        assert!(buffer.buf.capacity() > MAX_WIRE_SIZE);
++        assert_eq!(buffer.large_record_reuse, LargeRecordReuse::Armed);
++
++        buffer.discard(record.len());
++        assert_eq!(
++            buffer
++                .read(&mut Pending, false, true)
++                .unwrap_err()
++                .kind(),
++            io::ErrorKind::WouldBlock
++        );
++        assert_eq!(buffer.buf.len(), COMPACT_READ_SIZE);
++        assert_eq!(buffer.large_record_reuse, LargeRecordReuse::Enabled);
++    }
++
++    #[test]
++    fn coalesced_small_records_do_not_arm_large_record_reuse() {
++        const SMALL_BODY: usize = 512;
++        const RECORDS: usize = 12;
++
++        let mut records = Vec::new();
++        for _ in 0..RECORDS {
++            records.extend_from_slice(&[23, 3, 3, 2, 0]);
++            records.resize(records.len() + SMALL_BODY, 0xa5);
++        }
++        let mut socket = records.as_slice();
++        let mut buffer = DeframerVecBuffer::default();
++        buffer.set_large_record_reuse(true);
++
++        while !socket.is_empty() {
++            buffer.read(&mut socket, false, true).unwrap();
++        }
++        assert!(buffer.buf.len() > COMPACT_READ_SIZE);
++        assert_eq!(buffer.large_record_reuse, LargeRecordReuse::Enabled);
++
++        buffer.discard(records.len());
++        assert_eq!(
++            buffer
++                .read(&mut Pending, false, true)
++                .unwrap_err()
++                .kind(),
++            io::ErrorKind::WouldBlock
++        );
++        assert_eq!(buffer.buf.len(), COMPACT_READ_SIZE);
++    }
++
++    #[test]
++    fn oversized_header_does_not_arm_or_bypass_the_record_bound() {
++        let claimed_len = u16::try_from(MAX_WIRE_SIZE - HEADER_SIZE).unwrap();
++        let [high, low] = claimed_len.to_be_bytes();
++        // This is exactly the rejected MAX_PAYLOAD boundary, not a capacity
++        // hint. The ordinary compact read-ahead remains bounded.
++        let mut bytes = Vec::from([23, 3, 3, high, low]);
++        bytes.resize(COMPACT_READ_SIZE * 2, 0xa5);
++        let mut socket = bytes.as_slice();
++        let mut buffer = DeframerVecBuffer::default();
++        buffer.set_large_record_reuse(true);
++
++        assert_eq!(
++            buffer.read(&mut socket, false, true).unwrap(),
++            COMPACT_READ_SIZE
++        );
++        assert_eq!(
++            buffer.read(&mut socket, false, true).unwrap(),
++            COMPACT_READ_SIZE
++        );
++        assert_eq!(buffer.buf.len(), COMPACT_READ_SIZE * 2);
++        assert_eq!(buffer.large_record_reuse, LargeRecordReuse::Enabled);
++
++        buffer.discard(buffer.filled().len());
++        assert_eq!(
++            buffer
++                .read(&mut Pending, false, true)
++                .unwrap_err()
++                .kind(),
++            io::ErrorKind::WouldBlock
++        );
++        assert_eq!(buffer.buf.len(), COMPACT_READ_SIZE);
++    }
++
++    #[test]
++    fn malformed_header_does_not_arm_large_record_reuse() {
++        let body_len: u16 = 16 * 1024;
++        let [high, low] = body_len.to_be_bytes();
++        let mut bytes = Vec::from([0xff, 3, 3, high, low]);
++        bytes.resize(COMPACT_READ_SIZE * 2, 0xa5);
++        let mut socket = bytes.as_slice();
++        let mut buffer = DeframerVecBuffer::default();
++        buffer.set_large_record_reuse(true);
++
++        assert_eq!(
++            buffer.read(&mut socket, false, true).unwrap(),
++            COMPACT_READ_SIZE
++        );
++        assert_eq!(
++            buffer.read(&mut socket, false, true).unwrap(),
++            COMPACT_READ_SIZE
++        );
++        assert_eq!(buffer.buf.len(), COMPACT_READ_SIZE * 2);
++        assert_eq!(buffer.large_record_reuse, LargeRecordReuse::Enabled);
++
++        buffer.discard(buffer.filled().len());
++        assert_eq!(
++            buffer
++                .read(&mut Pending, false, true)
++                .unwrap_err()
++                .kind(),
++            io::ErrorKind::WouldBlock
++        );
++        assert_eq!(buffer.buf.len(), COMPACT_READ_SIZE);
++    }
++
+     #[test]
+     fn handshake_keeps_the_original_initial_read_size() {
+         let mut buffer = DeframerVecBuffer::default();

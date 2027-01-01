@@ -4654,6 +4654,29 @@ exit through MBX using
 Create the candidate binary directory with that exit and the two
 pinned executables. Run the authenticated four-pair comparison.
 
+### Reuse one grown exit TLS buffer
+
+The [one-poll reuse experiment](experiments/exit-tls-one-idle-reuse.patch)
+enables reuse after the exit’s authenticated data WebSocket opens.
+The compact reader arms one allowance only when growing for a record
+with a structurally valid header and an on-wire size of at least
+8 KiB. An empty `WouldBlock` can spend that allowance once when the
+actual allocation capacity fits the existing record bound. The next
+empty poll shrinks the buffer unless another such growth arms it.
+
+A retained allocation may live until the next eligible read poll or
+socket drop. There is no timer associated with the allowance. A
+small logical exchange can be carried in a larger TLS record, so
+the threshold applies to wire-record size rather than exchange
+payload size.
+
+The [focused checks](evidence/mesh/exit-tls-one-idle-reuse-checks.json)
+passed all 268 Rustls library tests and strict exit-core Clippy with
+MASQUE enabled. The controls include reading a second full record
+in one call, the subsequent shrink, an oversized allocation and
+coalesced small records. The matched resource comparison is pending.
+
+
 ### Checking the fivefold goal
 
 Before building or reserving a runner for the full comparison, verify
