@@ -5325,6 +5325,20 @@ expected paths allowed the unchanged patch to compile and pass. Apply to
 through MBX in an isolated standalone Rustls worktree. Instructions and
 touched stack on the two authenticated workloads remain unmeasured.
 
+### Inline binary carrier queue items
+
+The [inline carrier patch](experiments/inline-carrier-binary.patch)
+replaces the separate allocation for a queued binary item's charge and
+payload handle with inline fields. This makes queue slots wider even
+when empty. The charge still follows the frame until the writer releases
+it, and borrowed replay retains its existing separate charge.
+
+At `8eb5d1dd0`, formatting, all six carrier batch tests and the focused
+borrowed replay charge test passed. The repeatable release comparison
+still needs to measure whether fewer per-frame allocations justify the
+larger queue slots. Compare both authenticated workloads with the
+published exit and fixture held constant.
+
 ### Checking the fivefold goal
 
 Before building or reserving a runner for the full comparison, verify

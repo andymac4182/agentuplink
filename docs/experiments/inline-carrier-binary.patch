@@ -1,0 +1,83 @@
+diff --git a/crates/tunnel-relay-engine/src/actor/session.rs b/crates/tunnel-relay-engine/src/actor/session.rs
+index 99937a2fc..eeb32fe79 100644
+--- a/crates/tunnel-relay-engine/src/actor/session.rs
++++ b/crates/tunnel-relay-engine/src/actor/session.rs
+@@ -260,7 +260,7 @@ impl QueueCharge {
+     /// Transfer an already reserved writer charge to this batch. Borrowed
+     /// replay uses a separate counter and must be flushed on its own.
+     pub(crate) fn take_for_batch(&mut self, next: QueuedBytes) -> Result<Vec<u8>, QueuedBytes> {
+-        let charge = &next.0.charge;
++        let charge = &next.charge;
+         if self.kind != ChargeKind::Writer
+             || charge.kind != ChargeKind::Writer
+             || self.released
+@@ -299,8 +299,8 @@ impl Drop for QueueCharge {
+     }
+ }
+ 
+-/// A queued message is one pointer. tokio's queue keeps 32 places from the
+-/// start, and an exit has two queues that are empty nearly all the time.
++/// A queued control message is one pointer. tokio's queue keeps 32 places
++/// from the start, and an exit's control queue is empty nearly all the time.
+ #[derive(Debug)]
+ pub(super) struct Charged<T> {
+     pub(super) content: T,
+@@ -334,8 +334,15 @@ impl QueuedText {
+     }
+ }
+ 
++/// Keep the data frame and its RAII charge inline in the channel item to avoid
++/// a separate allocation for every encoded frame. This makes each Tokio data
++/// queue slot larger, so the existing bounded queue and byte budgets remain
++/// important.
+ #[derive(Debug)]
+-pub(crate) struct QueuedBytes(pub(super) Box<Charged<Vec<u8>>>);
++pub(crate) struct QueuedBytes {
++    pub(super) content: Vec<u8>,
++    pub(super) charge: QueueCharge,
++}
+ 
+ impl QueuedBytes {
+     /// A queued frame that is charged to `budget`, as `queue_data` does it.
+@@ -347,23 +354,22 @@ impl QueuedBytes {
+ 
+     pub(super) fn new(bytes: Vec<u8>, budget: QueueBudget) -> Self {
+         let length = bytes.len();
+-        Self(Box::new(Charged {
++        Self {
+             content: bytes,
+             charge: QueueCharge::for_writer(budget, length),
+-        }))
++        }
+     }
+ 
+     pub(crate) fn as_slice(&self) -> &[u8] {
+-        &self.0.content
++        &self.content
+     }
+ 
+     pub(crate) fn release(&mut self) {
+-        self.0.charge.release();
++        self.charge.release();
+     }
+ 
+     pub(crate) fn into_parts(self) -> (Vec<u8>, QueueCharge) {
+-        let Charged { content, charge } = *self.0;
+-        (content, charge)
++        (self.content, self.charge)
+     }
+ }
+ 
+diff --git a/crates/tunnel-relay-engine/src/actor/teardown.rs b/crates/tunnel-relay-engine/src/actor/teardown.rs
+index 64a352e73..572a18c92 100644
+--- a/crates/tunnel-relay-engine/src/actor/teardown.rs
++++ b/crates/tunnel-relay-engine/src/actor/teardown.rs
+@@ -2226,7 +2226,7 @@ pub(super) fn queue_replay(
+     {
+         budget.pressure().latch_bytes(total);
+         let mut queued = QueuedBytes::new(bytes, budget.clone());
+-        queued.0.charge.kind = ChargeKind::BorrowedReplay;
++        queued.charge.kind = ChargeKind::BorrowedReplay;
+         return enqueue_charged_data(sender, budget, queued);
+     }
+     budget.pressure().record_data_refusal();
