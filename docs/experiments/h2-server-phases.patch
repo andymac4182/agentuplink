@@ -1,0 +1,445 @@
+diff --git a/crates/tunnel-transport/Cargo.toml b/crates/tunnel-transport/Cargo.toml
+index e72ceb3d4..72e0deb4a 100644
+--- a/crates/tunnel-transport/Cargo.toml
++++ b/crates/tunnel-transport/Cargo.toml
+@@ -111 +111 @@ rcgen.workspace = true
+-tokio = { version = "1.55.1", features = ["rt-multi-thread", "test-util"] }
++tokio = { version = "1.55.1", features = ["rt-multi-thread", "signal", "test-util"] }
+diff --git a/crates/tunnel-transport/examples/mesh_bench/carrier.rs b/crates/tunnel-transport/examples/mesh_bench/carrier.rs
+index cb98b2be2..ff0e8ff8f 100644
+--- a/crates/tunnel-transport/examples/mesh_bench/carrier.rs
++++ b/crates/tunnel-transport/examples/mesh_bench/carrier.rs
+@@ -10 +10 @@ use std::{
+-        atomic::{AtomicUsize, Ordering},
++        atomic::{AtomicU64, AtomicUsize, Ordering},
+@@ -15,0 +16,8 @@ use std::{
++#[cfg(unix)]
++use std::{
++    fmt::Write as FmtWrite,
++    fs::{self, OpenOptions},
++    io::Write as IoWrite,
++    path::{Path, PathBuf},
++};
++
+@@ -41,0 +50,187 @@ const RECORD: usize = 64 * 1024;
++const H2_SERVER_PHASE_SAMPLE_STRIDE: u64 = 64;
++
++#[derive(Default)]
++struct H2PhaseMetric {
++    count: AtomicU64,
++    sum_ns: AtomicU64,
++    max_ns: AtomicU64,
++}
++
++impl H2PhaseMetric {
++    fn record(&self, elapsed: u64) {
++        self.count.fetch_add(1, Ordering::Relaxed);
++        self.sum_ns.fetch_add(elapsed, Ordering::Relaxed);
++        self.max_ns.fetch_max(elapsed, Ordering::Relaxed);
++    }
++
++    #[cfg(unix)]
++    fn append_json(&self, report: &mut String, name: &str) {
++        let _ = write!(
++            report,
++            "\"{name}\":{{\"count\":{},\"sum_ns\":{},\"max_ns\":{}}}",
++            self.count.load(Ordering::Relaxed),
++            self.sum_ns.load(Ordering::Relaxed),
++            self.max_ns.load(Ordering::Relaxed),
++        );
++    }
++}
++
++struct H2ServerPhaseReporter {
++    admitted_call_handlers: AtomicU64,
++    completed_call_handlers: AtomicU64,
++    sampled_call_handlers: AtomicU64,
++    sampled_completed_call_handlers: AtomicU64,
++    handler_entry_to_head_accepted_ns: H2PhaseMetric,
++    head_accepted_to_request_eof_ns: H2PhaseMetric,
++    request_byte_verification_ns: H2PhaseMetric,
++    request_eof_to_first_response_data_accepted_ns: H2PhaseMetric,
++    request_eof_to_response_finish_accepted_ns: H2PhaseMetric,
++}
++
++impl H2ServerPhaseReporter {
++    #[cfg(unix)]
++    fn new() -> Self {
++        Self {
++            admitted_call_handlers: AtomicU64::new(0),
++            completed_call_handlers: AtomicU64::new(0),
++            sampled_call_handlers: AtomicU64::new(0),
++            sampled_completed_call_handlers: AtomicU64::new(0),
++            handler_entry_to_head_accepted_ns: H2PhaseMetric::default(),
++            head_accepted_to_request_eof_ns: H2PhaseMetric::default(),
++            request_byte_verification_ns: H2PhaseMetric::default(),
++            request_eof_to_first_response_data_accepted_ns: H2PhaseMetric::default(),
++            request_eof_to_response_finish_accepted_ns: H2PhaseMetric::default(),
++        }
++    }
++
++    fn begin_call_handler(&self) -> bool {
++        let ordinal = self
++            .admitted_call_handlers
++            .fetch_add(1, Ordering::Relaxed)
++            .saturating_add(1);
++        let sampled = ordinal.is_multiple_of(H2_SERVER_PHASE_SAMPLE_STRIDE);
++        if sampled {
++            self.sampled_call_handlers.fetch_add(1, Ordering::Relaxed);
++        }
++        sampled
++    }
++
++    fn complete_call_handler(&self, sampled: bool) {
++        self.completed_call_handlers.fetch_add(1, Ordering::Relaxed);
++        if sampled {
++            self.sampled_completed_call_handlers
++                .fetch_add(1, Ordering::Relaxed);
++        }
++    }
++
++    fn record_sample(&self, sample: &load::H2ServerPhaseSample) {
++        if let Some(head_accepted_at) = sample.head_accepted_at {
++            self.handler_entry_to_head_accepted_ns
++                .record(elapsed_ns(sample.handler_entry_at, head_accepted_at));
++        }
++        if let (Some(head_accepted_at), Some(request_eof_at)) =
++            (sample.head_accepted_at, sample.request_eof_at)
++        {
++            self.head_accepted_to_request_eof_ns
++                .record(elapsed_ns(head_accepted_at, request_eof_at));
++            self.request_byte_verification_ns
++                .record(sample.request_byte_verification_ns);
++            if let Some(first_response_data_accepted_at) = sample.first_response_data_accepted_at {
++                self.request_eof_to_first_response_data_accepted_ns
++                    .record(elapsed_ns(request_eof_at, first_response_data_accepted_at));
++            }
++            if let Some(response_finish_accepted_at) = sample.response_finish_accepted_at {
++                self.request_eof_to_response_finish_accepted_ns
++                    .record(elapsed_ns(request_eof_at, response_finish_accepted_at));
++            }
++        }
++    }
++
++    #[cfg(unix)]
++    fn json(&self) -> String {
++        let mut report = String::with_capacity(768);
++        let _ = write!(
++            report,
++            "{{\"report\":\"mesh_bench_h2_server_phases\",\
++             \"transport\":\"authenticated native HTTP/2\",\
++             \"send_acceptance_semantics\":\"local H2 sender acceptance, not wire flush\",\
++             \"sample_stride\":{},\"admitted_call_handlers\":{},\
++             \"completed_call_handlers\":{},\"sampled_call_handlers\":{},\
++             \"sampled_completed_call_handlers\":{},\"phases\":{{",
++            H2_SERVER_PHASE_SAMPLE_STRIDE,
++            self.admitted_call_handlers.load(Ordering::Relaxed),
++            self.completed_call_handlers.load(Ordering::Relaxed),
++            self.sampled_call_handlers.load(Ordering::Relaxed),
++            self.sampled_completed_call_handlers.load(Ordering::Relaxed),
++        );
++        self.handler_entry_to_head_accepted_ns
++            .append_json(&mut report, "handler_entry_to_head_accepted_ns");
++        report.push(',');
++        self.head_accepted_to_request_eof_ns
++            .append_json(&mut report, "head_accepted_to_request_eof_ns");
++        report.push(',');
++        self.request_byte_verification_ns
++            .append_json(&mut report, "request_byte_verification_ns");
++        report.push(',');
++        self.request_eof_to_first_response_data_accepted_ns
++            .append_json(
++                &mut report,
++                "request_eof_to_first_response_data_accepted_ns",
++            );
++        report.push(',');
++        self.request_eof_to_response_finish_accepted_ns
++            .append_json(&mut report, "request_eof_to_response_finish_accepted_ns");
++        report.push_str("}}");
++        report
++    }
++}
++
++fn elapsed_ns(start: Instant, end: Instant) -> u64 {
++    u64::try_from(end.saturating_duration_since(start).as_nanos()).unwrap_or(u64::MAX)
++}
++
++#[cfg(unix)]
++fn write_phase_report(path: &Path, report: &str) -> std::io::Result<()> {
++    let file_name = path.file_name().ok_or_else(|| {
++        std::io::Error::new(
++            std::io::ErrorKind::InvalidInput,
++            "phase report path has no file name",
++        )
++    })?;
++    let temporary = path.with_file_name(format!(
++        ".{}.{}.tmp",
++        file_name.to_string_lossy(),
++        std::process::id()
++    ));
++    let result = (|| {
++        let mut file = OpenOptions::new()
++            .write(true)
++            .create_new(true)
++            .open(&temporary)?;
++        file.write_all(report.as_bytes())?;
++        file.write_all(b"\n")?;
++        file.sync_all()?;
++        drop(file);
++        fs::rename(&temporary, path)
++    })();
++    if result.is_err() {
++        let _ = fs::remove_file(temporary);
++    }
++    result
++}
++
++#[cfg(unix)]
++fn register_h2_phase_signal(
++    report_path: PathBuf,
++    report: Arc<H2ServerPhaseReporter>,
++) -> Result<(), Error> {
++    let mut signal = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1())?;
++    tokio::spawn(async move {
++        if signal.recv().await.is_some()
++            && let Err(error) = write_phase_report(&report_path, &report.json())
++        {
++            eprintln!("H2 server phase report write failed: {error}");
++        }
++    });
++    Ok(())
++}
+@@ -1181,0 +1377,27 @@ pub async fn serve(options: &Options, listen: SocketAddr) -> Result<(), Error> {
++    #[cfg(unix)]
++    let phase_report_path = match options.0.get("h2-server-phase-out") {
++        Some(path) => {
++            if tuning.mode != "http2" {
++                return Err("--h2-server-phase-out requires --mode http2".into());
++            }
++            let path = PathBuf::from(path);
++            if !path.is_absolute() {
++                return Err("--h2-server-phase-out requires an absolute path".into());
++            }
++            let parent = path
++                .parent()
++                .filter(|parent| !parent.as_os_str().is_empty())
++                .ok_or("--h2-server-phase-out requires a parent directory")?;
++            if !parent.is_dir() || path.is_dir() {
++                return Err(
++                    "--h2-server-phase-out requires an existing directory and file path".into(),
++                );
++            }
++            Some(path)
++        }
++        None => None,
++    };
++    #[cfg(not(unix))]
++    if options.0.contains_key("h2-server-phase-out") {
++        return Err("--h2-server-phase-out requires Unix SIGUSR1 support".into());
++    }
+@@ -1186,0 +1409,10 @@ pub async fn serve(options: &Options, listen: SocketAddr) -> Result<(), Error> {
++        #[cfg(unix)]
++        let phase_reporter = phase_report_path
++            .as_ref()
++            .map(|_| Arc::new(H2ServerPhaseReporter::new()));
++        #[cfg(unix)]
++        if let (Some(path), Some(reporter)) = (&phase_report_path, &phase_reporter) {
++            register_h2_phase_signal(path.clone(), Arc::clone(reporter))?;
++        }
++        #[cfg(not(unix))]
++        let phase_reporter: Option<Arc<H2ServerPhaseReporter>> = None;
+@@ -1188,0 +1421 @@ pub async fn serve(options: &Options, listen: SocketAddr) -> Result<(), Error> {
++        let handler_reporter = phase_reporter.clone();
+@@ -1194,4 +1427,11 @@ pub async fn serve(options: &Options, listen: SocketAddr) -> Result<(), Error> {
+-            |_: TlsIdentity, request: Request<()>, stream: PeerServerStream| async move {
+-                let uri = request.into_parts().0.uri;
+-                let (send, receive) = stream.split();
+-                serve_h3_request(uri, Send::H3Server(send), Receive::H3Server(receive))
++            move |_: TlsIdentity, request: Request<()>, stream: PeerServerStream| {
++                let phase_reporter = handler_reporter.clone();
++                async move {
++                    let uri = request.into_parts().0.uri;
++                    let (send, receive) = stream.split();
++                    serve_h3_request(
++                        uri,
++                        Send::H3Server(send),
++                        Receive::H3Server(receive),
++                        phase_reporter,
++                    )
+@@ -1199,3 +1439,5 @@ pub async fn serve(options: &Options, listen: SocketAddr) -> Result<(), Error> {
+-                    .map_err(|error| match error.downcast::<PeerTransportError>() {
+-                        Ok(error) => *error,
+-                        Err(error) => PeerTransportError::H3(error.to_string()),
++                    .map_err(|error| {
++                        match error.downcast::<PeerTransportError>() {
++                            Ok(error) => *error,
++                            Err(error) => PeerTransportError::H3(error.to_string()),
++                        }
+@@ -1202,0 +1445 @@ pub async fn serve(options: &Options, listen: SocketAddr) -> Result<(), Error> {
++                }
+@@ -1250,0 +1494,24 @@ async fn serve_h3_request(
++    uri: http::Uri,
++    send: Send,
++    receive: Receive,
++    phase_reporter: Option<Arc<H2ServerPhaseReporter>>,
++) -> Result<(), Error> {
++    let is_call = uri.path() == "/call";
++    let sampled = is_call
++        && phase_reporter
++            .as_ref()
++            .is_some_and(|reporter| reporter.begin_call_handler());
++    let mut phase_sample = sampled.then(|| load::H2ServerPhaseSample::new(Instant::now()));
++    let result = serve_h3_request_inner(uri, send, receive, &mut phase_sample).await;
++    if let Some(reporter) = phase_reporter {
++        if let Some(sample) = &phase_sample {
++            reporter.record_sample(sample);
++        }
++        if is_call && result.is_ok() {
++            reporter.complete_call_handler(sampled);
++        }
++    }
++    result
++}
++
++async fn serve_h3_request_inner(
+@@ -1253,0 +1521 @@ async fn serve_h3_request(
++    phase_sample: &mut Option<load::H2ServerPhaseSample>,
+@@ -1279 +1547,4 @@ async fn serve_h3_request(
+-    load::answer(uri, received, send, receive).await
++    if let Some(sample) = phase_sample.as_mut() {
++        sample.head_accepted_at = Some(Instant::now());
++    }
++    load::answer(uri, received, send, receive, phase_sample.as_mut()).await
+@@ -1328,0 +1600 @@ async fn serve_standalone(tuning: &Tuning, pem: &Pem, listen: SocketAddr) -> Res
++                        None,
+@@ -1358 +1630 @@ async fn serve_h2(stream: Box<dyn Io>, tuning: &Tuning) -> Result<(), Error> {
+-            load::answer(head.uri, 0, Send::H2(send), Receive::H2(body)).await
++            load::answer(head.uri, 0, Send::H2(send), Receive::H2(body), None).await
+@@ -1369 +1641,8 @@ async fn serve_h1(stream: Box<dyn Io>) -> Result<(), Error> {
+-            load::answer(head.uri, 0, Send::H1(Some(chunks)), Receive::H1(incoming)).await
++            load::answer(
++                head.uri,
++                0,
++                Send::H1(Some(chunks)),
++                Receive::H1(incoming),
++                None,
++            )
++            .await
+diff --git a/crates/tunnel-transport/examples/mesh_bench/load.rs b/crates/tunnel-transport/examples/mesh_bench/load.rs
+index 84f47dff4..77fe6b017 100644
+--- a/crates/tunnel-transport/examples/mesh_bench/load.rs
++++ b/crates/tunnel-transport/examples/mesh_bench/load.rs
+@@ -44,0 +45,24 @@ const MEASURED_CALL_DRAIN_GRACE: Duration = Duration::from_secs(5);
++/// Stack-only observations for one sampled native H2 `/call` handler.
++#[derive(Clone, Copy)]
++pub(super) struct H2ServerPhaseSample {
++    pub(super) handler_entry_at: Instant,
++    pub(super) head_accepted_at: Option<Instant>,
++    pub(super) request_eof_at: Option<Instant>,
++    pub(super) request_byte_verification_ns: u64,
++    pub(super) first_response_data_accepted_at: Option<Instant>,
++    pub(super) response_finish_accepted_at: Option<Instant>,
++}
++
++impl H2ServerPhaseSample {
++    pub(super) fn new(handler_entry_at: Instant) -> Self {
++        Self {
++            handler_entry_at,
++            head_accepted_at: None,
++            request_eof_at: None,
++            request_byte_verification_ns: 0,
++            first_response_data_accepted_at: None,
++            response_finish_accepted_at: None,
++        }
++    }
++}
++
+@@ -95,0 +120 @@ pub async fn answer(
++    mut phase_sample: Option<&mut H2ServerPhaseSample>,
+@@ -107,0 +133 @@ pub async fn answer(
++                    let verification_started = phase_sample.as_ref().map(|_| Instant::now());
+@@ -108,0 +135,8 @@ pub async fn answer(
++                    if let (Some(started), Some(sample)) =
++                        (verification_started, phase_sample.as_deref_mut())
++                    {
++                        sample.request_byte_verification_ns =
++                            sample.request_byte_verification_ns.saturating_add(
++                                u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
++                            );
++                    }
+@@ -111,0 +146,3 @@ pub async fn answer(
++            if let Some(sample) = phase_sample.as_deref_mut() {
++                sample.request_eof_at = Some(Instant::now());
++            }
+@@ -116,0 +154 @@ pub async fn answer(
++            let mut first_response_data = true;
+@@ -119,0 +158,6 @@ pub async fn answer(
++                if first_response_data {
++                    if let Some(sample) = phase_sample.as_deref_mut() {
++                        sample.first_response_data_accepted_at = Some(Instant::now());
++                    }
++                    first_response_data = false;
++                }
+@@ -122 +166,7 @@ pub async fn answer(
+-            send.finish().await
++            let result = send.finish().await;
++            if result.is_ok()
++                && let Some(sample) = phase_sample
++            {
++                sample.response_finish_accepted_at = Some(Instant::now());
++            }
++            result
+diff --git a/crates/tunnel-transport/examples/mesh_bench/main.rs b/crates/tunnel-transport/examples/mesh_bench/main.rs
+index 77faf9a9c..7472bf5cb 100644
+--- a/crates/tunnel-transport/examples/mesh_bench/main.rs
++++ b/crates/tunnel-transport/examples/mesh_bench/main.rs
+@@ -111,0 +112,7 @@ fn main() -> Result<(), Error> {
++    #[cfg(not(unix))]
++    if options.0.contains_key("h2-server-phase-out") {
++        return Err("--h2-server-phase-out requires Unix SIGUSR1 support".into());
++    }
++    if options.0.contains_key("h2-server-phase-out") && command != "server" {
++        return Err("--h2-server-phase-out is for the server only".into());
++    }
+diff --git a/scripts/mesh-loopback.py b/scripts/mesh-loopback.py
+index 4f4dcaf9a..7ef9b2c5e 100644
+--- a/scripts/mesh-loopback.py
++++ b/scripts/mesh-loopback.py
+@@ -58 +58,2 @@ def _option_flags(options, label):
+-def local_commands(item, certs, phase, address, *, mode, options=(), client_options=()):
++def local_commands(item, certs, phase, address, *, mode, options=(), client_options=(),
++                   server_options=()):
+@@ -60,0 +62 @@ def local_commands(item, certs, phase, address, *, mode, options=(), client_opti
++    server_flags = _option_flags(server_options, "server")
+@@ -62 +64,2 @@ def local_commands(item, certs, phase, address, *, mode, options=(), client_opti
+-    if shared_flags & reserved or client_flags & reserved or shared_flags & client_flags:
++    if ((shared_flags | client_flags | server_flags) & reserved
++            or shared_flags & (client_flags | server_flags)):
+@@ -65 +68 @@ def local_commands(item, certs, phase, address, *, mode, options=(), client_opti
+-    server_cmd = [item.binary, "server", "--listen", address, "--node", "1", *common]
++    server_cmd = [item.binary, "server", "--listen", address, "--node", "1", *common, *server_options]
+@@ -101 +104,2 @@ def stop(child):
+-def open_loopback_server(item, certs, phase, kind, *, mode, options, client_options):
++def open_loopback_server(item, certs, phase, kind, *, mode, options, client_options,
++                         server_options=()):
+@@ -109 +113 @@ def open_loopback_server(item, certs, phase, kind, *, mode, options, client_opti
+-            client_options=client_options,
++            client_options=client_options, server_options=server_options,
+@@ -136 +140,2 @@ def open_loopback_server(item, certs, phase, kind, *, mode, options, client_opti
+-def run_local(item, certs, phase, *, mode, options=(), client_options=(), timeout=90):
++def run_local(item, certs, phase, *, mode, options=(), client_options=(), timeout=90,
++              server_options=(), server_snapshot=None):
+@@ -142,0 +148 @@ def run_local(item, certs, phase, *, mode, options=(), client_options=(), timeou
++        server_options=server_options,
+@@ -155,0 +162,2 @@ def run_local(item, certs, phase, *, mode, options=(), client_options=(), timeou
++        if server_snapshot is not None:
++            server_snapshot(server)
+diff --git a/scripts/test_mesh_loopback.py b/scripts/test_mesh_loopback.py
+index bae580f6e..adefcac2a 100644
+--- a/scripts/test_mesh_loopback.py
++++ b/scripts/test_mesh_loopback.py
+@@ -41,0 +42 @@ class PairedTrials(unittest.TestCase):
++            server_options=["--h2-server-phase-out", "/tmp/fixture-phases.json"],
+@@ -53,0 +55,2 @@ class PairedTrials(unittest.TestCase):
++        self.assertNotIn("--h2-server-phase-out", client)
++        self.assertEqual(server[server.index("--h2-server-phase-out") + 1], "/tmp/fixture-phases.json")

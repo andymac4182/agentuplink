@@ -518,6 +518,56 @@ Both endings missed all eight floors. Terminal DATA raised throughput in
 both admission arms, with little change in the relative rate. The
 experiment stays separate from the frozen holdout.
 
+### Time the native H2 server handler
+
+The [server timing patch](experiments/h2-server-phases.patch) applies to
+`fb58ba90a` with `git apply --unidiff-zero`. The optional
+`--h2-server-phase-out PATH` samples every 64th admitted `/call` handler.
+It tracks local response head, DATA and finish acceptance, request EOF,
+and time spent verifying request bytes. The harness requests a report
+from its own server after the verified client has exited. It then reaps
+the server normally. Local sender acceptance does not establish when a
+frame was flushed or read by the client.
+
+The [32 matched windows](evidence/mesh-mixed/h2-server-phases.json) used one
+authenticated native H2 connection, eight offered bulk workers and the
+existing one-RPC/seven-bulk partition. Both arms used the original 32 KiB
+requests or responses and four-second windows. The same binary ran with
+the server and existing client probes both off or both on. All windows
+verified 2,481,487 in-window operations and 255 in drain. All 19,380
+selected server handlers completed, and each enabled window's total
+server completions matched the verified client cohort including drain.
+
+| Profile | Probe off median isolated/shared throughput | Probe on median isolated/shared throughput | Probe on median throughput change, shared / isolated |
+| --- | ---: | ---: | ---: |
+| Bulk upload | 93.72% | 93.28% | +0.60% / −0.16% |
+| Bulk download | 92.99% | 92.66% | −0.01% / −0.68% |
+
+All eight measured pairs missed the original 95% floor with the probe
+off, and all eight missed it with the probe on. Server phase medians
+below are medians of the per-window sample means.
+
+| Profile and stage | Shared | Isolated |
+| --- | ---: | ---: |
+| Upload, head acceptance to request EOF | 227.10 µs | 209.36 µs |
+| Upload, request byte verification | 16.42 µs | 16.46 µs |
+| Upload, request EOF to response finish acceptance | 1.04 µs | 0.92 µs |
+| Download, head acceptance to request EOF | 165.26 µs | 152.75 µs |
+| Download, request byte verification | 0.63 µs | 0.63 µs |
+| Download, request EOF to first response DATA acceptance | 1.71 µs | 1.62 µs |
+| Download, request EOF to response finish acceptance | 2.18 µs | 2.15 µs |
+
+Handler entry to head acceptance took 1.12–1.32 µs across the four
+groups. Request verification is included in the interval ending at
+request EOF. Server request verification and response production show
+no material isolated-arm penalty. The largest server interval includes
+waiting for the client request and the H2 receive path. Client-side
+drain remained about 203–226 µs, including response wait and
+verification. Those intervals can overlap. The next unresolved split
+is between waiting for transport readiness and time from wake to poll
+on the server and client. The probe is diagnostic and supplies no
+acceptance credit.
+
 ## Eight-stream holdout
 
 The split pool missed **1 of 32 latency limits** and
