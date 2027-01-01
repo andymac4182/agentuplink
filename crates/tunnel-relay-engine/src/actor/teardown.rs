@@ -2226,7 +2226,7 @@ pub(super) fn queue_replay(
     {
         budget.pressure().latch_bytes(total);
         let mut queued = QueuedBytes::new(bytes, budget.clone());
-        queued.0.charge.kind = ChargeKind::BorrowedReplay;
+        queued.charge.kind = ChargeKind::BorrowedReplay;
         return enqueue_charged_data(sender, budget, queued);
     }
     budget.pressure().record_data_refusal();
