@@ -1,0 +1,599 @@
+{
+  "binary_sha256": "80a379b78fa33e7808afac4cab3abc6b3d108e4ff97a26394b903c0370fc2bd7",
+  "cohort": {
+    "bulk-down": {
+      "isolated-diagnostic": {
+        "not_ready": 223113,
+        "ready": 0
+      },
+      "shared-diagnostic": {
+        "not_ready": 240380,
+        "ready": 0
+      }
+    },
+    "bulk-up": {
+      "isolated-diagnostic": {
+        "not_ready": 0,
+        "ready": 0
+      },
+      "shared-diagnostic": {
+        "not_ready": 0,
+        "ready": 0
+      }
+    }
+  },
+  "completed_at": "2027-01-01T16:30:54Z",
+  "frozen_policy_sha256": "77c66769c99bb97a83f8ccce9646ea39f0835c025c18251b4176d856aa4fc1e0",
+  "host": {
+    "mbx_reserved_cpus": 8
+  },
+  "in_window_verified_bulk_operations": 1854963,
+  "measurements": [
+    {
+      "arms": {
+        "isolated": {
+          "bytes_per_second": 605167616.0,
+          "mean_submit_to_open_us": 66.48151930807651,
+          "verified_operations_in_window": 73873
+        },
+        "isolated-diagnostic": {
+          "bytes_per_second": 601980928.0,
+          "h2_native_end_after_last_data": {
+            "not_ready": 0,
+            "ready": 0
+          },
+          "mean_head_upload_finish_us": 158.49686989060035,
+          "mean_response_drain_verify_us": 207.97420136885648,
+          "mean_submit_to_open_us": 66.6225548903282,
+          "terminal_spans": {
+            "clean_data_eof_to_drop_start": {
+              "max_ns": 13125,
+              "samples": 73492,
+              "sum_ns": 4586457
+            },
+            "empty_drain_to_clean_data_eof": {
+              "max_ns": 1005167,
+              "samples": 73492,
+              "sum_ns": 15282278961
+            },
+            "exchange_drop": {
+              "max_ns": 97584,
+              "samples": 73492,
+              "sum_ns": 136275048
+            },
+            "last_data_return_to_verified": {
+              "max_ns": 0,
+              "samples": 0,
+              "sum_ns": 0
+            },
+            "verified_to_clean_data_eof": {
+              "max_ns": 0,
+              "samples": 0,
+              "sum_ns": 0
+            }
+          },
+          "verified_operations_in_window": 73484
+        },
+        "shared": {
+          "bytes_per_second": 648904704.0,
+          "mean_submit_to_open_us": 4.519443145670285,
+          "verified_operations_in_window": 79212
+        },
+        "shared-diagnostic": {
+          "bytes_per_second": 658202624.0,
+          "h2_native_end_after_last_data": {
+            "not_ready": 0,
+            "ready": 0
+          },
+          "mean_head_upload_finish_us": 167.2525807230415,
+          "mean_response_drain_verify_us": 224.54073012258104,
+          "mean_submit_to_open_us": 4.358311480306141,
+          "terminal_spans": {
+            "clean_data_eof_to_drop_start": {
+              "max_ns": 15667,
+              "samples": 80355,
+              "sum_ns": 5016454
+            },
+            "empty_drain_to_clean_data_eof": {
+              "max_ns": 1027042,
+              "samples": 80355,
+              "sum_ns": 18040581357
+            },
+            "exchange_drop": {
+              "max_ns": 88542,
+              "samples": 80355,
+              "sum_ns": 132745877
+            },
+            "last_data_return_to_verified": {
+              "max_ns": 0,
+              "samples": 0,
+              "sum_ns": 0
+            },
+            "verified_to_clean_data_eof": {
+              "max_ns": 0,
+              "samples": 0,
+              "sum_ns": 0
+            }
+          },
+          "verified_operations_in_window": 80347
+        }
+      },
+      "mode": "h2",
+      "profile": "bulk-up",
+      "repeat": 1
+    },
+    {
+      "arms": {
+        "isolated": {
+          "bytes_per_second": 617324544.0,
+          "mean_submit_to_open_us": 62.761055715517806,
+          "verified_operations_in_window": 75357
+        },
+        "isolated-diagnostic": {
+          "bytes_per_second": 612524032.0,
+          "h2_native_end_after_last_data": {
+            "not_ready": 74779,
+            "ready": 0
+          },
+          "mean_head_upload_finish_us": 159.49910077695608,
+          "mean_response_drain_verify_us": 202.20056491795825,
+          "mean_submit_to_open_us": 63.480809211142166,
+          "terminal_spans": {
+            "clean_data_eof_to_drop_start": {
+              "max_ns": 15792,
+              "samples": 74779,
+              "sum_ns": 4455189
+            },
+            "empty_drain_to_clean_data_eof": {
+              "max_ns": 0,
+              "samples": 0,
+              "sum_ns": 0
+            },
+            "exchange_drop": {
+              "max_ns": 78667,
+              "samples": 74779,
+              "sum_ns": 170378733
+            },
+            "last_data_return_to_verified": {
+              "max_ns": 59959,
+              "samples": 74779,
+              "sum_ns": 527672482
+            },
+            "verified_to_clean_data_eof": {
+              "max_ns": 641666,
+              "samples": 74779,
+              "sum_ns": 607270529
+            }
+          },
+          "verified_operations_in_window": 74771
+        },
+        "shared": {
+          "bytes_per_second": 664666112.0,
+          "mean_submit_to_open_us": 4.62820777876368,
+          "verified_operations_in_window": 81136
+        },
+        "shared-diagnostic": {
+          "bytes_per_second": 658759680.0,
+          "h2_native_end_after_last_data": {
+            "not_ready": 80423,
+            "ready": 0
+          },
+          "mean_head_upload_finish_us": 173.02601490867042,
+          "mean_response_drain_verify_us": 217.50350622334406,
+          "mean_submit_to_open_us": 4.960754634868135,
+          "terminal_spans": {
+            "clean_data_eof_to_drop_start": {
+              "max_ns": 24375,
+              "samples": 80423,
+              "sum_ns": 4789346
+            },
+            "empty_drain_to_clean_data_eof": {
+              "max_ns": 0,
+              "samples": 0,
+              "sum_ns": 0
+            },
+            "exchange_drop": {
+              "max_ns": 80500,
+              "samples": 80423,
+              "sum_ns": 155982607
+            },
+            "last_data_return_to_verified": {
+              "max_ns": 55000,
+              "samples": 80423,
+              "sum_ns": 567602653
+            },
+            "verified_to_clean_data_eof": {
+              "max_ns": 267041,
+              "samples": 80423,
+              "sum_ns": 795920057
+            }
+          },
+          "verified_operations_in_window": 80415
+        }
+      },
+      "mode": "h2",
+      "profile": "bulk-down",
+      "repeat": 1
+    },
+    {
+      "arms": {
+        "isolated": {
+          "bytes_per_second": 599015424.0,
+          "mean_submit_to_open_us": 67.04128881444004,
+          "verified_operations_in_window": 73122
+        },
+        "isolated-diagnostic": {
+          "bytes_per_second": 617431040.0,
+          "h2_native_end_after_last_data": {
+            "not_ready": 0,
+            "ready": 0
+          },
+          "mean_head_upload_finish_us": 153.91304964313196,
+          "mean_response_drain_verify_us": 203.48731347342726,
+          "mean_submit_to_open_us": 64.90404267823503,
+          "terminal_spans": {
+            "clean_data_eof_to_drop_start": {
+              "max_ns": 11541,
+              "samples": 75378,
+              "sum_ns": 4616353
+            },
+            "empty_drain_to_clean_data_eof": {
+              "max_ns": 1033042,
+              "samples": 75378,
+              "sum_ns": 15336255976
+            },
+            "exchange_drop": {
+              "max_ns": 78541,
+              "samples": 75378,
+              "sum_ns": 135214028
+            },
+            "last_data_return_to_verified": {
+              "max_ns": 0,
+              "samples": 0,
+              "sum_ns": 0
+            },
+            "verified_to_clean_data_eof": {
+              "max_ns": 0,
+              "samples": 0,
+              "sum_ns": 0
+            }
+          },
+          "verified_operations_in_window": 75370
+        },
+        "shared": {
+          "bytes_per_second": 649216000.0,
+          "mean_submit_to_open_us": 4.732727648943956,
+          "verified_operations_in_window": 79250
+        },
+        "shared-diagnostic": {
+          "bytes_per_second": 648069120.0,
+          "h2_native_end_after_last_data": {
+            "not_ready": 0,
+            "ready": 0
+          },
+          "mean_head_upload_finish_us": 169.67466520892845,
+          "mean_response_drain_verify_us": 228.0971137794181,
+          "mean_submit_to_open_us": 4.610501402967719,
+          "terminal_spans": {
+            "clean_data_eof_to_drop_start": {
+              "max_ns": 22333,
+              "samples": 79118,
+              "sum_ns": 4994617
+            },
+            "empty_drain_to_clean_data_eof": {
+              "max_ns": 2213667,
+              "samples": 79118,
+              "sum_ns": 18044209840
+            },
+            "exchange_drop": {
+              "max_ns": 81000,
+              "samples": 79118,
+              "sum_ns": 130380923
+            },
+            "last_data_return_to_verified": {
+              "max_ns": 0,
+              "samples": 0,
+              "sum_ns": 0
+            },
+            "verified_to_clean_data_eof": {
+              "max_ns": 0,
+              "samples": 0,
+              "sum_ns": 0
+            }
+          },
+          "verified_operations_in_window": 79110
+        }
+      },
+      "mode": "h2",
+      "profile": "bulk-up",
+      "repeat": 2
+    },
+    {
+      "arms": {
+        "isolated": {
+          "bytes_per_second": 611172352.0,
+          "mean_submit_to_open_us": 63.73564193046881,
+          "verified_operations_in_window": 74606
+        },
+        "isolated-diagnostic": {
+          "bytes_per_second": 606208000.0,
+          "h2_native_end_after_last_data": {
+            "not_ready": 74008,
+            "ready": 0
+          },
+          "mean_head_upload_finish_us": 161.51174839206573,
+          "mean_response_drain_verify_us": 204.06563710679927,
+          "mean_submit_to_open_us": 64.14120434277376,
+          "terminal_spans": {
+            "clean_data_eof_to_drop_start": {
+              "max_ns": 14541,
+              "samples": 74008,
+              "sum_ns": 4430561
+            },
+            "empty_drain_to_clean_data_eof": {
+              "max_ns": 0,
+              "samples": 0,
+              "sum_ns": 0
+            },
+            "exchange_drop": {
+              "max_ns": 91708,
+              "samples": 74008,
+              "sum_ns": 160880925
+            },
+            "last_data_return_to_verified": {
+              "max_ns": 40167,
+              "samples": 74008,
+              "sum_ns": 522324485
+            },
+            "verified_to_clean_data_eof": {
+              "max_ns": 642291,
+              "samples": 74008,
+              "sum_ns": 616850489
+            }
+          },
+          "verified_operations_in_window": 74000
+        },
+        "shared": {
+          "bytes_per_second": 658325504.0,
+          "mean_submit_to_open_us": 4.722940002488491,
+          "verified_operations_in_window": 80362
+        },
+        "shared-diagnostic": {
+          "bytes_per_second": 650690560.0,
+          "h2_native_end_after_last_data": {
+            "not_ready": 79438,
+            "ready": 0
+          },
+          "mean_head_upload_finish_us": 175.35969981620886,
+          "mean_response_drain_verify_us": 219.7259490797855,
+          "mean_submit_to_open_us": 5.130404818852439,
+          "terminal_spans": {
+            "clean_data_eof_to_drop_start": {
+              "max_ns": 20125,
+              "samples": 79438,
+              "sum_ns": 4777741
+            },
+            "empty_drain_to_clean_data_eof": {
+              "max_ns": 0,
+              "samples": 0,
+              "sum_ns": 0
+            },
+            "exchange_drop": {
+              "max_ns": 81708,
+              "samples": 79438,
+              "sum_ns": 168561053
+            },
+            "last_data_return_to_verified": {
+              "max_ns": 65083,
+              "samples": 79438,
+              "sum_ns": 563106078
+            },
+            "verified_to_clean_data_eof": {
+              "max_ns": 743916,
+              "samples": 79438,
+              "sum_ns": 807258032
+            }
+          },
+          "verified_operations_in_window": 79430
+        }
+      },
+      "mode": "h2",
+      "profile": "bulk-down",
+      "repeat": 2
+    },
+    {
+      "arms": {
+        "isolated": {
+          "bytes_per_second": 614416384.0,
+          "mean_submit_to_open_us": 65.32932085055326,
+          "verified_operations_in_window": 75002
+        },
+        "isolated-diagnostic": {
+          "bytes_per_second": 611221504.0,
+          "h2_native_end_after_last_data": {
+            "not_ready": 0,
+            "ready": 0
+          },
+          "mean_head_upload_finish_us": 155.4184905119271,
+          "mean_response_drain_verify_us": 205.5163262262128,
+          "mean_submit_to_open_us": 65.79123231037256,
+          "terminal_spans": {
+            "clean_data_eof_to_drop_start": {
+              "max_ns": 14458,
+              "samples": 74620,
+              "sum_ns": 4639033
+            },
+            "empty_drain_to_clean_data_eof": {
+              "max_ns": 1000250,
+              "samples": 74620,
+              "sum_ns": 15333395096
+            },
+            "exchange_drop": {
+              "max_ns": 62542,
+              "samples": 74620,
+              "sum_ns": 125434631
+            },
+            "last_data_return_to_verified": {
+              "max_ns": 0,
+              "samples": 0,
+              "sum_ns": 0
+            },
+            "verified_to_clean_data_eof": {
+              "max_ns": 0,
+              "samples": 0,
+              "sum_ns": 0
+            }
+          },
+          "verified_operations_in_window": 74612
+        },
+        "shared": {
+          "bytes_per_second": 657915904.0,
+          "mean_submit_to_open_us": 4.673887499999999,
+          "verified_operations_in_window": 80312
+        },
+        "shared-diagnostic": {
+          "bytes_per_second": 658046976.0,
+          "h2_native_end_after_last_data": {
+            "not_ready": 0,
+            "ready": 0
+          },
+          "mean_head_upload_finish_us": 167.5455999427405,
+          "mean_response_drain_verify_us": 224.22807069059948,
+          "mean_submit_to_open_us": 4.495678027285401,
+          "terminal_spans": {
+            "clean_data_eof_to_drop_start": {
+              "max_ns": 18500,
+              "samples": 80336,
+              "sum_ns": 4948614
+            },
+            "empty_drain_to_clean_data_eof": {
+              "max_ns": 892541,
+              "samples": 80336,
+              "sum_ns": 18011266297
+            },
+            "exchange_drop": {
+              "max_ns": 77917,
+              "samples": 80336,
+              "sum_ns": 131674053
+            },
+            "last_data_return_to_verified": {
+              "max_ns": 0,
+              "samples": 0,
+              "sum_ns": 0
+            },
+            "verified_to_clean_data_eof": {
+              "max_ns": 0,
+              "samples": 0,
+              "sum_ns": 0
+            }
+          },
+          "verified_operations_in_window": 80328
+        }
+      },
+      "mode": "h2",
+      "profile": "bulk-up",
+      "repeat": 3
+    },
+    {
+      "arms": {
+        "isolated": {
+          "bytes_per_second": 616783872.0,
+          "mean_submit_to_open_us": 62.99759360682081,
+          "verified_operations_in_window": 75291
+        },
+        "isolated-diagnostic": {
+          "bytes_per_second": 608813056.0,
+          "h2_native_end_after_last_data": {
+            "not_ready": 74326,
+            "ready": 0
+          },
+          "mean_head_upload_finish_us": 160.56335443855448,
+          "mean_response_drain_verify_us": 203.20127929661223,
+          "mean_submit_to_open_us": 64.01561157602993,
+          "terminal_spans": {
+            "clean_data_eof_to_drop_start": {
+              "max_ns": 26250,
+              "samples": 74326,
+              "sum_ns": 4394261
+            },
+            "empty_drain_to_clean_data_eof": {
+              "max_ns": 0,
+              "samples": 0,
+              "sum_ns": 0
+            },
+            "exchange_drop": {
+              "max_ns": 74500,
+              "samples": 74326,
+              "sum_ns": 169344665
+            },
+            "last_data_return_to_verified": {
+              "max_ns": 59584,
+              "samples": 74326,
+              "sum_ns": 525123670
+            },
+            "verified_to_clean_data_eof": {
+              "max_ns": 264250,
+              "samples": 74326,
+              "sum_ns": 601520811
+            }
+          },
+          "verified_operations_in_window": 74318
+        },
+        "shared": {
+          "bytes_per_second": 661454848.0,
+          "mean_submit_to_open_us": 4.957186769367941,
+          "verified_operations_in_window": 80744
+        },
+        "shared-diagnostic": {
+          "bytes_per_second": 659546112.0,
+          "h2_native_end_after_last_data": {
+            "not_ready": 80519,
+            "ready": 0
+          },
+          "mean_head_upload_finish_us": 172.9823536929172,
+          "mean_response_drain_verify_us": 217.42556046398985,
+          "mean_submit_to_open_us": 4.66617120182814,
+          "terminal_spans": {
+            "clean_data_eof_to_drop_start": {
+              "max_ns": 27167,
+              "samples": 80519,
+              "sum_ns": 4804728
+            },
+            "empty_drain_to_clean_data_eof": {
+              "max_ns": 0,
+              "samples": 0,
+              "sum_ns": 0
+            },
+            "exchange_drop": {
+              "max_ns": 70625,
+              "samples": 80519,
+              "sum_ns": 151456624
+            },
+            "last_data_return_to_verified": {
+              "max_ns": 53708,
+              "samples": 80519,
+              "sum_ns": 569970173
+            },
+            "verified_to_clean_data_eof": {
+              "max_ns": 273209,
+              "samples": 80519,
+              "sum_ns": 809235123
+            }
+          },
+          "verified_operations_in_window": 80511
+        }
+      },
+      "mode": "h2",
+      "profile": "bulk-down",
+      "repeat": 3
+    }
+  ],
+  "patch_sha256": "afaf4f711b1c38fb5017f08a526008aa47a7164a803c22715a1da91b7fa6d71d",
+  "purpose": "diagnostic unpaused H2 end readiness after last DATA",
+  "raw_log_sha256": "9f64be6499eae38381ac7fd58923f99b1b379d55540c2533d3ab6338a7eadbbc",
+  "runner_revision": "7efa448fa99b4053781069e214e4456fb7eecf44",
+  "schema_version": 1,
+  "source_revision": "7efa448fa99b4053781069e214e4456fb7eecf44",
+  "started_at": "2027-01-01T16:29:14Z",
+  "windows": 24
+}

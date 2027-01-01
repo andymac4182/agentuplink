@@ -1,0 +1,121 @@
+diff --git a/crates/mesh-transport/src/http2.rs b/crates/mesh-transport/src/http2.rs
+index 3393353d4..43620e140 100644
+--- a/crates/mesh-transport/src/http2.rs
++++ b/crates/mesh-transport/src/http2.rs
+@@ -673,0 +674,14 @@ impl ClientRecv {
++    /// Snapshot native H2 end-stream readiness after the last delivered data
++    /// chunk, when this adapter has no buffered remainder.
++    ///
++    /// This observes `RecvStream::is_end_stream`; it does not establish that
++    /// the last data frame carried `END_STREAM` or that the state is error-free.
++    #[doc(hidden)]
++    #[must_use]
++    pub fn end_stream_ready_after_last_data(&self) -> Option<bool> {
++        match &self.state {
++            ClientResponse::Body(body) => body.end_stream_ready_after_last_data(),
++            ClientResponse::Head(_) | ClientResponse::Ended => None,
++        }
++    }
++
+@@ -1048,0 +1063,4 @@ impl ReceiveBody {
++
++    fn end_stream_ready_after_last_data(&self) -> Option<bool> {
++        self.rest.is_empty().then(|| self.stream.is_end_stream())
++    }
+diff --git a/crates/tunnel-transport/examples/mesh_bench/carrier.rs b/crates/tunnel-transport/examples/mesh_bench/carrier.rs
+index d29499488..7574548b7 100644
+--- a/crates/tunnel-transport/examples/mesh_bench/carrier.rs
++++ b/crates/tunnel-transport/examples/mesh_bench/carrier.rs
+@@ -493,0 +494,13 @@ impl Receive {
++    pub(super) fn h2_end_stream_ready_after_last_data(&self) -> Option<bool> {
++        match self {
++            Self::H3Client(stream) => stream.h2_end_stream_ready_after_last_data(),
++            Self::H3Server(_)
++            | Self::StandaloneClient(_)
++            | Self::StandaloneServer(_)
++            | Self::H2Client(_, _)
++            | Self::H2(_)
++            | Self::H1Client { .. }
++            | Self::H1(_) => None,
++        }
++    }
++
+diff --git a/crates/tunnel-transport/examples/mesh_bench/load.rs b/crates/tunnel-transport/examples/mesh_bench/load.rs
+index c1811048f..94f0fbfc0 100644
+--- a/crates/tunnel-transport/examples/mesh_bench/load.rs
++++ b/crates/tunnel-transport/examples/mesh_bench/load.rs
+@@ -295,0 +296,2 @@ struct PostOpenTotals {
++    h2_end_stream_ready_after_last_data_count: u64,
++    h2_end_stream_not_ready_after_last_data_count: u64,
+@@ -351,0 +354,13 @@ impl PostOpenTotals {
++        match sample.h2_end_stream_ready_after_last_data {
++            Some(true) => {
++                self.h2_end_stream_ready_after_last_data_count = self
++                    .h2_end_stream_ready_after_last_data_count
++                    .saturating_add(1);
++            }
++            Some(false) => {
++                self.h2_end_stream_not_ready_after_last_data_count = self
++                    .h2_end_stream_not_ready_after_last_data_count
++                    .saturating_add(1);
++            }
++            None => {}
++        }
+@@ -376,0 +392,6 @@ impl PostOpenTotals {
++        self.h2_end_stream_ready_after_last_data_count = self
++            .h2_end_stream_ready_after_last_data_count
++            .saturating_add(other.h2_end_stream_ready_after_last_data_count);
++        self.h2_end_stream_not_ready_after_last_data_count = self
++            .h2_end_stream_not_ready_after_last_data_count
++            .saturating_add(other.h2_end_stream_not_ready_after_last_data_count);
+@@ -394,0 +416 @@ struct PostOpenSample {
++    h2_end_stream_ready_after_last_data: Option<bool>,
+@@ -532,0 +555,2 @@ impl Outcome {
++                 \"h2_end_stream_ready_after_last_data_count\":{},\
++                 \"h2_end_stream_not_ready_after_last_data_count\":{},\
+@@ -553,0 +578,2 @@ impl Outcome {
++                phases.h2_end_stream_ready_after_last_data_count,
++                phases.h2_end_stream_not_ready_after_last_data_count,
+@@ -996,0 +1023,4 @@ async fn exchange_body<const VERIFY_PAYLOAD: bool>(
++        if let Some(sample) = sample.as_mut() {
++            sample.h2_end_stream_ready_after_last_data =
++                exchange.receive.h2_end_stream_ready_after_last_data();
++        }
+diff --git a/crates/tunnel-transport/src/peer/streams.rs b/crates/tunnel-transport/src/peer/streams.rs
+index 1d8d80fbf..ba7ab08e3 100644
+--- a/crates/tunnel-transport/src/peer/streams.rs
++++ b/crates/tunnel-transport/src/peer/streams.rs
+@@ -878,0 +879,17 @@ impl PeerClientRecv {
++    /// Snapshot native H2 end-stream readiness after the most recently
++    /// returned body chunk, when the live receive half is foreground-owned.
++    /// This does not establish clean EOF or that the last DATA carried
++    /// `END_STREAM`.
++    #[doc(hidden)]
++    #[must_use]
++    pub fn h2_end_stream_ready_after_last_data(&self) -> Option<bool> {
++        match &self.receive {
++            ClientReceiveState::Ordinary(inner) => inner.h2_end_stream_ready_after_last_data(),
++            ClientReceiveState::BulkLive(live) => live.inner.h2_end_stream_ready_after_last_data(),
++            ClientReceiveState::Worker(_)
++            | ClientReceiveState::Draining { .. }
++            | ClientReceiveState::Failed(_)
++            | ClientReceiveState::Ended => None,
++        }
++    }
++
+diff --git a/crates/tunnel-transport/src/peer/wire.rs b/crates/tunnel-transport/src/peer/wire.rs
+index 2d40adb23..6c941df6e 100644
+--- a/crates/tunnel-transport/src/peer/wire.rs
++++ b/crates/tunnel-transport/src/peer/wire.rs
+@@ -271,0 +272,11 @@ impl ClientRx {
++    /// Snapshot native H2 end-stream readiness when no adapter bytes remain.
++    /// H3 and ended receive halves do not expose this observation.
++    pub(super) fn h2_end_stream_ready_after_last_data(&self) -> Option<bool> {
++        match self {
++            Self::H2(Some(response)) => response.end_stream_ready_after_last_data(),
++            #[cfg(feature = "http3")]
++            Self::H3(_) => None,
++            Self::H2(None) => None,
++        }
++    }
++

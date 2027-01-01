@@ -353,6 +353,23 @@ observes body EOF. An earlier release can reclaim only the part after
 both wire directions have ended. For the upload, teardown is about 2 µs.
 The probe leaves the frozen holdout open.
 
+### Native H2 end readiness at final DATA
+
+The [native readiness observation](experiments/h2-last-data-eos.patch)
+counts the H2 receive side's end indication at the final delivered DATA
+when the adapter has no buffered remainder. The indication is a snapshot
+of native receive state. The probe makes no change to how either stream
+direction handles termination or releases reservations. Apply with
+`git apply --unidiff-zero` at `9c533d687`.
+
+In the [24-window probe](evidence/mesh-mixed/h2-last-data-eos.json), none
+of the 240,380 shared or 223,113 isolated measured download responses
+were end-ready at final DATA. Upload responses contained no DATA.
+All 1,854,963 in-window bulk operations verified. Returning a slot on
+the observed end-ready indication would therefore leave these downloads
+on their original release path. The results motivate testing whether
+ending the final DATA write removes the separate body-end wait.
+
 ## Eight-stream holdout
 
 The split pool missed **1 of 32 latency limits** and
