@@ -1,0 +1,3 @@
+counters 0
+heap 0
+stack 0

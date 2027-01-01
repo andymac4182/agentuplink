@@ -1,0 +1,7 @@
+streams,size,phase,published_kib,combined_kib,combined_lower_pairs
+64,1024,before_open,240.0,208.0,4
+64,1024,open,240.0,208.0,4
+64,1024,after_close,240.0,208.0,4
+32,16384,before_open,240.0,208.0,4
+32,16384,open,240.0,208.0,4
+32,16384,after_close,240.0,208.0,4

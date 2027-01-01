@@ -6962,3 +6962,61 @@ process-local heap driver and `--candidate-relay-io-events 512 32
 official memory score.
 [Host and reporter pin](evidence/mesh/exit-split-io-capacity/composition-heap-host.txt)
 [Summary](evidence/mesh/exit-split-io-capacity/composition-heap-summary.csv)
+
+### Combine the scheduler, TLS stack and allocation experiments
+
+Release `e414b846d` composes the transient TLS helper and in-place
+accept with independent relay and exit event limits, the compact TLS
+scratch pool, and sparse tracing shard slots. The candidate uses relay
+512/32 and exit 64/8 idle/busy event limits. Workspace formatting,
+strict focused Clippy and the locked release build passed. The
+vendored tracing dependency emitted its own upstream compiler warnings.
+
+The control was the ordinary published `fb2fc37fb` release. Both arms
+used one worker per server and the same pinned MCP fixture. Three
+independent 16-arm screens verified 393,216 exchanges apiece with
+zero warm-up rechecks. The counter phase used ordinary processes,
+the heap phase added the process-local reporter, and the stack phase
+sampled dirtied and swapped Darwin stack-region pages.
+
+| Workload | Instructions/exchange | Switches/exchange | Open heap bytes | Open stack KiB | Exchanges/s | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 × 16 KiB | 643,719 → 643,429 | 0.7498 → 0.7584 | 2,040,272 → 1,942,064 | 240 → 208 | 16,749 → 17,671 | 2.081 → 1.834 |
+| 64 × 1 KiB | 178,360 → 179,745 | 0.9445 → 0.9575 | 2,567,280 → 2,370,320 | 240 → 208 | 28,949 → 28,053 | 2.113 → 2.745 |
+
+Open heap and stack fell in every pair. Median ready heap fell from
+1,328,432 to 1,232,592 bytes on both workloads. Small-workload
+instructions increased in all four pairs. Median small-workload p99
+increased 29.93% and throughput fell 3.09%. The standard heap and
+stack tools both timed out on the owned disposable preflight process.
+The combined build remains experimental and the four-metric score
+still uses the ordinary published release.
+
+Starting at `fb2fc37fb`, apply the
+[transient TLS patch](experiments/current-transient-tls-handshake.patch),
+[in-place accept patch](experiments/in-place-tls-accept-future.patch),
+[initial relay limit patch](experiments/relay-only-io-events.patch),
+[split relay limit patch](experiments/relay-split-io-capacity.patch),
+[exit limit patch](experiments/exit-event-capacity.patch), and
+[compact scratch pool patch](experiments/tls-compact-scratch-pool.patch)
+in that order. Verify and extract the sharded-slab archive as described
+in [the tracing experiment](#allocate-tracing-shard-slots-in-blocks).
+Then apply its sparse shard and non-waiting publication patches in order.
+Build the relay and exit release binaries through MBX with `--locked`.
+
+Run the [counter driver](experiments/compare-combined-resources.py)
+and [stack driver](experiments/compare-combined-stack.py) separately,
+each with the repository and both pinned binary directories. Use the
+[heap driver](experiments/process-local-heap/compare-auth-heap.py) with
+`--enable-tls-helper --candidate-relay-io-events 512 32
+--candidate-exit-io-events 64 8`.
+
+[Counter pairs](evidence/mesh/combined-resource-experiment/counters.csv)
+[Counter summary](evidence/mesh/combined-resource-experiment/counters-summary.csv)
+[Heap pairs](evidence/mesh/combined-resource-experiment/heap.jsonl)
+[Heap summary](evidence/mesh/combined-resource-experiment/heap-summary.csv)
+[Stack pairs](evidence/mesh/combined-resource-experiment/stack-observations.jsonl)
+[Stack summary](evidence/mesh/combined-resource-experiment/stack-summary.csv)
+[Stack summarizer](experiments/summarize-combined-stack.py)
+[Host and binary pins](evidence/mesh/combined-resource-experiment/host.txt)
+[Standard-tool preflight](evidence/mesh/combined-resource-experiment/memory-preflight.txt)

@@ -1,0 +1,18 @@
+Fri Jan  1 21:27:45 UTC 2027
+fb2fc37fbfa0dfc06ee04a564ad1cbd61d3a9b5d
+e414b846d2320711eba717129641298bd8008292
+f3745c058ca19a08023c15248631478df93d9e62
+arm64
+27.0
+ 7:27  up 58 days, 16:19, 1 user, load averages: 2.02 2.47 2.98
+OpenSSL 3.6.4 25 Aug 2026 (Library: OpenSSL 3.6.4 25 Aug 2026)
+Redis server v=8.10.3 sha=00000000:1 malloc=libc bits=64 build=8322dd68b29d6d09
+/private/tmp/uplink-main-resource-next.kVTs0d3I/profile-guided-release.cemrRazn/control-binaries.6vPMYEX6/tunnel-exit-node: OK
+/private/tmp/uplink-main-resource-next.kVTs0d3I/profile-guided-release.cemrRazn/control-binaries.6vPMYEX6/tunnel-mcp-fixture: OK
+/private/tmp/uplink-main-resource-next.kVTs0d3I/profile-guided-release.cemrRazn/control-binaries.6vPMYEX6/tunnel-relay: OK
+/private/tmp/uplink-main-resource-next.kVTs0d3I/combined-resource-pass.WWYSoNjp/candidate-binaries.wjcNueDy/tunnel-exit-node: OK
+/private/tmp/uplink-main-resource-next.kVTs0d3I/combined-resource-pass.WWYSoNjp/candidate-binaries.wjcNueDy/tunnel-relay: OK
+/private/tmp/uplink-main-resource-next.kVTs0d3I/combined-resource-pass.WWYSoNjp/candidate-binaries.wjcNueDy/tunnel-mcp-fixture: OK
+ad656fc02f6c1112e8bd76e0e050a8dcb83c85bc829a6441e68bb8eb3a0ac285  /private/tmp/uplink-main-resource-next.kVTs0d3I/process-local-heap-probe.sLPuCIpF/zone-reporter.dylib
+{"instructions": 224004045, "mach_calls": 0, "switches": 1, "threads": 1, "unix_calls": 2}
+Fri Jan  1 21:31:19 UTC 2027
