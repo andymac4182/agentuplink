@@ -24,6 +24,26 @@ python3 -IB scripts/exit_resource_profile.py --probe response /path/to/old/respo
 python3 -IB scripts/exit_resource_profile.py --probe capsule /path/to/old/capsule_cost /path/to/new/capsule_cost --pairs 6
 ```
 
+## Current authenticated resource status
+
+The [latest scored release](#production-source-release-versus-clean-baseline)
+compares ordinary `fb2fc37fb` against clean `1b1c6975b` on a physical Mac,
+with one worker per server. Each workload uses 512 verified exchanges per
+stream. The fivefold checker passes zero of eight criteria.
+
+| Workload | Instructions | Context switches | Live open heap | Touched stack |
+| --- | ---: | ---: | ---: | ---: |
+| 32 streams × 16 KiB | 1.19× | 2.08× | 2.96× | 2.27× |
+| 64 streams × 1 KiB | 1.19× | 1.15× | 2.39× | 2.27× |
+
+The [combined experiment](#combine-the-scheduler-tls-stack-and-allocation-experiments)
+lowered median open heap by 98,208 and 196,960 bytes relative to the
+published release and lowered the independent touched-stack estimate by
+32 KiB for both workloads. The [balanced counter rerun](#repeat-the-combined-counter-comparison-in-all-run-orders)
+still measured more small-workload instructions and more median bulk
+switches. The standard memory inspection tools timed out on the Mac;
+the independent memory results remain outside the official score.
+
 ## CONNECT response reader
 
 Local macOS arm64, Rust 1.100.1, working tree based on `1b1c6975`, shared
