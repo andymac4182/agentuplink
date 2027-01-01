@@ -4928,6 +4928,52 @@ through MBX. Pair the control and candidate exits with the same
 relay and fixture under a two-CPU reservation using the
 [bounded readiness variant](experiments/auth-resource-bounded-warmup.patch).
 
+### Live allocation sites on the published release
+
+Two separate fixtures used the pinned `2e0aef37d` release on the
+physical arm64 Mac. Together they verified 49,152 exchanges across
+both standard workloads with 512 rounds each. The
+[full workload receipt](evidence/mesh/auth-live-allocations-2e0aef37/verified-workloads.jsonl)
+records both ready and open snapshots. Both processes used one worker.
+The allocation logs record stacks without allocation contents. These
+diagnostic fixtures collected no timed counters or latency samples.
+
+Group each live allocation row once by its nearest named allocation
+site. The table gives changes from ready to open in the
+[16 KiB](evidence/mesh/auth-live-allocations-2e0aef37/32x16384.txt)
+and [1 KiB](evidence/mesh/auth-live-allocations-2e0aef37/64x1024.txt)
+traces. These sizes are instrumented allocator observations and are
+separate from the uninstrumented heap medians.
+
+| Site | 32 × 16 KiB, KiB | 64 × 1 KiB, KiB |
+| --- | ---: | ---: |
+| Relay consumer upgrade task cells | 96.0 | 192.0 |
+| Relay receive fingerprint history | 80.0 | 160.0 |
+| Exit receive fingerprint history | 80.0 | 160.0 |
+| Relay server TLS receive storage | 57.8 | 113.8 |
+| Relay HTTP/1 upgradeable connections | 48.0 | 96.0 |
+| Relay consumer-stream admission | 36.3 | 72.5 |
+| Exit live stream insertion | 33.0 | 66.1 |
+| Exit WebSocket writer buffer | 45.5 | 17.5 |
+
+In both ready snapshots the relay and exit each held a 48 KiB Mio
+event array. The relay held a 48 KiB tracing slab and a further
+46.1 KiB attributed to Redis shared driver polling. The consumer
+upgrade task is the largest open-stream growth group on the
+64-stream relay. The next task layout experiment reuses one
+cancellation future across the existing read and write waits.
+
+Use the existing authenticated profile and pinned release binaries
+with the [capture tool](experiments/capture-auth-live-allocations.py)
+and its [summary](experiments/summarize-auth-live-allocations.py).
+
+```sh
+out="$(mktemp -d)"
+mbx reserve --cpus 2 -- python3 -IB docs/experiments/capture-auth-live-allocations.py \
+  scripts/auth_resource_profile.py PINNED_BINARIES "$out"
+python3 -IB docs/experiments/summarize-auth-live-allocations.py "$out/64x1024" --limit 30
+```
+
 ### Checking the fivefold goal
 
 Before building or reserving a runner for the full comparison, verify
