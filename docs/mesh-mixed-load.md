@@ -643,6 +643,36 @@ Most observed tail time followed stream open. The earlier regressions
 did not recur, so the data cannot assign their cause. The separate
 mixed-download misses and the full frozen holdout remain open.
 
+### Compare 16 KiB native H2 frames
+
+The [frame limit patch](experiments/h2-16-kib-frame.patch) caps the
+advertised native H2 frame size at 16 KiB in both directions. The
+existing application chunk limits, flow-control windows, send buffer
+budget and stream partition remain in effect. Apply the patch after
+restoring the [receive wake experiment](experiments/h2-receive-wake.patch).
+It tests whether smaller frames reduce the wait for a complete
+transport frame to become available to the application.
+
+All [32 paired windows](evidence/mesh-mixed/h2-16-kib-frame.json)
+verified 2,399,948 operations in-window and 256 in drain. Both binaries
+ran with the existing receive wake probes enabled. Eight authenticated
+H2 integration tests and two focused stream charge and GOAWAY tests
+passed on the candidate.
+
+| Profile | Stock frame median isolated/shared rate | 16 KiB frame median isolated/shared rate | Smaller-frame throughput change, shared / isolated |
+| --- | ---: | ---: | ---: |
+| Bulk upload | 93.25% | 93.99% | −7.31% / −6.51% |
+| Bulk download | 93.16% | 93.88% | −5.29% / −5.03% |
+
+Smaller frames added one receive call per sampled upload at the server
+and per sampled download at the client. In the isolated arm,
+wake-to-poll time per sampled operation rose from 36.24 to 47.61 µs
+for server upload receives and from 27.81 to 39.38 µs for client
+download receives. Pending-to-wake time changed by about 1–3 µs
+in those same groups. The candidate passed one of eight throughput
+floors while absolute throughput fell in both admission arms.
+The frame cap remains experimental.
+
 ## Eight-stream holdout
 
 The split pool missed **1 of 32 latency limits** and

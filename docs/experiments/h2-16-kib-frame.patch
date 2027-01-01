@@ -1,0 +1,15 @@
+diff --git a/crates/mesh-transport/src/http2.rs b/crates/mesh-transport/src/http2.rs
+index 5dc119ead..0b55e1dc4 100644
+--- a/crates/mesh-transport/src/http2.rs
++++ b/crates/mesh-transport/src/http2.rs
+@@ -36,0 +37,4 @@ pub const MAX_FRAME_BYTES: u32 = (1 << 24) - 1;
++// Split body delivery at the minimum HTTP/2 frame size without changing
++// application chunk limits, byte windows or the send buffer budget.
++const DIAGNOSTIC_FRAME_BYTES: u32 = 1 << 14;
++
+@@ -1145 +1149 @@ where
+-        .max_frame_size(limits.frame_size())
++        .max_frame_size(limits.frame_size().min(DIAGNOSTIC_FRAME_BYTES))
+@@ -1177 +1181 @@ where
+-        .max_frame_size(limits.frame_size())
++        .max_frame_size(limits.frame_size().min(DIAGNOSTIC_FRAME_BYTES))
