@@ -1,0 +1,138 @@
+diff --git a/crates/mesh-transport/src/http2.rs b/crates/mesh-transport/src/http2.rs
+index 5dc119eadaf5b9283952170ac2568f62a870b2ed..2c334af7993608bd740c2cd38e3234819116ab8b 100644
+--- a/crates/mesh-transport/src/http2.rs
++++ b/crates/mesh-transport/src/http2.rs
+@@ -12,0 +13 @@ use std::{
++    future::Future,
+@@ -27 +28 @@ use tokio::{
+-    time::{Instant, timeout, timeout_at},
++    time::{Instant, Sleep, sleep_until, timeout, timeout_at},
+@@ -1076,21 +1077,36 @@ async fn send_h2_chunk(
+-        let capacity = timeout_at(
+-            deadline,
+-            std::future::poll_fn(|context| {
+-                stream
+-                    .poll_capacity(context)
+-                    .map(|available| match available {
+-                        Some(result) => result.map_err(|error| classify_h2_error(&error)),
+-                        // h2 closes the DATA window before exposing the reset reason.
+-                        None if matches!(
+-                            stream.poll_reset(context),
+-                            Poll::Ready(Ok(h2::Reason::CANCEL))
+-                        ) =>
+-                        {
+-                            Err(Error::Cancelled)
+-                        }
+-                        None => Err(Error::StreamEnded),
+-                    })
+-            }),
+-        )
+-        .await
+-        .map_err(|_| Error::Timeout)??;
++        let mut deadline_sleep = std::pin::pin!(None::<Sleep>);
++        let capacity = std::future::poll_fn(|context| {
++            match stream
++                .poll_capacity(context)
++                .map(|available| match available {
++                    Some(result) => result.map_err(|error| classify_h2_error(&error)),
++                    // h2 closes the DATA window before exposing the reset reason.
++                    None if matches!(
++                        stream.poll_reset(context),
++                        Poll::Ready(Ok(h2::Reason::CANCEL))
++                    ) =>
++                    {
++                        Err(Error::Cancelled)
++                    }
++                    None => Err(Error::StreamEnded),
++                }) {
++                Poll::Ready(result) => Poll::Ready(result),
++                Poll::Pending => {
++                    if deadline_sleep.as_ref().get_ref().is_none() {
++                        deadline_sleep.as_mut().set(Some(sleep_until(deadline)));
++                    }
++                    if deadline_sleep
++                        .as_mut()
++                        .as_pin_mut()
++                        .expect("deadline sleep was initialized")
++                        .poll(context)
++                        .is_ready()
++                    {
++                        Poll::Ready(Err(Error::Timeout))
++                    } else {
++                        Poll::Pending
++                    }
++                }
++            }
++        })
++        .await?;
+diff --git a/crates/mesh-transport/tests/http2_peer.rs b/crates/mesh-transport/tests/http2_peer.rs
+index 64b3e7214f17f6028fada871fe3964ac025b8425..ddaf2918d932df97f078e871999621295001742d 100644
+--- a/crates/mesh-transport/tests/http2_peer.rs
++++ b/crates/mesh-transport/tests/http2_peer.rs
+@@ -808,0 +809,66 @@ async fn dropping_a_partial_request_write_resets_only_that_stream() -> TestResul
++    Ok(())
++}
++
++#[tokio::test]
++async fn stalled_request_write_deadline_resets_only_that_stream() -> TestResult {
++    let pki = Pki::new();
++    let limits = Limits {
++        max_concurrent_streams: 4,
++        stream_window_bytes: 1024,
++        connection_window_bytes: 16 * 1024,
++        max_send_buffer_bytes: 16 * 1024,
++        max_chunk_bytes: 4 * 1024,
++        ..short_limits()
++    };
++    let (client, client_driver, mut server, _, _) = authenticated_pair(&pki, limits).await?;
++    let request = client
++        .open(Request::builder().uri("/partial-deadline").body(())?)
++        .await?;
++    let (mut send, _) = request.split();
++    let pending = server.accept().await?.expect("connection remains open");
++    let (_, stream) = pending.admit();
++    let (_server_send, mut recv) = stream.split();
++    let (mut siblings, server_driver) = drive_siblings(server);
++
++    // A ready flow-control poll wins even when the caller deadline is already
++    // elapsed, matching Tokio Timeout's future-first poll order.
++    send.send_chunk_until(
++        Bytes::from_static(b"ready"),
++        Instant::now() - Duration::from_millis(1),
++    )
++    .await?;
++
++    let error = send
++        .send_chunk_until(
++            Bytes::from(vec![b'x'; limits.max_chunk_bytes]),
++            Instant::now() + Duration::from_millis(200),
++        )
++        .await
++        .expect_err("a stalled flow-controlled write must hit its deadline");
++    assert!(matches!(error, Error::Timeout), "unexpected error: {error}");
++
++    let reset_deadline = Instant::now() + Duration::from_secs(1);
++    loop {
++        match recv.recv_chunk_until(reset_deadline).await {
++            Ok(Some(_)) => {}
++            Ok(None) => panic!("a timed out partial write ended the request cleanly"),
++            Err(Error::Cancelled) => break,
++            Err(error) => return Err(error.into()),
++        }
++    }
++
++    let sibling = client
++        .open(Request::builder().uri("/after-partial-deadline").body(())?)
++        .await?;
++    let (mut sibling_send, mut sibling_recv) = sibling.split();
++    let (_, sibling_stream) = next_sibling(&mut siblings).await?.admit();
++    let (mut sibling_server_send, mut sibling_server_recv) = sibling_stream.split();
++    sibling_send.finish().await?;
++    sibling_server_send.send_response(Response::new(())).await?;
++    sibling_server_send.finish().await?;
++    assert!(sibling_recv.recv_response().await?.status().is_success());
++    assert!(sibling_recv.recv_chunk().await?.is_none());
++    assert!(sibling_server_recv.recv_chunk().await?.is_none());
++
++    server_driver.abort();
++    client_driver.abort();

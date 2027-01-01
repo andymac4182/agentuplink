@@ -235,6 +235,32 @@ The admission counter includes both class and shared stream waiting.
 The probe leaves the full frozen holdout verdict open.
 
 
+
+### Lazy H2 capacity deadline
+
+The [experiment](experiments/lazy-h2-capacity-deadline.patch) creates the
+send deadline timer only when H2 capacity returns `Pending`. Ready capacity
+retains the existing priority over the deadline. The nine socket tests passed,
+including a stalled write that timed out, reset its stream and left a sibling
+usable. Four in-memory queue tests and strict Clippy also passed.
+Apply the patch with `git apply --unidiff-zero` at `6d5fdd80d`.
+
+The [matched screen](evidence/mesh-mixed/lazy-h2-capacity-deadline.json) ran
+32 windows on a physical arm64 Mac with eight CPUs reserved. It compared
+shared and isolated admission independently on each binary with prefetch off,
+eight offered bulk workers, and the same one RPC slot and seven bulk slots.
+Every window validated. Ratios use isolated throughput divided by shared
+throughput from the same binary within each block.
+
+| H2 workload | Prior median ratio | Lazy timer median ratio | Original floor |
+| --- | ---: | ---: | ---: |
+| Bulk upload | 92.6% | 95.2% | 95% |
+| Bulk download | 93.7% | 95.6% | 95% |
+
+The prior binary cleared two of eight floors and the candidate cleared four.
+The timer change stays experimental. The RPC latency limits and full holdout
+remain open.
+
 ## Eight-stream holdout
 
 The split pool missed **1 of 32 latency limits** and
