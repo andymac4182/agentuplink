@@ -4317,6 +4317,45 @@ throughput rose from 25,755 to 28,359 exchanges/s and p99 moved
 from 2.13 to 2.12 ms. The [separate relay-only comparison](#release-promoted-redis-scratch-at-a-drained-pipeline)
 isolates the scratch change from the earlier production changes.
 
+### 64 KiB ready carrier batches
+
+The [experimental patch](experiments/carrier-ready-batches-64k.patch)
+raises the ready-frame batch target from 16 to 64 KiB. It leaves
+the control WebSocket buffer, queue byte bounds, and reader limits
+at their existing values. The write takes only frames already
+queued and returns a barrier, close, or separately charged frame
+to the caller in order. The candidate passed six relay and four
+exit batching tests, including queue accounting and barrier order.
+
+The [16 paired release trials](carrier-ready-batches-64k-samples.csv)
+use `2e0aef37d` as both arms' source and the same fixture executable.
+The [host record](carrier-ready-batches-64k-host.txt) pins the
+patch, binaries and positive instruction-counter preflight.
+Four alternating pairs per workload on physical arm64 macOS
+verified 393,216 exchanges at one worker per server. The one-minute
+load moved from 1.71 to 2.47 over the two-CPU reservation.
+
+| Workload | Instructions/exchange | Switches/exchange | Open heap KiB | Touched stack KiB | Exchanges/s | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 × 16 KiB | 644,603 → 613,581 | 0.774 → 0.792 | 2,095.0 → 2,203.2 | 240 → 240 | 17,251 → 17,538 | 2.05 → 1.79 |
+| 64 × 1 KiB | 179,454 → 178,693 | 0.943 → 0.950 | 2,616.1 → 2,677.9 | 240 → 240 | 28,937 → 28,891 | 2.14 → 2.12 |
+
+Instructions fell in every pair. For large messages, the combined
+median fell by 4.81% while median switches rose by 2.33%. Large
+switches and open heap were higher in every pair. Heap also rose
+in every small-message pair. In the marginal process medians,
+relay instructions fell from 413,037 to 399,593 per large exchange
+and exit instructions from 231,472 to 214,187. Large-message exit
+heap rose from 701 to 798 KiB, and small-message exit heap from
+798 to 858 KiB. The measured control remains the production
+default pending a relay-only comparison.
+
+Build the control and patched releases through MBX with `--locked`
+from the named source, pin the same fixture in both directories,
+and run the standard [paired profiler](../scripts/auth_resource_pair.py).
+To isolate the relay, hold the published exit binary fixed and
+vary only the relay.
+
 ### Checking the fivefold goal
 
 Before building or reserving a runner for the full comparison, verify
