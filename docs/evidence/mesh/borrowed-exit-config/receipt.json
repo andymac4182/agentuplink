@@ -27,6 +27,17 @@
     "tokio_workers_per_server": 1,
     "websockets": "16.1.1"
   },
+  "large_repeat": {
+    "candidate_first_in_odd_pairs": true,
+    "completed_at": "2027-01-01T16:02:19Z",
+    "namespace_cleanup_confirmations": 8,
+    "one_minute_load_end": 4.13,
+    "one_minute_load_start": 3.84,
+    "same_binary_hashes": true,
+    "samples_sha256": "247da1d8b579c7fa01bfa25db38f0c1424a642bde7472e67fbafcde8e40d9a9c",
+    "started_at": "2027-01-01T16:00:24Z",
+    "verified_exchanges": 131072
+  },
   "namespace_cleanup_confirmations": 16,
   "pairs_per_profile": 4,
   "profiles": [

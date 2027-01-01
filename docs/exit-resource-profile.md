@@ -5642,7 +5642,9 @@ pins both binaries and the positive instruction-counter check.
 The [paired checker](evidence/mesh/borrowed-redis-script-inputs/summary.txt)
 shows median instruction changes below 0.15% in either direction and
 unchanged touched stack. The cleanup removes copies of script inputs.
-The measured resource targets remain open.
+The measured resource targets remain open. All 24 jobs in the [hosted
+workflow at the published revision](https://github.com/andymac4182/agentuplink/actions/runs/53156126245/attempts/2)
+passed, including the macOS M1 and Redis Cluster retry.
 
 ### Borrow the exit configuration through session setup
 
@@ -5666,11 +5668,15 @@ and binary pins and positive instruction-counter check.
 
 Combined open heap decreased in all eight pairs. Median exit ready heap
 fell by 13,120 bytes on both workloads. Large-message throughput decreased
-in all four pairs. The larger two throughput losses, about 11% each,
-occurred when the candidate ran first. Repeat that profile with the pinned
-binaries to determine whether the difference persists. The
-[paired checker](evidence/mesh/borrowed-exit-config/summary.txt) shows the
-resource comparisons. The fivefold goal remains open.
+in all four initial pairs. The larger two throughput losses, about 11%
+each, occurred when the candidate ran first. The [large-only repeat](evidence/mesh/borrowed-exit-config/large-repeat-paired.csv)
+verified 131,072 further exchanges with the same binaries and alternating
+order. Median throughput was 16,963 → 16,928 exchanges/s and p99 was
+1.993 → 1.982 ms. Both candidate-first pairs were faster and both
+control-first pairs were slower. The repeat did not reproduce the initial
+median throughput loss. See the [initial comparison](evidence/mesh/borrowed-exit-config/summary.txt)
+and [repeat comparison](evidence/mesh/borrowed-exit-config/large-repeat-summary.txt)
+for the other resource metrics. The fivefold goal remains open.
 
 ### Checking the fivefold goal
 

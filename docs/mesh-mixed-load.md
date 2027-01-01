@@ -326,6 +326,33 @@ Formatting, strict Clippy, ten in-memory tests and nine H2 socket tests passed.
 Both builds cleared one of eight floors. The patch remains experimental,
 and the frozen holdout stays open.
 
+### Unpaused H2 terminal phases
+
+The [terminal phase diagnostic](experiments/h2-terminal-phases.patch)
+extends the existing opt-in benchmark output. It measures the final
+chunk's verification, clean body EOF, and dropping the exchange at the
+existing permit return point. Apply with `git apply --unidiff-zero` at
+`0298dfd9d`.
+
+The [24-window probe](evidence/mesh-mixed/h2-terminal-phases.json) alternated
+diagnostics on and off for the same two admission arms and verified
+1,847,286 in-window operations. Each row below is the median of three
+per-window means, in microseconds. Uploads have an empty response body
+for this workload. The empty drain includes time before the wire EOF.
+
+| Profile and arm | Final chunk verification | Verified to body EOF | Empty drain to body EOF | EOF to drop start | Drop |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Upload shared | — | — | 229.15 | 0.06 | 1.78 |
+| Upload isolated | — | — | 206.60 | 0.06 | 1.81 |
+| Download shared | 7.05 | 9.95 | — | 0.06 | 1.97 |
+| Download isolated | 7.05 | 8.29 | — | 0.06 | 2.35 |
+
+The isolated download spans about 18 µs from the last payload chunk
+through exchange teardown. That span includes time before the client
+observes body EOF. An earlier release can reclaim only the part after
+both wire directions have ended. For the upload, teardown is about 2 µs.
+The probe leaves the frozen holdout open.
+
 ## Eight-stream holdout
 
 The split pool missed **1 of 32 latency limits** and

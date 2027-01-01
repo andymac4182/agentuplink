@@ -1,0 +1,531 @@
+{
+  "binary_sha256": "319ae1933fa1ec38cc5a68672c7ab89d5e45baf71193eec0ec1a9ef703e71d6b",
+  "completed_at": "2027-01-01T16:00:20Z",
+  "frozen_policy_sha256": "77c66769c99bb97a83f8ccce9646ea39f0835c025c18251b4176d856aa4fc1e0",
+  "host": {
+    "load_1m_end": 4.09,
+    "load_1m_start": 1.77,
+    "mbx_reserved_cpus": 8
+  },
+  "in_window_verified_bulk_operations": 1847286,
+  "measurements": [
+    {
+      "arms": {
+        "isolated": {
+          "bytes_per_second": 641155072.0,
+          "mean_submit_to_open_us": 61.92501379768505,
+          "verified_operations_in_window": 78266
+        },
+        "isolated-diagnostic": {
+          "bytes_per_second": 599162880.0,
+          "mean_head_upload_finish_us": 158.20299628151145,
+          "mean_response_drain_verify_us": 209.4222396647892,
+          "mean_submit_to_open_us": 67.51238639470662,
+          "terminal_spans": {
+            "clean_data_eof_to_drop_start": {
+              "max_ns": 14500,
+              "samples": 73148,
+              "sum_ns": 4733320
+            },
+            "empty_drain_to_clean_data_eof": {
+              "max_ns": 5042500,
+              "samples": 73148,
+              "sum_ns": 15316531714
+            },
+            "exchange_drop": {
+              "max_ns": 91208,
+              "samples": 73148,
+              "sum_ns": 138945252
+            },
+            "last_data_return_to_verified": {
+              "max_ns": 0,
+              "samples": 0,
+              "sum_ns": 0
+            },
+            "verified_to_clean_data_eof": {
+              "max_ns": 0,
+              "samples": 0,
+              "sum_ns": 0
+            }
+          },
+          "verified_operations_in_window": 73140
+        },
+        "shared": {
+          "bytes_per_second": 659185664.0,
+          "mean_submit_to_open_us": 4.488308555452004,
+          "verified_operations_in_window": 80467
+        },
+        "shared-diagnostic": {
+          "bytes_per_second": 644038656.0,
+          "mean_head_upload_finish_us": 170.98580807875257,
+          "mean_response_drain_verify_us": 229.17856786559153,
+          "mean_submit_to_open_us": 4.614506931549361,
+          "terminal_spans": {
+            "clean_data_eof_to_drop_start": {
+              "max_ns": 25042,
+              "samples": 78626,
+              "sum_ns": 5154424
+            },
+            "empty_drain_to_clean_data_eof": {
+              "max_ns": 994791,
+              "samples": 78626,
+              "sum_ns": 18016922024
+            },
+            "exchange_drop": {
+              "max_ns": 101500,
+              "samples": 78626,
+              "sum_ns": 140152604
+            },
+            "last_data_return_to_verified": {
+              "max_ns": 0,
+              "samples": 0,
+              "sum_ns": 0
+            },
+            "verified_to_clean_data_eof": {
+              "max_ns": 0,
+              "samples": 0,
+              "sum_ns": 0
+            }
+          },
+          "verified_operations_in_window": 78618
+        }
+      },
+      "mode": "h2",
+      "profile": "bulk-up",
+      "repeat": 1
+    },
+    {
+      "arms": {
+        "isolated": {
+          "bytes_per_second": 610566144.0,
+          "mean_submit_to_open_us": 63.6343495707003,
+          "verified_operations_in_window": 74532
+        },
+        "isolated-diagnostic": {
+          "bytes_per_second": 608387072.0,
+          "mean_head_upload_finish_us": 161.09151608907558,
+          "mean_response_drain_verify_us": 202.80198984839916,
+          "mean_submit_to_open_us": 64.14066495678165,
+          "terminal_spans": {
+            "clean_data_eof_to_drop_start": {
+              "max_ns": 15542,
+              "samples": 74274,
+              "sum_ns": 4572779
+            },
+            "empty_drain_to_clean_data_eof": {
+              "max_ns": 0,
+              "samples": 0,
+              "sum_ns": 0
+            },
+            "exchange_drop": {
+              "max_ns": 84083,
+              "samples": 74274,
+              "sum_ns": 174447444
+            },
+            "last_data_return_to_verified": {
+              "max_ns": 56000,
+              "samples": 74274,
+              "sum_ns": 523777418
+            },
+            "verified_to_clean_data_eof": {
+              "max_ns": 218875,
+              "samples": 74274,
+              "sum_ns": 615382713
+            }
+          },
+          "verified_operations_in_window": 74266
+        },
+        "shared": {
+          "bytes_per_second": 651878400.0,
+          "mean_submit_to_open_us": 5.006236495231394,
+          "verified_operations_in_window": 79575
+        },
+        "shared-diagnostic": {
+          "bytes_per_second": 661094400.0,
+          "mean_head_upload_finish_us": 172.96490397482282,
+          "mean_response_drain_verify_us": 216.32956232343759,
+          "mean_submit_to_open_us": 4.7576469494969515,
+          "terminal_spans": {
+            "clean_data_eof_to_drop_start": {
+              "max_ns": 14084,
+              "samples": 80708,
+              "sum_ns": 4863230
+            },
+            "empty_drain_to_clean_data_eof": {
+              "max_ns": 0,
+              "samples": 0,
+              "sum_ns": 0
+            },
+            "exchange_drop": {
+              "max_ns": 69958,
+              "samples": 80708,
+              "sum_ns": 160714553
+            },
+            "last_data_return_to_verified": {
+              "max_ns": 48791,
+              "samples": 80708,
+              "sum_ns": 569830903
+            },
+            "verified_to_clean_data_eof": {
+              "max_ns": 282584,
+              "samples": 80708,
+              "sum_ns": 800155821
+            }
+          },
+          "verified_operations_in_window": 80700
+        }
+      },
+      "mode": "h2",
+      "profile": "bulk-down",
+      "repeat": 1
+    },
+    {
+      "arms": {
+        "isolated": {
+          "bytes_per_second": 611491840.0,
+          "mean_submit_to_open_us": 66.09779677976773,
+          "verified_operations_in_window": 74645
+        },
+        "isolated-diagnostic": {
+          "bytes_per_second": 609026048.0,
+          "mean_head_upload_finish_us": 155.8840298983215,
+          "mean_response_drain_verify_us": 206.6275195690768,
+          "mean_submit_to_open_us": 65.74936371583817,
+          "terminal_spans": {
+            "clean_data_eof_to_drop_start": {
+              "max_ns": 14750,
+              "samples": 74352,
+              "sum_ns": 4647917
+            },
+            "empty_drain_to_clean_data_eof": {
+              "max_ns": 983584,
+              "samples": 74352,
+              "sum_ns": 15360946935
+            },
+            "exchange_drop": {
+              "max_ns": 66583,
+              "samples": 74352,
+              "sum_ns": 127868533
+            },
+            "last_data_return_to_verified": {
+              "max_ns": 0,
+              "samples": 0,
+              "sum_ns": 0
+            },
+            "verified_to_clean_data_eof": {
+              "max_ns": 0,
+              "samples": 0,
+              "sum_ns": 0
+            }
+          },
+          "verified_operations_in_window": 74344
+        },
+        "shared": {
+          "bytes_per_second": 634667008.0,
+          "mean_submit_to_open_us": 4.973898118272631,
+          "verified_operations_in_window": 77474
+        },
+        "shared-diagnostic": {
+          "bytes_per_second": 638541824.0,
+          "mean_head_upload_finish_us": 172.79082364184467,
+          "mean_response_drain_verify_us": 230.5628926560195,
+          "mean_submit_to_open_us": 4.874411468154705,
+          "terminal_spans": {
+            "clean_data_eof_to_drop_start": {
+              "max_ns": 33625,
+              "samples": 77955,
+              "sum_ns": 4974799
+            },
+            "empty_drain_to_clean_data_eof": {
+              "max_ns": 4215417,
+              "samples": 77955,
+              "sum_ns": 17971176841
+            },
+            "exchange_drop": {
+              "max_ns": 140500,
+              "samples": 77955,
+              "sum_ns": 142170046
+            },
+            "last_data_return_to_verified": {
+              "max_ns": 0,
+              "samples": 0,
+              "sum_ns": 0
+            },
+            "verified_to_clean_data_eof": {
+              "max_ns": 0,
+              "samples": 0,
+              "sum_ns": 0
+            }
+          },
+          "verified_operations_in_window": 77947
+        }
+      },
+      "mode": "h2",
+      "profile": "bulk-up",
+      "repeat": 2
+    },
+    {
+      "arms": {
+        "isolated": {
+          "bytes_per_second": 611295232.0,
+          "mean_submit_to_open_us": 63.48190274558147,
+          "verified_operations_in_window": 74621
+        },
+        "isolated-diagnostic": {
+          "bytes_per_second": 608370688.0,
+          "mean_head_upload_finish_us": 160.6458066970056,
+          "mean_response_drain_verify_us": 203.12773689950453,
+          "mean_submit_to_open_us": 64.25157364821199,
+          "terminal_spans": {
+            "clean_data_eof_to_drop_start": {
+              "max_ns": 13958,
+              "samples": 74272,
+              "sum_ns": 4498681
+            },
+            "empty_drain_to_clean_data_eof": {
+              "max_ns": 0,
+              "samples": 0,
+              "sum_ns": 0
+            },
+            "exchange_drop": {
+              "max_ns": 93500,
+              "samples": 74272,
+              "sum_ns": 176038382
+            },
+            "last_data_return_to_verified": {
+              "max_ns": 53916,
+              "samples": 74272,
+              "sum_ns": 522880956
+            },
+            "verified_to_clean_data_eof": {
+              "max_ns": 657500,
+              "samples": 74272,
+              "sum_ns": 624680521
+            }
+          },
+          "verified_operations_in_window": 74264
+        },
+        "shared": {
+          "bytes_per_second": 662544384.0,
+          "mean_submit_to_open_us": 4.895739803424615,
+          "verified_operations_in_window": 80877
+        },
+        "shared-diagnostic": {
+          "bytes_per_second": 662282240.0,
+          "mean_head_upload_finish_us": 172.63514311157286,
+          "mean_response_drain_verify_us": 216.09168996821393,
+          "mean_submit_to_open_us": 4.733027197506586,
+          "terminal_spans": {
+            "clean_data_eof_to_drop_start": {
+              "max_ns": 15750,
+              "samples": 80853,
+              "sum_ns": 4915540
+            },
+            "empty_drain_to_clean_data_eof": {
+              "max_ns": 0,
+              "samples": 0,
+              "sum_ns": 0
+            },
+            "exchange_drop": {
+              "max_ns": 90042,
+              "samples": 80853,
+              "sum_ns": 151204187
+            },
+            "last_data_return_to_verified": {
+              "max_ns": 67875,
+              "samples": 80853,
+              "sum_ns": 569251159
+            },
+            "verified_to_clean_data_eof": {
+              "max_ns": 282208,
+              "samples": 80853,
+              "sum_ns": 832293689
+            }
+          },
+          "verified_operations_in_window": 80845
+        }
+      },
+      "mode": "h2",
+      "profile": "bulk-down",
+      "repeat": 2
+    },
+    {
+      "arms": {
+        "isolated": {
+          "bytes_per_second": 607903744.0,
+          "mean_submit_to_open_us": 66.36757410227044,
+          "verified_operations_in_window": 74207
+        },
+        "isolated-diagnostic": {
+          "bytes_per_second": 609107968.0,
+          "mean_head_upload_finish_us": 155.69924664479169,
+          "mean_response_drain_verify_us": 206.4576762728275,
+          "mean_submit_to_open_us": 65.94692849842662,
+          "terminal_spans": {
+            "clean_data_eof_to_drop_start": {
+              "max_ns": 12708,
+              "samples": 74362,
+              "sum_ns": 4755444
+            },
+            "empty_drain_to_clean_data_eof": {
+              "max_ns": 1039708,
+              "samples": 74362,
+              "sum_ns": 15350332251
+            },
+            "exchange_drop": {
+              "max_ns": 86750,
+              "samples": 74362,
+              "sum_ns": 134472962
+            },
+            "last_data_return_to_verified": {
+              "max_ns": 0,
+              "samples": 0,
+              "sum_ns": 0
+            },
+            "verified_to_clean_data_eof": {
+              "max_ns": 0,
+              "samples": 0,
+              "sum_ns": 0
+            }
+          },
+          "verified_operations_in_window": 74354
+        },
+        "shared": {
+          "bytes_per_second": 652271616.0,
+          "mean_submit_to_open_us": 4.631941492634779,
+          "verified_operations_in_window": 79623
+        },
+        "shared-diagnostic": {
+          "bytes_per_second": 654327808.0,
+          "mean_head_upload_finish_us": 168.33934205453042,
+          "mean_response_drain_verify_us": 225.5554305600761,
+          "mean_submit_to_open_us": 4.565676873388247,
+          "terminal_spans": {
+            "clean_data_eof_to_drop_start": {
+              "max_ns": 22291,
+              "samples": 79882,
+              "sum_ns": 5130003
+            },
+            "empty_drain_to_clean_data_eof": {
+              "max_ns": 1015042,
+              "samples": 79882,
+              "sum_ns": 18015373200
+            },
+            "exchange_drop": {
+              "max_ns": 74583,
+              "samples": 79882,
+              "sum_ns": 136523088
+            },
+            "last_data_return_to_verified": {
+              "max_ns": 0,
+              "samples": 0,
+              "sum_ns": 0
+            },
+            "verified_to_clean_data_eof": {
+              "max_ns": 0,
+              "samples": 0,
+              "sum_ns": 0
+            }
+          },
+          "verified_operations_in_window": 79874
+        }
+      },
+      "mode": "h2",
+      "profile": "bulk-up",
+      "repeat": 3
+    },
+    {
+      "arms": {
+        "isolated": {
+          "bytes_per_second": 602382336.0,
+          "mean_submit_to_open_us": 64.50552383024436,
+          "verified_operations_in_window": 73533
+        },
+        "isolated-diagnostic": {
+          "bytes_per_second": 603308032.0,
+          "mean_head_upload_finish_us": 162.56518133434707,
+          "mean_response_drain_verify_us": 204.71106495234474,
+          "mean_submit_to_open_us": 64.44466649469139,
+          "terminal_spans": {
+            "clean_data_eof_to_drop_start": {
+              "max_ns": 15375,
+              "samples": 73654,
+              "sum_ns": 4414926
+            },
+            "empty_drain_to_clean_data_eof": {
+              "max_ns": 0,
+              "samples": 0,
+              "sum_ns": 0
+            },
+            "exchange_drop": {
+              "max_ns": 80458,
+              "samples": 73654,
+              "sum_ns": 166782234
+            },
+            "last_data_return_to_verified": {
+              "max_ns": 80042,
+              "samples": 73654,
+              "sum_ns": 521639367
+            },
+            "verified_to_clean_data_eof": {
+              "max_ns": 237834,
+              "samples": 73654,
+              "sum_ns": 588237314
+            }
+          },
+          "verified_operations_in_window": 73646
+        },
+        "shared": {
+          "bytes_per_second": 639049728.0,
+          "mean_submit_to_open_us": 5.129893382211569,
+          "verified_operations_in_window": 78009
+        },
+        "shared-diagnostic": {
+          "bytes_per_second": 650928128.0,
+          "mean_head_upload_finish_us": 175.3965504171543,
+          "mean_response_drain_verify_us": 219.7948823159299,
+          "mean_submit_to_open_us": 5.054171102470208,
+          "terminal_spans": {
+            "clean_data_eof_to_drop_start": {
+              "max_ns": 15166,
+              "samples": 79467,
+              "sum_ns": 4821893
+            },
+            "empty_drain_to_clean_data_eof": {
+              "max_ns": 0,
+              "samples": 0,
+              "sum_ns": 0
+            },
+            "exchange_drop": {
+              "max_ns": 82750,
+              "samples": 79467,
+              "sum_ns": 156396766
+            },
+            "last_data_return_to_verified": {
+              "max_ns": 39709,
+              "samples": 79467,
+              "sum_ns": 560263053
+            },
+            "verified_to_clean_data_eof": {
+              "max_ns": 520250,
+              "samples": 79467,
+              "sum_ns": 791030101
+            }
+          },
+          "verified_operations_in_window": 79459
+        }
+      },
+      "mode": "h2",
+      "profile": "bulk-down",
+      "repeat": 3
+    }
+  ],
+  "patch_sha256": "58c868b4c104463a529d90fa1184cf1df9c8ba85a0aaf8d1ba2ee569abd481eb",
+  "purpose": "diagnostic unpaused H2 terminal phases",
+  "raw_log_sha256": "07db4215e28670ec62c22346478cbf7c128692240eb8afd2d6fa10dc4b5cd2ce",
+  "runner_revision": "9c533d687213f5ea817713c7e5f4b2e451b6960a",
+  "schema_version": 1,
+  "source_revision": "9c533d687213f5ea817713c7e5f4b2e451b6960a",
+  "started_at": "2027-01-01T15:58:40Z",
+  "windows": 24
+}

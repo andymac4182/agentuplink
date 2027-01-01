@@ -1,0 +1,145 @@
+diff --git a/crates/tunnel-transport/examples/mesh_bench/load.rs b/crates/tunnel-transport/examples/mesh_bench/load.rs
+index 84f47dff4..c1811048f 100644
+--- a/crates/tunnel-transport/examples/mesh_bench/load.rs
++++ b/crates/tunnel-transport/examples/mesh_bench/load.rs
+@@ -285,2 +285,2 @@ struct Outcome {
+-/// measurement window. Durations are sums, so reporting stays bounded by one
+-/// fixed-size record per load rather than retaining per-operation samples.
++/// measurement window. Durations use fixed-size sums and maxima rather than
++/// retaining per-operation samples.
+@@ -293,0 +294,25 @@ struct PostOpenTotals {
++    clean_data_eof_with_data_count: u64,
++    clean_data_eof_empty_count: u64,
++    last_data_return_to_verified: PhaseSpan,
++    verified_to_clean_data_eof: PhaseSpan,
++    empty_drain_to_clean_data_eof: PhaseSpan,
++    clean_data_eof_to_drop_start: PhaseSpan,
++    exchange_drop: PhaseSpan,
++}
++
++#[derive(Default)]
++struct PhaseSpan {
++    total_ns: u128,
++    max_ns: u128,
++}
++
++impl PhaseSpan {
++    fn record(&mut self, duration_ns: u128) {
++        self.total_ns = self.total_ns.saturating_add(duration_ns);
++        self.max_ns = self.max_ns.max(duration_ns);
++    }
++
++    fn merge(&mut self, other: Self) {
++        self.total_ns = self.total_ns.saturating_add(other.total_ns);
++        self.max_ns = self.max_ns.max(other.max_ns);
++    }
+@@ -314,0 +340,15 @@ impl PostOpenTotals {
++        if sample.clean_data_eof_had_data {
++            self.clean_data_eof_with_data_count =
++                self.clean_data_eof_with_data_count.saturating_add(1);
++            self.last_data_return_to_verified
++                .record(sample.last_data_return_to_verified_ns);
++            self.verified_to_clean_data_eof
++                .record(sample.verified_to_clean_data_eof_ns);
++        } else {
++            self.clean_data_eof_empty_count = self.clean_data_eof_empty_count.saturating_add(1);
++            self.empty_drain_to_clean_data_eof
++                .record(sample.empty_drain_to_clean_data_eof_ns);
++        }
++        self.clean_data_eof_to_drop_start
++            .record(sample.clean_data_eof_to_drop_start_ns);
++        self.exchange_drop.record(sample.exchange_drop_ns);
+@@ -330,0 +371,15 @@ impl PostOpenTotals {
++        self.clean_data_eof_with_data_count = self
++            .clean_data_eof_with_data_count
++            .saturating_add(other.clean_data_eof_with_data_count);
++        self.clean_data_eof_empty_count = self
++            .clean_data_eof_empty_count
++            .saturating_add(other.clean_data_eof_empty_count);
++        self.last_data_return_to_verified
++            .merge(other.last_data_return_to_verified);
++        self.verified_to_clean_data_eof
++            .merge(other.verified_to_clean_data_eof);
++        self.empty_drain_to_clean_data_eof
++            .merge(other.empty_drain_to_clean_data_eof);
++        self.clean_data_eof_to_drop_start
++            .merge(other.clean_data_eof_to_drop_start);
++        self.exchange_drop.merge(other.exchange_drop);
+@@ -338,0 +394,6 @@ struct PostOpenSample {
++    clean_data_eof_had_data: bool,
++    last_data_return_to_verified_ns: u128,
++    verified_to_clean_data_eof_ns: u128,
++    empty_drain_to_clean_data_eof_ns: u128,
++    clean_data_eof_to_drop_start_ns: u128,
++    exchange_drop_ns: u128,
+@@ -470 +531,11 @@ impl Outcome {
+-                 \"response_drain_verify_total_ns\":{}}}",
++                 \"response_drain_verify_total_ns\":{},\
++                 \"clean_data_eof_with_data_count\":{},\"clean_data_eof_empty_count\":{},\
++                 \"last_data_return_to_verified_total_ns\":{},\
++                 \"last_data_return_to_verified_max_ns\":{},\
++                 \"verified_to_clean_data_eof_total_ns\":{},\
++                 \"verified_to_clean_data_eof_max_ns\":{},\
++                 \"empty_drain_to_clean_data_eof_total_ns\":{},\
++                 \"empty_drain_to_clean_data_eof_max_ns\":{},\
++                 \"clean_data_eof_to_drop_start_total_ns\":{},\
++                 \"clean_data_eof_to_drop_start_max_ns\":{},\
++                 \"exchange_drop_total_ns\":{},\"exchange_drop_max_ns\":{}}}",
+@@ -480,0 +552,12 @@ impl Outcome {
++                phases.clean_data_eof_with_data_count,
++                phases.clean_data_eof_empty_count,
++                phases.last_data_return_to_verified.total_ns,
++                phases.last_data_return_to_verified.max_ns,
++                phases.verified_to_clean_data_eof.total_ns,
++                phases.verified_to_clean_data_eof.max_ns,
++                phases.empty_drain_to_clean_data_eof.total_ns,
++                phases.empty_drain_to_clean_data_eof.max_ns,
++                phases.clean_data_eof_to_drop_start.total_ns,
++                phases.clean_data_eof_to_drop_start.max_ns,
++                phases.exchange_drop.total_ns,
++                phases.exchange_drop.max_ns,
+@@ -855,2 +938,3 @@ async fn call<const VERIFY_PAYLOAD: bool>(
+-/// Run the existing exchange sequence, optionally timing its three post-open
+-/// spans. With no timestamp, this path performs no diagnostic clock reads.
++/// Run the existing exchange sequence, optionally timing its post-open and
++/// terminal spans. With no timestamp, this path performs no diagnostic clock
++/// reads.
+@@ -893 +977,21 @@ async fn exchange_body<const VERIFY_PAYLOAD: bool>(
+-    while let Some(part) = exchange.receive.receive().await? {
++    let mut last_verified_at = None;
++    let mut clean_data_eof_at = None;
++    loop {
++        // Errors, including resets and timeouts, return through `?`; only the
++        // receiver's clean body EOF is counted in these terminal spans.
++        let Some(part) = exchange.receive.receive().await? else {
++            if let Some(sample) = sample.as_mut() {
++                let eof_at = Instant::now();
++                sample.clean_data_eof_had_data = last_verified_at.is_some();
++                if let Some(verified_at) = last_verified_at {
++                    sample.verified_to_clean_data_eof_ns =
++                        eof_at.duration_since(verified_at).as_nanos();
++                } else if let Some(drain_started) = drain_started {
++                    sample.empty_drain_to_clean_data_eof_ns =
++                        eof_at.duration_since(drain_started).as_nanos();
++                }
++                clean_data_eof_at = Some(eof_at);
++            }
++            break;
++        };
++        let data_returned_at = sample.as_ref().map(|_| Instant::now());
+@@ -897,0 +1002,6 @@ async fn exchange_body<const VERIFY_PAYLOAD: bool>(
++        if let (Some(data_returned_at), Some(sample)) = (data_returned_at, sample.as_mut()) {
++            let verified_at = Instant::now();
++            sample.last_data_return_to_verified_ns =
++                verified_at.duration_since(data_returned_at).as_nanos();
++            last_verified_at = Some(verified_at);
++        }
+@@ -902,0 +1013,8 @@ async fn exchange_body<const VERIFY_PAYLOAD: bool>(
++    if let (Some(clean_data_eof_at), Some(sample)) = (clean_data_eof_at, sample.as_mut()) {
++        let drop_started = Instant::now();
++        drop(exchange);
++        let drop_finished = Instant::now();
++        sample.clean_data_eof_to_drop_start_ns =
++            drop_started.duration_since(clean_data_eof_at).as_nanos();
++        sample.exchange_drop_ns = drop_finished.duration_since(drop_started).as_nanos();
++    }
