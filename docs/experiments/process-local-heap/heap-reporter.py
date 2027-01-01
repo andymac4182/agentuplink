@@ -55,24 +55,24 @@ class ReportChannel:
 
 
 def launch(command, library, spawn=subprocess.Popen, **kwargs):
-    env = dict(kwargs.pop("env", None) or os.environ)
+    source_env = kwargs.pop("env", None)
+    env = dict(os.environ if source_env is None else source_env)
     library = str(Path(library).resolve(strict=True))
     if env.get("DYLD_INSERT_LIBRARIES"):
         raise RuntimeError("the owned child already has a library injection setting")
-    with ExitStack() as cleanup:
+    with ExitStack() as child_ends, ExitStack() as parent_ends:
         request_reader, request_writer = os.pipe()
-        cleanup.callback(close, request_reader)
+        child_ends.callback(close, request_reader)
+        parent_ends.callback(close, request_writer)
         response_reader, response_writer = os.pipe()
-        cleanup.callback(close, response_writer)
-        with ExitStack() as pipes:
-            pipes.callback(close, request_writer)
-            pipes.callback(close, response_reader)
-            env.update(
-                DYLD_INSERT_LIBRARIES=library,
-                AGENTUPLINK_HEAP_PROBE_REQUEST_FD=str(request_reader),
-                AGENTUPLINK_HEAP_PROBE_RESPONSE_FD=str(response_writer),
-            )
-            inherited = (*kwargs.pop("pass_fds", ()), request_reader, response_writer)
-            process = spawn(command, env=env, pass_fds=inherited, **kwargs)
-            pipes.pop_all()
+        child_ends.callback(close, response_writer)
+        parent_ends.callback(close, response_reader)
+        env.update(
+            DYLD_INSERT_LIBRARIES=library,
+            AGENTUPLINK_HEAP_PROBE_REQUEST_FD=str(request_reader),
+            AGENTUPLINK_HEAP_PROBE_RESPONSE_FD=str(response_writer),
+        )
+        inherited = (*kwargs.pop("pass_fds", ()), request_reader, response_writer)
+        process = spawn(command, env=env, pass_fds=inherited, **kwargs)
+        parent_ends.pop_all()
     return process, ReportChannel(request_writer, response_reader)

@@ -1,14 +1,19 @@
 """Check aggregate live heap against known, live synthetic allocations."""
+from argparse import ArgumentParser
 from contextlib import closing
 import json
 from pathlib import Path
 import runpy
 import subprocess
 
+parser = ArgumentParser(description=__doc__)
+parser.add_argument("binary", type=Path)
+parser.add_argument("library", type=Path)
+args = parser.parse_args()
 directory = Path(__file__).resolve().parent
 probe = runpy.run_path(str(directory / "heap-reporter.py"))
 process, reporter = probe["launch"](
-    [directory / "known-allocations"], directory / "zone-reporter.dylib",
+    [args.binary.resolve(strict=True)], args.library,
     stdin=subprocess.PIPE, stdout=subprocess.PIPE,
 )
 with process, closing(reporter):

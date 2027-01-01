@@ -1,0 +1,11 @@
+Fri Jan  1 19:51:56 UTC 2027
+1b1c6975bbc033f16440bd6552bf8f170c7e2607
+fb2fc37fbfa0dfc06ee04a564ad1cbd61d3a9b5d
+arm64
+27.0
+OpenSSL 3.6.4 25 Aug 2026 (Library: OpenSSL 3.6.4 25 Aug 2026)
+Redis server v=8.10.3 sha=00000000:1 malloc=libc bits=64 build=8322dd68b29d6d09
+ad656fc02f6c1112e8bd76e0e050a8dcb83c85bc829a6441e68bb8eb3a0ac285  zone-reporter.dylib
+1000e4dbd759314b32d0e5af9e938c6d88e799b973316e992faf6042253efe0b  heap-reporter.py
+bc4bc5b37d8ab615a2434c56a36b5b514025392af022bff64ec3c8a764e3d027  compare-auth-heap.py
+Fri Jan  1 19:53:30 UTC 2027

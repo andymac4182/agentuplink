@@ -6642,3 +6642,35 @@ mbx reserve --cpus 2 -- python3 -IB "$probe_src/compare-auth-heap.py" \
   "$PWD" "$probe_dir/zone-reporter.dylib" PINNED_CONTROL PINNED_CANDIDATE \
   --pairs 1 --rounds 16 --enable-tls-helper
 ```
+
+#### Matched instrumented heap against the clean release
+
+The same process-local reporter then ran four alternating pairs in each
+workload on the physical arm64 Mac. The clean binaries were
+`1b1c6975b`, and the published production binaries were `fb2fc37fb`.
+The two arms used identical MCP fixture binaries, one Tokio worker per
+process, and 512 rounds per stream. All 393,216 exchanges verified and
+no warm-up queue rechecks were needed.
+
+| Workload | Phase | Clean live bytes | Published live bytes | Reduction |
+| --- | --- | ---: | ---: | ---: |
+| 32 × 16 KiB | Ready | 2,077,888 | 1,328,432 | 1.56× |
+| 32 × 16 KiB | Open | 6,031,712 | 2,041,552 | 2.95× |
+| 32 × 16 KiB | Closed | 2,383,568 | 1,639,808 | 1.45× |
+| 64 × 1 KiB | Ready | 2,077,952 | 1,328,432 | 1.56× |
+| 64 × 1 KiB | Open | 6,137,104 | 2,562,048 | 2.40× |
+| 64 × 1 KiB | Closed | 2,371,888 | 1,616,576 | 1.47× |
+
+The published release was lower in all four pairs for each phase and
+workload. Its open medians were within 0.25% of the earlier external
+heap measurements on this host. That comparison uses separate runs.
+The instrumented reporter does not satisfy the official memory gate.
+[Paired samples](evidence/mesh/process-local-heap/published-paired.jsonl)
+[Summary](evidence/mesh/process-local-heap/published-summary.csv)
+[Host and driver pins](evidence/mesh/process-local-heap/published-host.txt)
+[Release executable pins](evidence/mesh/current-production-resource/host.txt)
+
+Run the same driver with `--pairs 4 --rounds 512` and leave the helper
+option off to reproduce this comparison. For the synthetic control,
+build `known-allocations.c` and pass its executable along with the
+reporter dylib to [calibrate.py](experiments/process-local-heap/calibrate.py).
