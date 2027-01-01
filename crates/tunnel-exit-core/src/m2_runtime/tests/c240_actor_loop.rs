@@ -1588,6 +1588,21 @@ async fn c240_actor_quota_under_real_fences_closes_all_three_sockets() {
         .expect("frozen actor quota proof");
 }
 
+#[tokio::test]
+async fn recovery_placeholder_does_not_count_as_a_socket_close() {
+    let probe = Arc::new(Probe::default());
+    let closed = PROBE
+        .scope(
+            Arc::clone(&probe),
+            close_carrier(recovery_placeholder(BTreeMap::new())),
+        )
+        .await;
+    assert!(closed.local_closed);
+    let evidence = probe.evidence.borrow();
+    assert!(evidence.task_joins.is_empty());
+    assert!(evidence.carrier_closes.is_empty());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn c240_actor_without_crossing_stays_live_and_rejects_quota_oracle() {
     quota_case(false, false)
