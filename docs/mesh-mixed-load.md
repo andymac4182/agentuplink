@@ -437,6 +437,10 @@ and byte charge. The initial attempt stopped on a server bind collision
 after 18 windows. The [runner fix](https://github.com/andymac4182/agentuplink/commit/4affc756dcc0972c9580b18ffded3b88fce1f24b)
 allows a fresh port only for that pre-client startup failure. The rerun
 completed without a bind retry, and the 18 partial windows are excluded.
+[Hosted CI](https://github.com/andymac4182/agentuplink/actions/runs/53179599762/attempts/2)
+passed all 24 jobs on the runner fix at `4affc756d`. The second attempt
+completed the three macOS jobs canceled before their first steps in the
+initial attempt.
 
 | H2 profile | Mean held slots, isolated / shared | Reservation wait µs, isolated / shared | Dispatch through open return µs, isolated / shared | Isolated/shared with diagnostic | Isolated/shared without diagnostic |
 | --- | ---: | ---: | ---: | ---: | ---: |
