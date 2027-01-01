@@ -670,6 +670,13 @@ def _peer_measure_errors(row: dict[str, Any], *, mode: str, profile: str, side: 
             errors.append(f"{label}.{name}: measured duration differs from the phase")
         if verified != integer_or_none(details.get("verified_operations")):
             errors.append(f"{label}.{name}: native and measurement operation counters differ")
+        maximum = integer_or_none(plan.get("max_operations"))
+        if not maximum:
+            errors.append(f"{label}.{name}: missing native measurement operation limit")
+        elif verified >= maximum:
+            errors.append(
+                f"{label}.{name}: operation limit was reached ({maximum}); shorten the measurement window"
+            )
         if (record.get("verdict") != "passed" or
                 integer_or_none(record.get("failure_count")) != 0 or
                 integer_or_none(details.get("failed_operations")) != 0 or

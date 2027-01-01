@@ -269,6 +269,7 @@ class MixedLoadReportTests(unittest.TestCase):
             })
             record["load"].update({
                 "warmup_ms": 0,
+                "max_operations": 100_000,
                 "concurrency": settings["call_c"] if name == "call" else settings["bulk_k"],
                 "variant": native_variant,
                 "match_id": match,
@@ -351,6 +352,15 @@ class MixedLoadReportTests(unittest.TestCase):
                     mutate(bad["loads"][1])
                     with self.assertRaises(mesh.ReportError):
                         self.validate_peer(bad, phase, match, settings)
+
+    def test_peer_measure_rejects_a_window_at_its_operation_limit(self):
+        for load_index in (0, 1):
+            with self.subTest(load_index=load_index):
+                row, phase, match, settings = self.valid_peer_row("candidate")
+                load = row["loads"][load_index]
+                load["measurement"]["load"]["max_operations"] = load["verified_operations"]
+                with self.assertRaisesRegex(mesh.ReportError, "operation limit was reached"):
+                    self.validate_peer(row, phase, match, settings)
 
     def test_peer_measure_rejects_missing_or_false_policy_evidence(self):
         mutations = (

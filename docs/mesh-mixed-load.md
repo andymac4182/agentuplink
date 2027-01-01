@@ -877,6 +877,23 @@ from 94.38% to 101.82%, with two below the original 95% floor.
 Four of eight floors passed on the candidate overall. The frozen
 holdout requires every pair to pass.
 
+### Reject capped native throughput windows
+
+A [six-second Wave 4 diagnostic](evidence/mesh-mixed/h2-wave4-capped-windows.json)
+verified 3,183,631 operations in-window and 16 in drain. All nine
+authenticated HTTP/2 socket tests passed. The closed-loop recorder
+has a 100,000-operation limit per load, and 30 of the 32 windows
+reached it. Every shared arm reached the limit. Dividing capped
+completions by the full window length produced the same apparent
+546.1 MB/s throughput in those arms. This run supplies no eligible
+throughput pair.
+
+The native runner now rejects a window when the verified cohort,
+including drain, reaches its recorded operation limit. The regression
+test covers both native classes. Replaying these records rejected all
+30 capped windows and accepted both uncapped windows. Use a shorter
+window when the load approaches the limit.
+
 ## Eight-stream holdout
 
 The split pool missed **1 of 32 latency limits** and

@@ -1,0 +1,397 @@
+{
+  "binary_pins": {
+    "lazy_capacity": {
+      "revision": "d8c454321a47f9163464183a1348eb94747e8e5d",
+      "sha256": "e4bd9a8a067d91f4505a943a2aa770ffcd4c44690702e332f983bddb2d62d226"
+    },
+    "stock": {
+      "revision": "53a243efd2a69219b27d7a22f1e2643994cf684e",
+      "sha256": "6c3893b86834aac967b8a453116d212247609e0f1bab8955e84dfd1bb0a380b1"
+    }
+  },
+  "drain_verified": 16,
+  "frozen_policy_sha256": "77c66769c99bb97a83f8ccce9646ea39f0835c025c18251b4176d856aa4fc1e0",
+  "in_window_verified": 3183631,
+  "loopback_runner": {
+    "revision": "53a243efd2a69219b27d7a22f1e2643994cf684e",
+    "sha256": "75774ee782397fe3fae7ee87927c62ad4880e710479decfc43c78b122daa3fff"
+  },
+  "reason": "The closed-loop recorder reached its operation limit in 30 windows.",
+  "runtime_end_utc": "2027-01-01T23:31:53Z",
+  "runtime_start_utc": "2027-01-01T23:28:33Z",
+  "settings": {
+    "bulk_bytes": 32768,
+    "bulk_slots": 7,
+    "connection_receive_window": 8388608,
+    "connections": 1,
+    "duration_s": 6,
+    "minimum_samples": 100,
+    "offered_bulk_workers": 8,
+    "phase_probes": false,
+    "prefetch": false,
+    "queue_slots": 64,
+    "rpc_slots": 1,
+    "runtime_workers_per_process": 2,
+    "seed": 741,
+    "streams": 8,
+    "toolchain": "rustc-1.100.1",
+    "transport": "authenticated native HTTP/2",
+    "warm_ms": 0
+  },
+  "socket_tests_passed": 9,
+  "throughput_verdict": "invalid_for_throughput",
+  "windows": [
+    {
+      "binary": "stock",
+      "done_in_window": 100000,
+      "drain_verified": 0,
+      "isolated": false,
+      "operation_limit": 100000,
+      "operation_limit_reached": true,
+      "profile": "bulk-up",
+      "repeat": 1,
+      "verified_operations": 100000
+    },
+    {
+      "binary": "lazy_capacity",
+      "done_in_window": 100000,
+      "drain_verified": 0,
+      "isolated": true,
+      "operation_limit": 100000,
+      "operation_limit_reached": true,
+      "profile": "bulk-up",
+      "repeat": 1,
+      "verified_operations": 100000
+    },
+    {
+      "binary": "stock",
+      "done_in_window": 86976,
+      "drain_verified": 8,
+      "isolated": true,
+      "operation_limit": 100000,
+      "operation_limit_reached": false,
+      "profile": "bulk-up",
+      "repeat": 1,
+      "verified_operations": 86984
+    },
+    {
+      "binary": "lazy_capacity",
+      "done_in_window": 100000,
+      "drain_verified": 0,
+      "isolated": false,
+      "operation_limit": 100000,
+      "operation_limit_reached": true,
+      "profile": "bulk-up",
+      "repeat": 1,
+      "verified_operations": 100000
+    },
+    {
+      "binary": "stock",
+      "done_in_window": 100000,
+      "drain_verified": 0,
+      "isolated": false,
+      "operation_limit": 100000,
+      "operation_limit_reached": true,
+      "profile": "bulk-down",
+      "repeat": 1,
+      "verified_operations": 100000
+    },
+    {
+      "binary": "lazy_capacity",
+      "done_in_window": 96655,
+      "drain_verified": 8,
+      "isolated": true,
+      "operation_limit": 100000,
+      "operation_limit_reached": false,
+      "profile": "bulk-down",
+      "repeat": 1,
+      "verified_operations": 96663
+    },
+    {
+      "binary": "stock",
+      "done_in_window": 100000,
+      "drain_verified": 0,
+      "isolated": true,
+      "operation_limit": 100000,
+      "operation_limit_reached": true,
+      "profile": "bulk-down",
+      "repeat": 1,
+      "verified_operations": 100000
+    },
+    {
+      "binary": "lazy_capacity",
+      "done_in_window": 100000,
+      "drain_verified": 0,
+      "isolated": false,
+      "operation_limit": 100000,
+      "operation_limit_reached": true,
+      "profile": "bulk-down",
+      "repeat": 1,
+      "verified_operations": 100000
+    },
+    {
+      "binary": "lazy_capacity",
+      "done_in_window": 100000,
+      "drain_verified": 0,
+      "isolated": true,
+      "operation_limit": 100000,
+      "operation_limit_reached": true,
+      "profile": "bulk-down",
+      "repeat": 2,
+      "verified_operations": 100000
+    },
+    {
+      "binary": "lazy_capacity",
+      "done_in_window": 100000,
+      "drain_verified": 0,
+      "isolated": false,
+      "operation_limit": 100000,
+      "operation_limit_reached": true,
+      "profile": "bulk-down",
+      "repeat": 2,
+      "verified_operations": 100000
+    },
+    {
+      "binary": "stock",
+      "done_in_window": 100000,
+      "drain_verified": 0,
+      "isolated": false,
+      "operation_limit": 100000,
+      "operation_limit_reached": true,
+      "profile": "bulk-down",
+      "repeat": 2,
+      "verified_operations": 100000
+    },
+    {
+      "binary": "stock",
+      "done_in_window": 100000,
+      "drain_verified": 0,
+      "isolated": true,
+      "operation_limit": 100000,
+      "operation_limit_reached": true,
+      "profile": "bulk-down",
+      "repeat": 2,
+      "verified_operations": 100000
+    },
+    {
+      "binary": "lazy_capacity",
+      "done_in_window": 100000,
+      "drain_verified": 0,
+      "isolated": true,
+      "operation_limit": 100000,
+      "operation_limit_reached": true,
+      "profile": "bulk-up",
+      "repeat": 2,
+      "verified_operations": 100000
+    },
+    {
+      "binary": "lazy_capacity",
+      "done_in_window": 100000,
+      "drain_verified": 0,
+      "isolated": false,
+      "operation_limit": 100000,
+      "operation_limit_reached": true,
+      "profile": "bulk-up",
+      "repeat": 2,
+      "verified_operations": 100000
+    },
+    {
+      "binary": "stock",
+      "done_in_window": 100000,
+      "drain_verified": 0,
+      "isolated": false,
+      "operation_limit": 100000,
+      "operation_limit_reached": true,
+      "profile": "bulk-up",
+      "repeat": 2,
+      "verified_operations": 100000
+    },
+    {
+      "binary": "stock",
+      "done_in_window": 100000,
+      "drain_verified": 0,
+      "isolated": true,
+      "operation_limit": 100000,
+      "operation_limit_reached": true,
+      "profile": "bulk-up",
+      "repeat": 2,
+      "verified_operations": 100000
+    },
+    {
+      "binary": "stock",
+      "done_in_window": 100000,
+      "drain_verified": 0,
+      "isolated": true,
+      "operation_limit": 100000,
+      "operation_limit_reached": true,
+      "profile": "bulk-up",
+      "repeat": 3,
+      "verified_operations": 100000
+    },
+    {
+      "binary": "stock",
+      "done_in_window": 100000,
+      "drain_verified": 0,
+      "isolated": false,
+      "operation_limit": 100000,
+      "operation_limit_reached": true,
+      "profile": "bulk-up",
+      "repeat": 3,
+      "verified_operations": 100000
+    },
+    {
+      "binary": "lazy_capacity",
+      "done_in_window": 100000,
+      "drain_verified": 0,
+      "isolated": false,
+      "operation_limit": 100000,
+      "operation_limit_reached": true,
+      "profile": "bulk-up",
+      "repeat": 3,
+      "verified_operations": 100000
+    },
+    {
+      "binary": "lazy_capacity",
+      "done_in_window": 100000,
+      "drain_verified": 0,
+      "isolated": true,
+      "operation_limit": 100000,
+      "operation_limit_reached": true,
+      "profile": "bulk-up",
+      "repeat": 3,
+      "verified_operations": 100000
+    },
+    {
+      "binary": "stock",
+      "done_in_window": 100000,
+      "drain_verified": 0,
+      "isolated": true,
+      "operation_limit": 100000,
+      "operation_limit_reached": true,
+      "profile": "bulk-down",
+      "repeat": 3,
+      "verified_operations": 100000
+    },
+    {
+      "binary": "stock",
+      "done_in_window": 100000,
+      "drain_verified": 0,
+      "isolated": false,
+      "operation_limit": 100000,
+      "operation_limit_reached": true,
+      "profile": "bulk-down",
+      "repeat": 3,
+      "verified_operations": 100000
+    },
+    {
+      "binary": "lazy_capacity",
+      "done_in_window": 100000,
+      "drain_verified": 0,
+      "isolated": false,
+      "operation_limit": 100000,
+      "operation_limit_reached": true,
+      "profile": "bulk-down",
+      "repeat": 3,
+      "verified_operations": 100000
+    },
+    {
+      "binary": "lazy_capacity",
+      "done_in_window": 100000,
+      "drain_verified": 0,
+      "isolated": true,
+      "operation_limit": 100000,
+      "operation_limit_reached": true,
+      "profile": "bulk-down",
+      "repeat": 3,
+      "verified_operations": 100000
+    },
+    {
+      "binary": "lazy_capacity",
+      "done_in_window": 100000,
+      "drain_verified": 0,
+      "isolated": false,
+      "operation_limit": 100000,
+      "operation_limit_reached": true,
+      "profile": "bulk-down",
+      "repeat": 4,
+      "verified_operations": 100000
+    },
+    {
+      "binary": "stock",
+      "done_in_window": 100000,
+      "drain_verified": 0,
+      "isolated": true,
+      "operation_limit": 100000,
+      "operation_limit_reached": true,
+      "profile": "bulk-down",
+      "repeat": 4,
+      "verified_operations": 100000
+    },
+    {
+      "binary": "lazy_capacity",
+      "done_in_window": 100000,
+      "drain_verified": 0,
+      "isolated": true,
+      "operation_limit": 100000,
+      "operation_limit_reached": true,
+      "profile": "bulk-down",
+      "repeat": 4,
+      "verified_operations": 100000
+    },
+    {
+      "binary": "stock",
+      "done_in_window": 100000,
+      "drain_verified": 0,
+      "isolated": false,
+      "operation_limit": 100000,
+      "operation_limit_reached": true,
+      "profile": "bulk-down",
+      "repeat": 4,
+      "verified_operations": 100000
+    },
+    {
+      "binary": "lazy_capacity",
+      "done_in_window": 100000,
+      "drain_verified": 0,
+      "isolated": false,
+      "operation_limit": 100000,
+      "operation_limit_reached": true,
+      "profile": "bulk-up",
+      "repeat": 4,
+      "verified_operations": 100000
+    },
+    {
+      "binary": "stock",
+      "done_in_window": 100000,
+      "drain_verified": 0,
+      "isolated": true,
+      "operation_limit": 100000,
+      "operation_limit_reached": true,
+      "profile": "bulk-up",
+      "repeat": 4,
+      "verified_operations": 100000
+    },
+    {
+      "binary": "lazy_capacity",
+      "done_in_window": 100000,
+      "drain_verified": 0,
+      "isolated": true,
+      "operation_limit": 100000,
+      "operation_limit_reached": true,
+      "profile": "bulk-up",
+      "repeat": 4,
+      "verified_operations": 100000
+    },
+    {
+      "binary": "stock",
+      "done_in_window": 100000,
+      "drain_verified": 0,
+      "isolated": false,
+      "operation_limit": 100000,
+      "operation_limit_reached": true,
+      "profile": "bulk-up",
+      "repeat": 4,
+      "verified_operations": 100000
+    }
+  ]
+}
