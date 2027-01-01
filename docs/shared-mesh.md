@@ -86,7 +86,7 @@ landed revision identifies the staging change on main.
 
 ## Agent Uplink runtime consumers
 
-Locked default-feature dependency trees at `d7dd10cf0` show one version
+Locked default-feature dependency trees at `76865805e` show one version
 and source of each shared crate per entry point. The relay, exit node and both
 Node bindings use workspace `meshmallow-cache` 0.1.1 and `meshmallow-http`
 0.2.0. The relay and its Node binding also use workspace `mesh-transport`
@@ -103,6 +103,8 @@ tree, run `cargo tree --locked -e normal -p` with `tunnel-relay`,
 | `ninep-wire` | Primitive binary readers and writers used by `tunnel-fs-ninep`. The tunnel adapter owns message, service and session policy. |
 | `redis-transport` | Catalog lanes, public-address storage and T3 Connect share the bounded Redis client. Catalog scripts and ownership rules remain in `tunnel-catalog`. |
 
+Redis dependencies are confined to the relay and its Node binding.
+Both resolve `redis-transport` 0.2.0 as their sole Redis client.
 The independent parser and client checks live in the
 [Redis contract harness](../tests/redis-transport-contract/README.md).
 See [Redis consolidation](redis-transport-switch.md) for migration details.
