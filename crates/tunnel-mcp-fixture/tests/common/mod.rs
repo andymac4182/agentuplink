@@ -175,10 +175,17 @@ pub struct ProgressLog {
 }
 
 impl ProgressLog {
-    /// Every value recorded since the last call, in order.
+    /// Wait for the expected callbacks and compare their values independently
+    /// of callback scheduling. M3-29 checks the order of progress on the wire.
     #[allow(dead_code)]
-    pub fn drain(&mut self) -> Vec<f64> {
-        core::iter::from_fn(|| self.seen.try_recv().ok()).collect()
+    pub async fn collect_sorted(&mut self, expected: usize) -> Vec<f64> {
+        let mut values = Vec::with_capacity(expected);
+        for _ in 0..expected {
+            values.push(self.seen.recv().await.expect("progress callback"));
+        }
+        values.extend(core::iter::from_fn(|| self.seen.try_recv().ok()));
+        values.sort_by(f64::total_cmp);
+        values
     }
 }
 

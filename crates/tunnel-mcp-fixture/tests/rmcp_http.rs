@@ -63,7 +63,7 @@ async fn http_export_round_trip(profile: &str, legacy: bool) {
     within(handle.await_response())
         .await
         .expect("progress result");
-    assert_eq!(handler.drain(), vec![1.0, 2.0, 3.0]);
+    assert_eq!(within(handler.collect_sorted(3)).await, vec![1.0, 2.0, 3.0]);
 
     // Cancellation: 2026 closes the request's response stream (the export
     // drops the backend connection); 2025 POSTs notifications/cancelled.

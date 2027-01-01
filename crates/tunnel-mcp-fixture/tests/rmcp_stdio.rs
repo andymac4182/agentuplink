@@ -61,7 +61,7 @@ async fn discovery_echo_meta_progress_and_bytes(profile: &str, legacy: bool) {
             .is_some_and(|image| image.data == IMAGE_PNG_BASE64)
     }));
 
-    // Progress notifications for this request arrive before its result.
+    // The SDK dispatches progress callbacks on separate tasks.
     let handle = within(
         client.send_cancellable_request(
             ClientRequest::CallToolRequest(Request::new(
@@ -76,7 +76,7 @@ async fn discovery_echo_meta_progress_and_bytes(profile: &str, legacy: bool) {
     within(handle.await_response())
         .await
         .expect("progress result");
-    let progress = handler.drain();
+    let progress = within(handler.collect_sorted(4)).await;
     assert_eq!(progress, vec![1.0, 2.0, 3.0, 4.0], "{profile}");
 
     // A 300 KiB result is byte-exact.
