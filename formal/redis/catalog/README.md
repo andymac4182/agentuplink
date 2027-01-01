@@ -155,6 +155,11 @@ the enclosing vector type. Rust uses standard vectors and Kani uses
 checked inline vectors with up to four elements.
 
 The Kani inventory has 16 harnesses, 45 cover sites and 21 mutations.
+The solver builds with dev optimization level 2. The positive and mutated
+harnesses share the pre-migration time limits. Admission gets 60 seconds,
+the two reply checks, both adapters, atomic pipeline and coalescing get
+120 seconds, and the ordinary pipeline gets 240 seconds. All others get
+30 seconds. A timeout fails the run.
 
 | Kani harness | Domain | Unwind | Covers |
 | --- | --- | ---: | ---: |

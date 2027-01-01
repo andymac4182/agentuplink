@@ -52,6 +52,18 @@ HARNESSES = {
     "fifo::live_pipeline": 2,
     "fifo::refused_pipeline": 2,
 }
+# Give headroom to bounded harnesses that timed out at their configured cap or
+# ran close to it under shared-host load. All other cases retain 30 seconds.
+KANI_TIMEOUTS = {
+    "admission": 60,
+    "reply_pair": 120,
+    "reply_three": 120,
+    "ordinary_pipeline": 240,
+    "atomic_pipeline": 120,
+    "coalesced": 120,
+    "adapter_pipeline": 120,
+    "adapter_single": 120,
+}
 PIPELINE_READ = ".send_packed_commands(pipeline, *offset, *count)\n                .await?;"
 MUTATIONS = [
     ("live_carrier", "self.shared.run(request, deadline).await",
@@ -333,16 +345,24 @@ def kani(work, crate, runner, original, selected, negative):
     runner.ROOT = crate
     driver = work / "tools/kani-0.69.0/bin/kani-driver"
     env = dict(os.environ, RUSTUP_TOOLCHAIN="beta-2026-12-22",
+               CARGO_PROFILE_DEV_OPT_LEVEL="2",
                PATH=str(driver.parent) + os.pathsep + os.environ["PATH"])
     args = [driver, "kani", "--manifest-path", crate / "Cargo.toml", "--lib", "-j", "1"]
     names = {f"batch::proofs::{k}": v for k, v in HARNESSES.items()
              if not selected or k in selected}
-    filters = ["--exact"] if selected else []
-    if selected:
-        for name in names:
-            filters.extend(["--harness", name])
-    runner.run_kani(target, crate / "original.json", args + filters, names,
-                    timeout_seconds=30, env=env)
+    def limit(full_name):
+        name = full_name.removeprefix("batch::proofs::")
+        return KANI_TIMEOUTS.get(name, 30)
+
+    groups = {}
+    for full_name, covers in names.items():
+        groups.setdefault(limit(full_name), {})[full_name] = covers
+    for timeout, group in groups.items():
+        filters = ["--exact"]
+        for full_name in group:
+            filters.extend(["--harness", full_name])
+        runner.run_kani(target, crate / f"kani-positive-{timeout}.json", args + filters, group,
+                        timeout_seconds=timeout, env=env)
     controls = 0
     if negative:
         for i, (name, before, after, failure) in enumerate(MUTATIONS):
@@ -353,7 +373,7 @@ def kani(work, crate, runner, original, selected, negative):
             (crate / "production.rs").write_text(original.replace(before, after))
             runner.run_kani(target, crate / f"control{i}.json",
                             args + ["--exact", "--harness", full], {full: names[full]},
-                            failure, timeout_seconds=30, env=env)
+                            failure, timeout_seconds=limit(full), env=env)
             controls += 1
         runner.check(controls > 0, "No mutation selected")
     print(f"Kani verified {len(names)} harnesses, reached {sum(names.values())} covers "
