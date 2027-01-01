@@ -489,6 +489,35 @@ The isolated/shared ratio still fell below the floor in three of
 four pairs. The feature remains experimental and the frozen gate
 stays open.
 
+### Combine terminal DATA with lazy H2 capacity deadlines
+
+The [combined experiment](experiments/h2-terminal-capacity.patch)
+applies the existing lazy send-capacity deadline to the native
+terminal-DATA fixture at `7ef695a9c`. Use
+`git apply --unidiff-zero` after restoring the source of the
+[final request DATA screen](#end-the-final-request-data-write-on-native-h2).
+The same timer implementation runs in both arms. The enabled arm puts
+FIN on the last request DATA fragment for uploads and on the last
+response DATA fragment for downloads. The control keeps separate FIN
+writes.
+
+Nine socket tests passed, including the stalled write deadline,
+stream reset and continued sibling progress. The
+[32 controlled windows](evidence/mesh-mixed/h2-terminal-capacity.json)
+verified 2,540,984 in-window operations and 256 in drain. The eight
+terminal upload windows confirmed 640,307 completed terminal-DATA
+submissions including drain. The run used one connection, the original
+eight offered workers and the original 95% throughput floor.
+
+| Profile | Separate FIN median ratio | Terminal DATA median ratio | Terminal DATA median throughput change, shared / isolated |
+| --- | ---: | ---: | ---: |
+| Bulk upload | 93.07% | 93.08% | +2.8% / +2.7% |
+| Bulk download | 93.03% | 92.91% | +3.2% / +3.1% |
+
+Both endings missed all eight floors. Terminal DATA raised throughput in
+both admission arms, with little change in the relative rate. The
+experiment stays separate from the frozen holdout.
+
 ## Eight-stream holdout
 
 The split pool missed **1 of 32 latency limits** and

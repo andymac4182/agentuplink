@@ -1,0 +1,202 @@
+{
+  "base_revision": "7ef695a9cdfd885b5f9f9f3fca1d154e1c561e13",
+  "binary_sha256": "72a43a3547c810f5f990ed28b20c0b63cc3a846f61271b63cceb21e35552feaf",
+  "configuration": {
+    "bulk_prefetch": false,
+    "connection_count": 1,
+    "duration_seconds": 4,
+    "isolated_bulk_slots": 7,
+    "isolated_rpc_slots": 1,
+    "lazy_send_capacity_deadline": true,
+    "offered_bulk_workers": 8,
+    "payload_bytes": 32768,
+    "runtime_workers_per_process": 2
+  },
+  "ended_at": "2027-01-01T18:58:09Z",
+  "exit_status": 0,
+  "frozen_policy_sha256": "77c66769c99bb97a83f8ccce9646ea39f0835c025c18251b4176d856aa4fc1e0",
+  "loopback_runner": {
+    "revision": "4affc756dcc0972c9580b18ffded3b88fce1f24b",
+    "sha256": {
+      "mesh-bench.py": "cbca31963db114e037e09550bc14dd68894239abe3853ee3006b8588cb469c71",
+      "mesh-loopback.py": "75774ee782397fe3fae7ee87927c62ad4880e710479decfc43c78b122daa3fff"
+    }
+  },
+  "patch_sha256": "e236ce4d56f46ef73b56308ba9ab650ed43002d61b1e49e51061faa3a65c1e23",
+  "results": [
+    {
+      "floor": 0.95,
+      "profile": "bulk-up",
+      "rates": {
+        "separate_fin": {
+          "isolated": 616169472.0,
+          "shared": 658210816.0
+        },
+        "terminal_data": {
+          "isolated": 632365056.0,
+          "shared": 678944768.0
+        }
+      },
+      "ratios": {
+        "separate_fin": 0.9361278438791258,
+        "terminal_data": 0.9313939598692069
+      },
+      "repeat": 1
+    },
+    {
+      "floor": 0.95,
+      "profile": "bulk-down",
+      "rates": {
+        "separate_fin": {
+          "isolated": 620486656.0,
+          "shared": 668254208.0
+        },
+        "terminal_data": {
+          "isolated": 635510784.0,
+          "shared": 687931392.0
+        }
+      },
+      "ratios": {
+        "separate_fin": 0.9285188908230564,
+        "terminal_data": 0.92379965704487
+      },
+      "repeat": 1
+    },
+    {
+      "floor": 0.95,
+      "profile": "bulk-down",
+      "rates": {
+        "separate_fin": {
+          "isolated": 619495424.0,
+          "shared": 664821760.0
+        },
+        "terminal_data": {
+          "isolated": 641327104.0,
+          "shared": 685801472.0
+        }
+      },
+      "ratios": {
+        "separate_fin": 0.9318218224385435,
+        "terminal_data": 0.9351497921544268
+      },
+      "repeat": 2
+    },
+    {
+      "floor": 0.95,
+      "profile": "bulk-up",
+      "rates": {
+        "separate_fin": {
+          "isolated": 614916096.0,
+          "shared": 659824640.0
+        },
+        "terminal_data": {
+          "isolated": 632963072.0,
+          "shared": 680411136.0
+        }
+      },
+      "ratios": {
+        "separate_fin": 0.9319386678254392,
+        "terminal_data": 0.9302655975342532
+      },
+      "repeat": 2
+    },
+    {
+      "floor": 0.95,
+      "profile": "bulk-up",
+      "rates": {
+        "separate_fin": {
+          "isolated": 615727104.0,
+          "shared": 662528000.0
+        },
+        "terminal_data": {
+          "isolated": 631971840.0,
+          "shared": 676184064.0
+        }
+      },
+      "ratios": {
+        "separate_fin": 0.9293601236476043,
+        "terminal_data": 0.9346151050374355
+      },
+      "repeat": 3
+    },
+    {
+      "floor": 0.95,
+      "profile": "bulk-down",
+      "rates": {
+        "separate_fin": {
+          "isolated": 621707264.0,
+          "shared": 665780224.0
+        },
+        "terminal_data": {
+          "isolated": 640778240.0,
+          "shared": 688988160.0
+        }
+      },
+      "ratios": {
+        "separate_fin": 0.9338025396200413,
+        "terminal_data": 0.9300279412638963
+      },
+      "repeat": 3
+    },
+    {
+      "floor": 0.95,
+      "profile": "bulk-down",
+      "rates": {
+        "separate_fin": {
+          "isolated": 622231552.0,
+          "shared": 669974528.0
+        },
+        "terminal_data": {
+          "isolated": 640425984.0,
+          "shared": 689954816.0
+        }
+      },
+      "ratios": {
+        "separate_fin": 0.9287391176758291,
+        "terminal_data": 0.9282143832444819
+      },
+      "repeat": 4
+    },
+    {
+      "floor": 0.95,
+      "profile": "bulk-up",
+      "rates": {
+        "separate_fin": {
+          "isolated": 615645184.0,
+          "shared": 664379392.0
+        },
+        "terminal_data": {
+          "isolated": 631193600.0,
+          "shared": 680837120.0
+        }
+      },
+      "ratios": {
+        "separate_fin": 0.9266470203819929,
+        "terminal_data": 0.9270845866923355
+      },
+      "repeat": 4
+    }
+  ],
+  "scope": "Native H2 terminal DATA with lazy capacity deadlines",
+  "socket_suite": {
+    "binary_sha256": "29d15a2a4be609b7b823fcf1132e50d07300662861060dde26288cc640015179",
+    "tests_passed": 9
+  },
+  "source_revision": "e62c32a92de1f715eabbb11df649ea83a10412f2",
+  "started_at": "2027-01-01T18:55:56Z",
+  "startup_bind_retries": 0,
+  "trials_sha256": "1340d645f8814bec61b8588ed4fb80b7cb0174eb763377c952d5e0a12b1ef5e2",
+  "verification": [
+    "format",
+    "strict example Clippy",
+    "22 socketless example tests",
+    "nine native H2 socket tests",
+    "release build",
+    "patch reapplies byte for byte",
+    "all recorded windows drained"
+  ],
+  "verified_completions": 2540984,
+  "verified_during_drain": 256,
+  "verified_terminal_uploads": 640307,
+  "window_count": 32
+}
