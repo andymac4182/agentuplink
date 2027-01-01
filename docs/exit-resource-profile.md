@@ -7050,6 +7050,13 @@ an owned disposable child. No new official score was obtained.
 [Host and binary pins](evidence/mesh/combined-resource-experiment/balanced-host.txt)
 [Non-corpse preflight](evidence/mesh/combined-resource-experiment/non-corpse-preflight.txt)
 
+The [disposable-process preflight](experiments/check-resource-memory-tools.py)
+checks both standard tools without starting Redis or the transport.
+Run it as `python3 -IB docs/experiments/check-resource-memory-tools.py`.
+Add `--without-corpse` to diagnose the live inspection mode separately.
+Each tool has six seconds and only the tool exit or output size is
+recorded.
+
 Per-process medians identify where the combined heap savings
 appeared and where the balanced counter rerun spent more work.
 
