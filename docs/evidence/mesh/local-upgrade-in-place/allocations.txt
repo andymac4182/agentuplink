@@ -1,0 +1,45 @@
+control task cell 0x101212a48
+101212ab4: aa1303e0    	mov	x0, x19
+101212ab8: 52817001    	mov	w1, #0xb80              ; =2944
+101212abc: 52801002    	mov	w2, #0x80               ; =128
+101212ac0: a9417bfd    	ldp	x29, x30, [sp, #0x10]
+101212ac4: a8c24ff4    	ldp	x20, x19, [sp], #0x20
+101212ac8: 17da0a01    	b	0x1008952cc <__RNvCs6dWlJzLIJ2Z_7___rustc14___rust_dealloc>
+101212ac8: 17da0a01    	b	0x1008952cc <__RNvCs6dWlJzLIJ2Z_7___rustc14___rust_dealloc>
+101212acc: aa0003f4    	mov	x20, x0
+101212ad0: aa1303e0    	mov	x0, x19
+101212ad4: 52817001    	mov	w1, #0xb80              ; =2944
+101212ad8: 52801002    	mov	w2, #0x80               ; =128
+101212adc: 97da09fc    	bl	0x1008952cc <__RNvCs6dWlJzLIJ2Z_7___rustc14___rust_dealloc>
+101212b30: 912bc260    	add	x0, x19, #0xaf0
+101212b34: 9400c171    	bl	0x1012430f8 <__RINvNtCsaHfKWZq67oM_4core3ptr9drop_glueNtNtNtNtCshDV6OPSRnco_5tokio7runtime4task4core7TrailerECs5MFrn5g21PP_19tunnel_relay_engine>
+101212b38: aa1303e0    	mov	x0, x19
+101212b3c: 52817001    	mov	w1, #0xb80              ; =2944
+101212b40: 52801002    	mov	w2, #0x80               ; =128
+101212b44: 97da09e2    	bl	0x1008952cc <__RNvCs6dWlJzLIJ2Z_7___rustc14___rust_dealloc>
+in_place task cell 0x101215e08
+101215e74: aa1303e0    	mov	x0, x19
+101215e78: 52807001    	mov	w1, #0x380              ; =896
+101215e7c: 52801002    	mov	w2, #0x80               ; =128
+101215e80: a9417bfd    	ldp	x29, x30, [sp, #0x10]
+101215e84: a8c24ff4    	ldp	x20, x19, [sp], #0x20
+101215e88: 17d9fd11    	b	0x1008952cc <__RNvCs6dWlJzLIJ2Z_7___rustc14___rust_dealloc>
+101215e88: 17d9fd11    	b	0x1008952cc <__RNvCs6dWlJzLIJ2Z_7___rustc14___rust_dealloc>
+101215e8c: aa0003f4    	mov	x20, x0
+101215e90: aa1303e0    	mov	x0, x19
+101215e94: 52807001    	mov	w1, #0x380              ; =896
+101215e98: 52801002    	mov	w2, #0x80               ; =128
+101215e9c: 97d9fd0c    	bl	0x1008952cc <__RNvCs6dWlJzLIJ2Z_7___rustc14___rust_dealloc>
+101215ef0: 910cc260    	add	x0, x19, #0x330
+101215ef4: 9400c177    	bl	0x1012464d0 <__RINvNtCsaHfKWZq67oM_4core3ptr9drop_glueNtNtNtNtCshDV6OPSRnco_5tokio7runtime4task4core7TrailerECs5MFrn5g21PP_19tunnel_relay_engine>
+101215ef8: aa1303e0    	mov	x0, x19
+101215efc: 52807001    	mov	w1, #0x380              ; =896
+101215f00: 52801002    	mov	w2, #0x80               ; =128
+101215f04: 97d9fcf2    	bl	0x1008952cc <__RNvCs6dWlJzLIJ2Z_7___rustc14___rust_dealloc>
+in_place callback 0x101402ce4
+101402f4c: 52802e02    	mov	w2, #0x170              ; =368
+101402f50: 9430c481    	bl	0x102034154 <dyld_stub_binder+0x102034154>
+101402f54: 97d248e1    	bl	0x1008952d8 <__RNvCs6dWlJzLIJ2Z_7___rustc35___rust_no_alloc_shim_is_unstable_v2>
+101402f58: 52812600    	mov	w0, #0x930              ; =2352
+101402f5c: 52800101    	mov	w1, #0x8                ; =8
+101402f60: 97d248da    	bl	0x1008952c8 <__RNvCs6dWlJzLIJ2Z_7___rustc12___rust_alloc>

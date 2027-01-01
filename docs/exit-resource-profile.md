@@ -6564,6 +6564,13 @@ bytes in both. Across 12 phase fixtures and 9,216 verified exchanges,
 the arms matched in all phases. Both measured 192 KiB at ready and
 208 KiB with streams open. The separate callback allocation provides
 no observed touched-stack saving when used with the compact relay.
+The current-thread Tokio task cell requests 2,944 bytes in the control.
+The candidate task cell requests 896 bytes and its separate callback
+requests 2,352 bytes. Together they request 3,248 bytes, an increase
+of 304 bytes per live local upgrade before allocator size classes.
+These sizes come from the linked allocation and deallocation sites.
+[Allocation layouts](evidence/mesh/local-upgrade-in-place/allocations.txt)
+[Layout reader](experiments/local-upgrade-in-place-allocation-layout.py)
 [Disassembly](evidence/mesh/local-upgrade-in-place/prologues.txt)
 [Phase records](evidence/mesh/local-upgrade-in-place/region-phases.jsonl)
 [Host and executable pins](evidence/mesh/local-upgrade-in-place/host-and-pins.txt)
