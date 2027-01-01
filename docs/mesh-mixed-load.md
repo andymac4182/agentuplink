@@ -839,9 +839,14 @@ and two native drain and byte-accounting tests passed.
 
 The poll column reports medians of the four per-window means.
 The rate-change column reports medians of the four matched changes.
-Neither release passed a 95% floor in these eight pairs. The change
-is staged for separate ownership qualification, and the isolation
+Neither release passed a 95% floor in these eight pairs. The isolation
 holdout stays open.
+
+The production-only context change at `b7008263d` passed workspace
+formatting, strict Clippy across all targets, and 7,291 active locked
+tests on arm64 macOS. The run had zero failures and 479 ignored tests.
+The production checks included native H2 byte accounting and GOAWAY
+handling, mutual TLS, and both caller-tunnel cases.
 
 ## Eight-stream holdout
 
