@@ -5378,8 +5378,28 @@ with the matching upstream test-CA and fuzz fixtures. The test run first
 failed loading test fixtures from the parent directory. Restoring their
 expected paths allowed the unchanged patch to compile and pass. Apply to
 `e60a78b6d` and run `cargo +1.100.1 test --locked --offline --lib vecbuf`
-through MBX in an isolated standalone Rustls worktree. Instructions and
-touched stack on the two authenticated workloads remain unmeasured.
+through MBX in an isolated standalone Rustls worktree.
+
+The [matched release runs](evidence/mesh/compact-tls-write-vectors/paired.csv)
+compare the qualified `8eb5d1dd0` control with the write-vector patch
+applied to both servers. They share the pinned fixture. Four alternating
+pairs per workload verified all 393,216 exchanges, with one worker per
+server and zero warm-up rechecks. The
+[host and binary record](evidence/mesh/compact-tls-write-vectors/pair-host.txt)
+includes the positive process-counter preflight. The
+[checker output](evidence/mesh/compact-tls-write-vectors/summary.txt)
+reports the effect relative to the qualified control.
+
+| Workload | Instructions/exchange | Switches/exchange | Open heap KiB | Touched stack KiB | Exchanges/s | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 × 16 KiB | 666,504 → 665,958 | 1.035 → 1.094 | 2,025.8 → 2,023.8 | 240 → 240 | 12,647 → 11,957 | 2.68 → 3.03 |
+| 64 × 1 KiB | 182,639 → 177,522 | 1.449 → 1.415 | 2,545.3 → 2,550.2 | 240 → 240 | 21,541 → 20,385 | 3.11 → 3.72 |
+
+Touched stack was identical in every arm. Median throughput fell
+about 5% on each workload and p99 rose. Small-message instructions fell
+2.8% at the median and fell in two of four pairs. The physical Mac
+reported elevated load at the counter preflight and lower load at
+completion. This screen leaves the existing write path in production.
 
 ### Inline binary carrier queue items
 

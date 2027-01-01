@@ -1,0 +1,18 @@
+Fri Jan  1 12:06:41 UTC 2027
+arm64
+27.0
+22:06  up 58 days,  6:58, 1 user, load averages: 20.08 21.11 17.77
+OpenSSL 3.6.4 25 Aug 2026 (Library: OpenSSL 3.6.4 25 Aug 2026)
+Redis server v=8.10.3 sha=00000000:1 malloc=libc bits=64 build=8322dd68b29d6d09
+{"instructions": 228114828, "mach_calls": 0, "switches": 10, "threads": 1, "unix_calls": 2}
+Fri Jan  1 12:11:18 UTC 2027
+22:11  up 58 days,  7:03, 1 user, load averages: 8.17 14.45 15.73
+
+Both builds use source 8eb5d1dd0a1619eac7dccccb8e438f41c1f21998
+Candidate applies docs/experiments/compact-tls-write-vectors.patch to relay and exit
+1f0d5362fe431fbcd5fb95fb5e91769a00c4882e89082bbeaf6fc24d9a747aa2  control/tunnel-exit-node
+fd4c3ee2704121ccb900972907389f2bf13e5680bec2f71733308e5a6421d81e  control/tunnel-mcp-fixture
+36e32adc3a06bc97ce7d47fda9f4ff439671563ee9bb1e19069aa3e98c32afe4  control/tunnel-relay
+f55234a227ae1bab2b8c6d2da47e3c0821f8c916f28e8f4b0d171e79858e1e16  candidate/tunnel-exit-node
+fd4c3ee2704121ccb900972907389f2bf13e5680bec2f71733308e5a6421d81e  candidate/tunnel-mcp-fixture
+7fa7cc29b674b0937fc4eff5bc4e6e96e563a1d53ed83a0d4316a2e55e23a409  candidate/tunnel-relay
