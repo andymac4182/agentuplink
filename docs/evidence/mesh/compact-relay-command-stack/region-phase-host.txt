@@ -1,0 +1,9 @@
+Fri Jan  1 19:24:26 UTC 2027
+fb2fc37fbfa0dfc06ee04a564ad1cbd61d3a9b5d
+bd165e3f9d7867c73f2b24c9ae215ffafbdc20de
+dd9eebd9036a14fc162c788dad2b5bb1bb9f89a0
+arm64
+27.0
+OpenSSL 3.6.4 25 Aug 2026 (Library: OpenSSL 3.6.4 25 Aug 2026)
+Redis server v=8.10.3 sha=00000000:1 malloc=libc bits=64 build=8322dd68b29d6d09
+Fri Jan  1 19:25:45 UTC 2027

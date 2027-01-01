@@ -6485,3 +6485,29 @@ Build the [compact command patch](experiments/compact-relay-command-stack.patch)
 on the combined TLS candidate through MBX. The
 [prologue reader](experiments/compact-relay-command-prologues.py)
 accepts the two pinned binary directories.
+
+The pinned release passed 17 CLI parity cases against production,
+including the status-socket form, help precedence and malformed
+configuration. The nine empty configuration FIFO snapshots showed
+64 KiB in all arms. The 18 authenticated phase fixtures verified
+13,824 exchanges in both workloads and all three listener orders.
+
+| Phase | Production KiB | Combined TLS KiB | Compact command KiB |
+| --- | ---: | ---: | ---: |
+| Listening, relay only | 144 | 144 | 128 |
+| Verified public or device TLS, relay only | 176 | 256 | 240 |
+| Authenticated ready, combined | 240 | 208 | 192 |
+| Streams open or closed, combined | 240 | 208 | 208 |
+
+The command change saved 16 KiB from listening through readiness
+relative to the combined TLS control. With streams open, both
+experimental arms measured 144 KiB on the relay and 64 KiB on the
+exit. The [CLI driver](experiments/compact-relay-command-cli.py)
+compares exact outputs after accounting for each binary's version
+line. The [phase driver](experiments/compact-relay-command-phases.py)
+takes the source directory, a production binary directory, the
+combined TLS binary directory and the compact binary directory.
+These independent region samples carry no fivefold score.
+[CLI results](evidence/mesh/compact-relay-command-stack/cli-parity.txt)
+[Config barrier records](evidence/mesh/compact-relay-command-stack/preconfig-regions.jsonl)
+[Authenticated phases](evidence/mesh/compact-relay-command-stack/region-phases.jsonl)

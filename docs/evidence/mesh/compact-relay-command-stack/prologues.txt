@@ -139,16 +139,6 @@ candidate main_task 0x1007f8b74
 1007f8ba0: 52800100    	mov	w0, #0x8                ; =8
 1007f8ba4: 52861801    	mov	w1, #0x30c0             ; =12480
 1007f8ba8: 9460eb9e    	bl	0x102033a20 <__RNvNtCsknDr5v74dwp_5alloc5alloc18handle_alloc_error>
-1007f8bac: a9ba6ffc    	stp	x28, x27, [sp, #-0x60]!
-1007f8bb0: a90167fa    	stp	x26, x25, [sp, #0x10]
-1007f8bb4: a9025ff8    	stp	x24, x23, [sp, #0x20]
-1007f8bb8: a90357f6    	stp	x22, x21, [sp, #0x30]
-1007f8bbc: a9044ff4    	stp	x20, x19, [sp, #0x40]
-1007f8bc0: a9057bfd    	stp	x29, x30, [sp, #0x50]
-1007f8bc4: 910143fd    	add	x29, sp, #0x50
-1007f8bc8: aa0203f3    	mov	x19, x2
-1007f8bcc: aa0103f4    	mov	x20, x1
-1007f8bd0: aa0003f5    	mov	x21, x0
 candidate startup_task 0x1007f56f8
 1007f56f8: a9be4ff4    	stp	x20, x19, [sp, #-0x20]!
 1007f56fc: a9017bfd    	stp	x29, x30, [sp, #0x10]
@@ -169,11 +159,6 @@ candidate startup_task 0x1007f56f8
 1007f5738: 52800100    	mov	w0, #0x8                ; =8
 1007f573c: 528d5c01    	mov	w1, #0x6ae0             ; =27360
 1007f5740: 9460f8b8    	bl	0x102033a20 <__RNvNtCsknDr5v74dwp_5alloc5alloc18handle_alloc_error>
-1007f5744: d100c3ff    	sub	sp, sp, #0x30
-1007f5748: a9014ff4    	stp	x20, x19, [sp, #0x10]
-1007f574c: a9027bfd    	stp	x29, x30, [sp, #0x20]
-1007f5750: 910083fd    	add	x29, sp, #0x20
-1007f5754: aa0003f3    	mov	x19, x0
 candidate run poll (no standalone symbol)
 candidate administrative poll 0x10006b138
 10006b138: a9ba6ffc    	stp	x28, x27, [sp, #-0x60]!
