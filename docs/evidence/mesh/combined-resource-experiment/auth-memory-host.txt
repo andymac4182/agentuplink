@@ -1,0 +1,6 @@
+Fri Jan  1 22:32:52 UTC 2027
+4858cfe1068198a4b3ee0231cece13f7a22f16be
+/private/tmp/uplink-main-resource-next.kVTs0d3I/profile-guided-release.cemrRazn/control-binaries.6vPMYEX6/tunnel-exit-node: OK
+/private/tmp/uplink-main-resource-next.kVTs0d3I/profile-guided-release.cemrRazn/control-binaries.6vPMYEX6/tunnel-mcp-fixture: OK
+/private/tmp/uplink-main-resource-next.kVTs0d3I/profile-guided-release.cemrRazn/control-binaries.6vPMYEX6/tunnel-relay: OK
+Fri Jan  1 22:33:05 UTC 2027

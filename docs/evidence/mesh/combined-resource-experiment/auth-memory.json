@@ -1,0 +1,17 @@
+{
+  "exit": {
+    "heap_bytes": 491072,
+    "stack_kib": 64.0,
+    "stack_kib_by_thread": {
+      "0": 64.0
+    }
+  },
+  "relay": {
+    "heap_bytes": 835728,
+    "stack_kib": 176.0,
+    "stack_kib_by_thread": {
+      "0": 160.0,
+      "1": 16.0
+    }
+  }
+}

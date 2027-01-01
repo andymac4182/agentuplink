@@ -41,8 +41,10 @@ lowered median open heap by 98,208 and 196,960 bytes relative to the
 published release and lowered the independent touched-stack estimate by
 32 KiB for both workloads. The [balanced counter rerun](#repeat-the-combined-counter-comparison-in-all-run-orders)
 still measured more small-workload instructions and more median bulk
-switches. The standard memory inspection tools timed out on the Mac;
-the independent memory results remain outside the official score.
+switches. A later [authenticated startup probe](#recheck-standard-memory-tools-on-authenticated-servers)
+recovered both standard tools on the pinned servers. The current
+main branch also includes a [TCP peer context change](mesh-mixed-load.md);
+the official release score still refers to the measured `fb2fc37fb` source.
 
 ## CONNECT response reader
 
@@ -7135,3 +7137,27 @@ varies the allocation patches in its linked dependencies together.
 It leaves the measured relay and event settings fixed.
 [Host and binary pins](evidence/mesh/combined-resource-experiment/fixed-profile-exit-host.txt)
 [Summary](evidence/mesh/combined-resource-experiment/fixed-profile-exit-summary.csv)
+
+#### Recheck standard memory tools on authenticated servers
+
+Both unmodified memory commands returned usable reports on a
+[single pinned startup fixture](evidence/mesh/combined-resource-experiment/auth-memory.json)
+at `fb2fc37fb`. The relay reported 835,728 live heap bytes and
+176 KiB of touched stack, with 160 and 16 KiB attributed to its
+threads. The exit reported 491,072 live heap bytes and 64 KiB of
+touched stack. The fixture remained authenticated with zero
+consumer streams, queued bytes and replay before and after the
+snapshots. The ready result supports a new open-stream pairing.
+
+[Startup driver](experiments/check-auth-memory-tools.py)
+[Host and binary pins](evidence/mesh/combined-resource-experiment/auth-memory-host.txt)
+
+The [candidate score driver](experiments/compare-hybrid-fivefold.py)
+runs the existing pair pipeline for clean `1b1c6975b` and the
+hybrid release. It supplies the same fixed relay 512/32, exit
+64/8 and TLS helper settings used in the exit attribution to the
+candidate arm. The base arm uses default runtime settings.
+Both use the same MCP fixture. Pass the resulting CSV to the
+existing four-metric fivefold checker with both 512-round
+workloads. The candidate score remains separate from the
+published-release score.
