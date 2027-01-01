@@ -5287,6 +5287,33 @@ counters. Both arms used the same readiness check. This verifies
 the bounded recheck on a live transient. The earlier diagnostic
 and interrupted comparisons remain recorded separately.
 
+### Defer certificate subject formatting
+
+The published relay allocation trace attributes 24,576 ready bytes
+before consumer opens to the OID registry. The
+[subject formatting patch](experiments/lazy-certificate-subject.patch)
+keeps the parsed subject name's DER and renders the same string when a
+caller asks for it. The focused regression checks that the text matches
+x509-parser and that two identities still compare equally when only one
+has rendered the name. Apply to `e60a78b6d`. All 18 locked identity
+library tests and focused strict Clippy passed. The ready allocation
+site and both matched workloads still need measurement.
+
+### Short TLS write vectors
+
+The [TLS write vector patch](experiments/compact-tls-write-vectors.patch)
+uses two stack slots for one or two queued chunks and keeps the original
+64-slot limit for longer batches. Both branches issue the same vectored
+write with the same slices as stock. The focused writer checks partial
+chunks, byte order, retained suffixes and an overreported result at the
+64-chunk boundary. All four Rustls buffer tests passed at `e60a78b6d`
+with the matching upstream test-CA and fuzz fixtures. The test run first
+failed loading test fixtures from the parent directory. Restoring their
+expected paths allowed the unchanged patch to compile and pass. Apply to
+`e60a78b6d` and run `cargo +1.100.1 test --locked --offline --lib vecbuf`
+through MBX in an isolated standalone Rustls worktree. Instructions and
+touched stack on the two authenticated workloads remain unmeasured.
+
 ### Checking the fivefold goal
 
 Before building or reserving a runner for the full comparison, verify

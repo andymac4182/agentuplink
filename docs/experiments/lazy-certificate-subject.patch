@@ -1,0 +1,149 @@
+diff --git a/crates/tunnel-identity/src/tls.rs b/crates/tunnel-identity/src/tls.rs
+index b5dd20f6c..ed86f7a96 100644
+--- a/crates/tunnel-identity/src/tls.rs
++++ b/crates/tunnel-identity/src/tls.rs
+@@ -5,7 +5,11 @@ mod role;
+ pub use role::{CertificateRole, SanName};
+ use role::{DEVICE_ROLE_PREFIX, PEER_ROLE_PREFIX};
+ 
+-use std::{fmt, io::Cursor, sync::Arc};
++use std::{
++    fmt,
++    io::Cursor,
++    sync::{Arc, OnceLock},
++};
+ 
+ use rustls::{
+     ClientConfig, RootCertStore, ServerConfig, SignatureScheme,
+@@ -17,7 +21,9 @@ use rustls::{
+ };
+ use sha2::{Digest, Sha256};
+ use thiserror::Error;
+-use x509_parser::{extensions::GeneralName, parse_x509_certificate};
++use x509_parser::{
++    extensions::GeneralName, parse_x509_certificate, prelude::FromDer, x509::X509Name,
++};
+ 
+ const TLS13: &[&rustls::SupportedProtocolVersion] = &[&version::TLS13];
+ const ML_DSA_65_OID: &str = "2.16.840.1.101.3.4.3.18";
+@@ -74,10 +80,51 @@ struct Observed {
+     certificate_serial: String,
+     certificate_not_before: i64,
+     certificate_expires_at: i64,
+-    subject: String,
++    subject: CertificateSubject,
+     subject_alt_names: Vec<SanName>,
+ }
+ 
++// Subject text is diagnostic. Role and authorization use the verified SAN,
++// public-key pin and validity metadata. Keep only the parsed name's DER
++// until a caller needs text, so ordinary connections do not initialize the
++// global OID formatting registry.
++struct CertificateSubject {
++    der: Box<[u8]>,
++    rendered: OnceLock<String>,
++}
++
++impl CertificateSubject {
++    fn from_der(der: &[u8]) -> Self {
++        Self {
++            der: der.into(),
++            rendered: OnceLock::new(),
++        }
++    }
++
++    fn rendered(&self) -> &str {
++        self.rendered.get_or_init(|| {
++            X509Name::from_der(&self.der).map_or_else(
++                |_| "<X509Error: Invalid X.509 name>".into(),
++                |(_, name)| name.to_string(),
++            )
++        })
++    }
++}
++
++impl fmt::Debug for CertificateSubject {
++    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
++        fmt::Debug::fmt(self.rendered(), formatter)
++    }
++}
++
++impl PartialEq for CertificateSubject {
++    fn eq(&self, other: &Self) -> bool {
++        self.der == other.der || self.rendered() == other.rendered()
++    }
++}
++
++impl Eq for CertificateSubject {}
++
+ impl TlsIdentity {
+     /// Return the role parsed from the URI SAN.
+     #[must_use]
+@@ -121,7 +168,7 @@ impl TlsIdentity {
+     /// Return the RFC 4514-like subject rendering supplied by x509-parser.
+     #[must_use]
+     pub fn subject(&self) -> &str {
+-        &self.0.subject
++        self.0.subject.rendered()
+     }
+ 
+     /// Return the parsed SAN values.
+@@ -207,7 +254,6 @@ pub fn parse_leaf_identity(chain: &[CertificateDer<'_>]) -> Result<TlsIdentity,
+     let (_, certificate) = parse_x509_certificate(leaf.as_ref())
+         .map_err(|error| TlsIdentityError::Certificate(error.to_string()))?;
+ 
+-    let subject = certificate.subject().to_string();
+     let subject_alt_names = certificate
+         .subject_alternative_name()
+         .map_err(|error| TlsIdentityError::Certificate(error.to_string()))?
+@@ -230,7 +276,7 @@ pub fn parse_leaf_identity(chain: &[CertificateDer<'_>]) -> Result<TlsIdentity,
+         certificate_serial: certificate.raw_serial_as_string(),
+         certificate_not_before: certificate.validity().not_before.timestamp(),
+         certificate_expires_at: certificate.validity().not_after.timestamp(),
+-        subject,
++        subject: CertificateSubject::from_der(certificate.subject().as_raw()),
+         subject_alt_names,
+     })))
+ }
+@@ -1425,7 +1471,7 @@ mod tests {
+             certificate_serial: "01:02:ff".into(),
+             certificate_not_before: 1_700_000_000,
+             certificate_expires_at: 1_700_100_000,
+-            subject: "CN=relay-01".into(),
++            subject: CertificateSubject::from_der(b"\x30\x00"),
+             subject_alt_names: vec![SanName::Uri("urn:agent-tunnel:peer:relay-01".into())],
+         }));
+ 
+@@ -1434,6 +1480,32 @@ mod tests {
+         assert_eq!(identity.certificate_expires_at(), 1_700_100_000);
+     }
+ 
++    #[test]
++    fn identity_renders_the_same_diagnostic_subject_on_demand() {
++        use rcgen::{CertificateParams, DnType, KeyPair, SanType};
++
++        let mut params = CertificateParams::default();
++        params.distinguished_name.push(DnType::CountryName, "AU");
++        params
++            .distinguished_name
++            .push(DnType::OrganizationName, "Synthetic relay");
++        params.subject_alt_names.push(SanType::URI(
++            "urn:agent-tunnel:peer:relay-01".try_into().unwrap(),
++        ));
++        let certificate = params.self_signed(&KeyPair::generate().unwrap()).unwrap();
++        let (_, parsed) = parse_x509_certificate(certificate.der().as_ref()).unwrap();
++        let expected = parsed.subject().to_string();
++        let identity = leaf_identity_from_der(certificate.der().as_ref()).unwrap();
++        assert_eq!(identity.role_id(), "relay-01");
++        assert!(identity.0.subject.rendered.get().is_none());
++        let other = leaf_identity_from_der(certificate.der().as_ref()).unwrap();
++        assert_eq!(identity.subject(), expected);
++        assert_eq!(identity.0.subject.rendered.get(), Some(&expected));
++        assert_eq!(identity, other);
++        assert!(other.0.subject.rendered.get().is_none());
++        assert_eq!(format!("{:?}", other.0.subject), format!("{expected:?}"));
++    }
++
+     #[test]
+     fn generic_signing_key_adapters_fail_closed_for_unknown_or_mismatched_keys() {
+         let unknown = Arc::new(SyntheticSigningKey { spki: None });

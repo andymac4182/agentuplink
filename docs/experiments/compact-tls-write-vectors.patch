@@ -1,0 +1,131 @@
+diff --git a/vendor/rustls/src/vecbuf.rs b/vendor/rustls/src/vecbuf.rs
+index c050a3018..a8472eb49 100644
+--- a/vendor/rustls/src/vecbuf.rs
++++ b/vendor/rustls/src/vecbuf.rs
+@@ -196,16 +196,11 @@ impl ChunkVecBuffer {
+             return Ok(0);
+         }
+ 
+-        let mut prefix = self.prefix_used;
+-        let mut bufs = [io::IoSlice::new(&[]); 64];
+-        for (iov, chunk) in bufs.iter_mut().zip(self.chunks.iter()) {
+-            *iov = io::IoSlice::new(&chunk[prefix..]);
+-            prefix = 0;
+-        }
+-        let len = cmp::min(bufs.len(), self.chunks.len());
+-        let bufs = &bufs[..len];
+-        let used = wr.write_vectored(bufs)?;
+-        let available_bytes = bufs.iter().map(|ch| ch.len()).sum();
++        let (used, available_bytes) = if self.chunks.len() <= 2 {
++            self.write_slices(wr, &mut [io::IoSlice::new(&[]); 2])?
++        } else {
++            self.write_many(wr)?
++        };
+ 
+         if used > available_bytes {
+             // This is really unrecoverable, since the amount of data written
+@@ -222,6 +217,28 @@ impl ChunkVecBuffer {
+         Ok(used)
+     }
+ 
++    // Keep storage for a long burst out of short writes' stack frame.
++    #[inline(never)]
++    fn write_many(&self, wr: &mut dyn io::Write) -> io::Result<(usize, usize)> {
++        self.write_slices(wr, &mut [io::IoSlice::new(&[]); 64])
++    }
++
++    fn write_slices<'a>(
++        &'a self,
++        wr: &mut dyn io::Write,
++        bufs: &mut [io::IoSlice<'a>],
++    ) -> io::Result<(usize, usize)> {
++        let mut prefix = self.prefix_used;
++        let len = cmp::min(bufs.len(), self.chunks.len());
++        let bufs = &mut bufs[..len];
++        for (iov, chunk) in bufs.iter_mut().zip(self.chunks.iter()) {
++            *iov = io::IoSlice::new(&chunk[prefix..]);
++            prefix = 0;
++        }
++        let used = wr.write_vectored(bufs)?;
++        Ok((used, bufs.iter().map(|chunk| chunk.len()).sum()))
++    }
++
+     /// Returns the first contiguous chunk of data, or None if empty.
+     pub(crate) fn chunk(&self) -> Option<&[u8]> {
+         self.chunks
+@@ -237,6 +254,63 @@ mod tests {
+ 
+     use super::ChunkVecBuffer;
+ 
++    #[test]
++    fn vectored_writes_honor_partial_chunks_and_the_original_batch_limit() {
++        use std::io::{self, IoSlice};
++
++        struct Writer {
++            expected: Vec<u8>,
++            vectors: usize,
++            written: usize,
++        }
++
++        impl io::Write for Writer {
++            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
++                panic!("expected vectored write")
++            }
++
++            fn write_vectored(&mut self, buffers: &[IoSlice<'_>]) -> io::Result<usize> {
++                assert_eq!(buffers.len(), self.vectors);
++                assert!(buffers
++                    .iter()
++                    .flat_map(|slice| slice.iter())
++                    .copied()
++                    .eq(self.expected.iter().copied()));
++                Ok(self.written)
++            }
++
++            fn flush(&mut self) -> io::Result<()> {
++                Ok(())
++            }
++        }
++
++        for (chunks, reported) in [(1, 1), (2, 2), (3, 3), (65, 129)] {
++            let mut buffer = ChunkVecBuffer::new(None);
++            for index in 0..chunks {
++                buffer.append(vec![index as u8, index as u8]);
++            }
++            buffer.consume(1);
++            let mut writer = Writer {
++                expected: (0..chunks.min(64))
++                    .flat_map(|index| [index as u8; 2])
++                    .skip(1)
++                    .collect(),
++                vectors: chunks.min(64),
++                written: reported,
++            };
++            let result = buffer.write_to(&mut writer);
++            if reported > writer.expected.len() {
++                assert!(result.is_err());
++            } else {
++                assert_eq!(result.unwrap(), reported);
++            }
++            assert_eq!(
++                buffer.len(),
++                2 * chunks - 1 - reported.min(writer.expected.len())
++            );
++        }
++    }
++
+     #[test]
+     fn short_append_copy_with_limit() {
+         let mut cvb = ChunkVecBuffer::new(Some(12));
+@@ -266,10 +340,7 @@ mod tests {
+ 
+     #[test]
+     fn every_possible_chunk_interleaving() {
+-        let input = (0..=0xffu8)
+-            .cycle()
+-            .take(4096)
+-            .collect::<Vec<u8>>();
++        let input = (0..=0xffu8).cycle().take(4096).collect::<Vec<u8>>();
+ 
+         for input_chunk_len in 1..64usize {
+             for output_chunk_len in 1..65usize {
