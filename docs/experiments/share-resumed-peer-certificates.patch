@@ -1,0 +1,339 @@
+diff --git a/crates/tunnel-transport/src/quiet_tls_tests.rs b/crates/tunnel-transport/src/quiet_tls_tests.rs
+index 919b40564..cd993a4ee 100644
+--- a/crates/tunnel-transport/src/quiet_tls_tests.rs
++++ b/crates/tunnel-transport/src/quiet_tls_tests.rs
+@@ -551,6 +551,51 @@ async fn a_handshake_can_be_given_up_at_any_byte() {
+     }
+ }
+
++#[tokio::test]
++async fn resumed_connections_share_the_verified_peer_chain() {
++    async fn connect(server: Arc<ServerConfig>, client: Arc<ClientConfig>) -> ClientConnection {
++        let (near, mut far) = tokio::io::duplex(1 << 16);
++        let mut session = ClientConnection::new(client, name()).expect("client");
++        let (accepted, ()) = tokio::join!(
++            QuietTlsStream::accept(server, near),
++            shake_hands(&mut session, &mut far),
++        );
++        let _server = accepted.expect("accepted");
++        timeout(SOON, take(&mut session, &mut far))
++            .await
++            .expect("ticket");
++        session
++    }
++
++    let (server, client) = configs();
++    let mut server = ServerConfig::clone(&server);
++    server.send_tls13_tickets = 1;
++    server.session_storage = rustls::server::ServerSessionMemoryCache::new(4);
++    let server = Arc::new(server);
++    let mut client = ClientConfig::clone(&client);
++    client.resumption = rustls::client::Resumption::in_memory_sessions(1);
++    let client = Arc::new(client);
++
++    let original = connect(server.clone(), client.clone()).await;
++    assert!(matches!(
++        original.handshake_kind(),
++        Some(rustls::HandshakeKind::Full | rustls::HandshakeKind::FullWithHelloRetryRequest)
++    ));
++    let verified = original.peer_certificates().expect("verified chain");
++    assert!(!verified.is_empty());
++
++    for _ in 0..2 {
++        let resumed = connect(server.clone(), client.clone()).await;
++        assert_eq!(
++            resumed.handshake_kind(),
++            Some(rustls::HandshakeKind::Resumed)
++        );
++        let received = resumed.peer_certificates().expect("resumed chain");
++        assert_eq!(received, verified);
++        assert_eq!(received.as_ptr(), verified.as_ptr());
++    }
++}
++
+ /// A client that kept a ticket from a listener with early data, and sends some
+ /// to one without. It must not reach the caller, and the connection goes on.
+ #[tokio::test]
+diff --git a/vendor/rustls/src/client/handy.rs b/vendor/rustls/src/client/handy.rs
+index 30011679d..54c0d0891 100644
+--- a/vendor/rustls/src/client/handy.rs
++++ b/vendor/rustls/src/client/handy.rs
+@@ -315,7 +315,7 @@ mod tests {
+                     SessionId::empty(),
+                     Arc::new(PayloadU16::empty()),
+                     &[],
+-                    CertificateChain::default(),
++                    Arc::new(CertificateChain::default()),
+                     &server_cert_verifier,
+                     &resolves_client_cert,
+                     now,
+@@ -337,7 +337,7 @@ mod tests {
+                 tls13_suite,
+                 Arc::new(PayloadU16::empty()),
+                 &[],
+-                CertificateChain::default(),
++                Arc::new(CertificateChain::default()),
+                 &server_cert_verifier,
+                 &resolves_client_cert,
+                 now,
+@@ -368,7 +368,7 @@ mod tests {
+                 SessionId::empty(),
+                 Arc::new(PayloadU16::new(vec![5])),
+                 &[0xa5; 48],
+-                CertificateChain::default(),
++                Arc::new(CertificateChain::default()),
+                 &server_cert_verifier,
+                 &resolves_client_cert,
+                 UnixTime::since_unix_epoch(Duration::from_secs(1)),
+@@ -390,7 +390,7 @@ mod tests {
+             tls13_suite,
+             Arc::new(PayloadU16::new(vec![5])),
+             &[0xa5; 32],
+-            CertificateChain::default(),
++            Arc::new(CertificateChain::default()),
+             &server_cert_verifier,
+             &resolves_client_cert,
+             UnixTime::since_unix_epoch(Duration::from_secs(1)),
+@@ -454,7 +454,7 @@ mod tests {
+             tls13_suite,
+             Arc::new(PayloadU16::empty()),
+             &[],
+-            CertificateChain::default(),
++            Arc::new(CertificateChain::default()),
+             &server_cert_verifier,
+             &resolves_client_cert,
+             now,
+diff --git a/vendor/rustls/src/client/tls12.rs b/vendor/rustls/src/client/tls12.rs
+index d1a493ea6..9c33feb2e 100644
+--- a/vendor/rustls/src/client/tls12.rs
++++ b/vendor/rustls/src/client/tls12.rs
+@@ -163,12 +163,7 @@ mod server_hello {
+
+                     // Since we're resuming, we verified the certificate and
+                     // proof of possession in the prior session.
+-                    cx.common.peer_certificates = Some(
+-                        resuming
+-                            .server_cert_chain()
+-                            .clone()
+-                            .into_owned(),
+-                    );
++                    cx.common.peer_certificates = Some(resuming.server_cert_chain().clone());
+                     cx.common.handshake_kind = Some(HandshakeKind::Resumed);
+                     let cert_verified = verify::ServerCertVerified::assertion();
+                     let sig_verified = verify::HandshakeSignatureValid::assertion();
+@@ -932,7 +927,7 @@ impl State<ClientConnectionData> for ExpectServerDone<'_> {
+                         .send_cert_verify_error_alert(err)
+                 })?
+         };
+-        cx.common.peer_certificates = Some(st.server_cert.cert_chain.into_owned());
++        cx.common.peer_certificates = Some(Arc::new(st.server_cert.cert_chain.into_owned()));
+
+         // 3.
+         if let Some(client_auth) = &st.client_auth {
+diff --git a/vendor/rustls/src/client/tls13.rs b/vendor/rustls/src/client/tls13.rs
+index 44d9744c1..b236472a7 100644
+--- a/vendor/rustls/src/client/tls13.rs
++++ b/vendor/rustls/src/client/tls13.rs
+@@ -648,6 +648,7 @@ impl State<ClientConnectionData> for ExpectEncryptedExtensions {
+                         .set_handshake_encrypter(cx.common);
+                 }
+
++                // Keep the same verified chain with the resumed connection and new tickets.
+                 cx.common.peer_certificates = Some(
+                     resuming_session
+                         .server_cert_chain()
+@@ -1294,7 +1295,7 @@ impl State<ClientConnectionData> for ExpectCertificateVerify<'_> {
+                     .send_cert_verify_error_alert(err)
+             })?;
+
+-        cx.common.peer_certificates = Some(self.server_cert.cert_chain.into_owned());
++        cx.common.peer_certificates = Some(Arc::new(self.server_cert.cert_chain.into_owned()));
+         self.transcript.add_message(&m);
+
+         Ok(Box::new(ExpectFinished {
+diff --git a/vendor/rustls/src/common_state.rs b/vendor/rustls/src/common_state.rs
+index 304c6f5de..330fb7c29 100644
+--- a/vendor/rustls/src/common_state.rs
++++ b/vendor/rustls/src/common_state.rs
+@@ -21,6 +21,7 @@ use crate::msgs::message::{
+ };
+ use crate::record_layer::PreEncryptAction;
+ use crate::suites::{PartiallyExtractedSecrets, SupportedCipherSuite};
++use crate::sync::Arc;
+ #[cfg(feature = "tls12")]
+ use crate::tls12::ConnectionSecrets;
+ use crate::unbuffered::{EncryptError, InsufficientSizeError};
+@@ -50,7 +51,7 @@ pub struct CommonState {
+     pub(crate) has_received_close_notify: bool,
+     #[cfg(feature = "std")]
+     pub(crate) has_seen_eof: bool,
+-    pub(crate) peer_certificates: Option<CertificateChain<'static>>,
++    pub(crate) peer_certificates: Option<Arc<CertificateChain<'static>>>,
+     message_fragmenter: MessageFragmenter,
+     pub(crate) received_plaintext: ChunkVecBuffer,
+     pub(crate) sendable_tls: ChunkVecBuffer,
+@@ -141,7 +142,9 @@ impl CommonState {
+     /// even though this should technically be a `SubjectPublicKeyInfoDer<'static>`.
+     /// This choice simplifies the API and ensures backwards compatibility.
+     pub fn peer_certificates(&self) -> Option<&[CertificateDer<'static>]> {
+-        self.peer_certificates.as_deref()
++        self.peer_certificates
++            .as_deref()
++            .map(|chain| &chain[..])
+     }
+
+     /// Retrieves the protocol agreed with the peer via ALPN.
+diff --git a/vendor/rustls/src/conn/kernel.rs b/vendor/rustls/src/conn/kernel.rs
+index b90fad390..fede63ec9 100644
+--- a/vendor/rustls/src/conn/kernel.rs
++++ b/vendor/rustls/src/conn/kernel.rs
+@@ -61,6 +61,7 @@ use crate::common_state::Protocol;
+ use crate::msgs::codec::Codec;
+ use crate::msgs::handshake::{CertificateChain, NewSessionTicketPayloadTls13};
+ use crate::quic::Quic;
++use crate::sync::Arc;
+ use crate::{CommonState, ConnectionTrafficSecrets, Error, ProtocolVersion, SupportedCipherSuite};
+
+ /// A kernel connection.
+@@ -73,7 +74,7 @@ use crate::{CommonState, ConnectionTrafficSecrets, Error, ProtocolVersion, Suppo
+ pub struct KernelConnection<Data> {
+     state: Box<dyn KernelState>,
+
+-    peer_certificates: Option<CertificateChain<'static>>,
++    peer_certificates: Option<Arc<CertificateChain<'static>>>,
+     quic: Quic,
+
+     negotiated_version: ProtocolVersion,
+@@ -250,7 +251,7 @@ pub(crate) trait KernelState: Send + Sync {
+ }
+
+ pub(crate) struct KernelContext<'a> {
+-    pub(crate) peer_certificates: Option<&'a CertificateChain<'static>>,
++    pub(crate) peer_certificates: Option<&'a Arc<CertificateChain<'static>>>,
+     pub(crate) protocol: Protocol,
+     pub(crate) quic: &'a Quic,
+ }
+diff --git a/vendor/rustls/src/msgs/persist.rs b/vendor/rustls/src/msgs/persist.rs
+index 79370ed36..c23ff2f0d 100644
+--- a/vendor/rustls/src/msgs/persist.rs
++++ b/vendor/rustls/src/msgs/persist.rs
+@@ -85,7 +85,7 @@ impl Tls13ClientSessionValue {
+         suite: &'static Tls13CipherSuite,
+         ticket: Arc<PayloadU16>,
+         secret: &[u8],
+-        server_cert_chain: CertificateChain<'static>,
++        server_cert_chain: Arc<CertificateChain<'static>>,
+         server_cert_verifier: &Arc<dyn ServerCertVerifier>,
+         client_creds: &Arc<dyn ResolvesClientCert>,
+         time_now: UnixTime,
+@@ -187,7 +187,7 @@ impl Tls12ClientSessionValue {
+         session_id: SessionId,
+         ticket: Arc<PayloadU16>,
+         master_secret: &[u8],
+-        server_cert_chain: CertificateChain<'static>,
++        server_cert_chain: Arc<CertificateChain<'static>>,
+         server_cert_verifier: &Arc<dyn ServerCertVerifier>,
+         client_creds: &Arc<dyn ResolvesClientCert>,
+         time_now: UnixTime,
+@@ -255,7 +255,7 @@ impl ClientSessionCommon {
+         secret: &[u8],
+         time_now: UnixTime,
+         lifetime_secs: u32,
+-        server_cert_chain: CertificateChain<'static>,
++        server_cert_chain: Arc<CertificateChain<'static>>,
+         server_cert_verifier: &Arc<dyn ServerCertVerifier>,
+         client_creds: &Arc<dyn ResolvesClientCert>,
+     ) -> Self {
+@@ -264,7 +264,7 @@ impl ClientSessionCommon {
+             secret: Zeroizing::new(PayloadU8::new(secret.to_vec())),
+             epoch: time_now.as_secs(),
+             lifetime_secs: cmp::min(lifetime_secs, MAX_TICKET_LIFETIME),
+-            server_cert_chain: Arc::new(server_cert_chain),
++            server_cert_chain,
+             server_cert_verifier: Arc::downgrade(server_cert_verifier),
+             client_creds: Arc::downgrade(client_creds),
+         }
+@@ -296,7 +296,7 @@ impl ClientSessionCommon {
+         }
+     }
+
+-    pub(crate) fn server_cert_chain(&self) -> &CertificateChain<'static> {
++    pub(crate) fn server_cert_chain(&self) -> &Arc<CertificateChain<'static>> {
+         &self.server_cert_chain
+     }
+
+diff --git a/vendor/rustls/src/server/tls12.rs b/vendor/rustls/src/server/tls12.rs
+index d617e1c68..716ed5a0e 100644
+--- a/vendor/rustls/src/server/tls12.rs
++++ b/vendor/rustls/src/server/tls12.rs
+@@ -286,7 +286,9 @@ mod client_hello {
+             );
+             cx.common
+                 .start_encryption_tls12(&secrets, Side::Server);
+-            cx.common.peer_certificates = resumedata.client_cert_chain;
++            cx.common.peer_certificates = resumedata
++                .client_cert_chain
++                .map(Arc::new);
+             cx.common.handshake_kind = Some(HandshakeKind::Resumed);
+
+             if self.send_ticket {
+@@ -671,7 +673,7 @@ impl State<ServerConnectionData> for ExpectCertificateVerify<'_> {
+         }
+
+         trace!("client CertificateVerify OK");
+-        cx.common.peer_certificates = Some(self.client_cert.into_owned());
++        cx.common.peer_certificates = Some(Arc::new(self.client_cert.into_owned()));
+
+         self.transcript.add_message(&m);
+         Ok(Box::new(ExpectCcs {
+@@ -765,7 +767,10 @@ fn get_server_connection_value_tls12(
+         version,
+         secrets.suite().common.suite,
+         secrets.master_secret(),
+-        cx.common.peer_certificates.clone(),
++        cx.common
++            .peer_certificates
++            .as_deref()
++            .cloned(),
+         cx.common.alpn_protocol.clone(),
+         cx.data.resumption_data.clone(),
+         time_now,
+diff --git a/vendor/rustls/src/server/tls13.rs b/vendor/rustls/src/server/tls13.rs
+index 956de3796..3708f5781 100644
+--- a/vendor/rustls/src/server/tls13.rs
++++ b/vendor/rustls/src/server/tls13.rs
+@@ -352,9 +352,10 @@ mod client_hello {
+
+             if let Some(resume) = &resumedata {
+                 cx.data.received_resumption_data = Some(resume.application_data.0.clone());
+-                cx.common
+-                    .peer_certificates
+-                    .clone_from(&resume.client_cert_chain);
++                cx.common.peer_certificates = resume
++                    .client_cert_chain
++                    .clone()
++                    .map(Arc::new);
+             }
+
+             let full_handshake = resumedata.is_none();
+@@ -1193,7 +1194,7 @@ impl State<ServerConnectionData> for ExpectCertificateVerify {
+         }
+
+         trace!("client CertificateVerify OK");
+-        cx.common.peer_certificates = Some(self.client_cert);
++        cx.common.peer_certificates = Some(Arc::new(self.client_cert));
+
+         self.transcript.add_message(&m);
+         Ok(Box::new(ExpectFinished {
+@@ -1291,7 +1292,10 @@ fn get_server_session_value(
+         version,
+         suite.common.suite,
+         secret.as_ref(),
+-        cx.common.peer_certificates.clone(),
++        cx.common
++            .peer_certificates
++            .as_deref()
++            .cloned(),
+         cx.common.alpn_protocol.clone(),
+         cx.data.resumption_data.clone(),
+         time_now,

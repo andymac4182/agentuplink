@@ -5027,6 +5027,41 @@ mbx reserve --cpus 2 -- python3 -IB docs/experiments/capture-auth-live-allocatio
 python3 -IB docs/experiments/summarize-auth-live-allocations.py "$out/64x1024" --limit 30
 ```
 
+### Share the verified certificate chain across TLS resumption
+
+The [pinned relay allocation trace](evidence/mesh/auth-live-allocations-2e0aef37/64x1024.txt)
+attributes about 60 KiB of ready heap to allocations under Rustls'
+`ExpectEncryptedExtensions`. The matching live stacks allocate
+owned certificate chains. In this branch, Rustls clones the
+previously verified server chain from the resumed session into the
+client connection. Saving another ticket can copy the same chain
+again.
+
+The [isolated patch](experiments/share-resumed-peer-certificates.patch)
+shares a reference to the same immutable chain between the verified
+client connection and its tickets, including after resumption. It
+uses the chain associated with the session that the existing
+verifier and client-credential compatibility checks selected.
+The certificate bytes returned by the public API and the server
+ticket's serialized certificate chain use the same data as before.
+A fresh full handshake adds one reference-counted allocation, so
+the release comparison will include the ready state and fresh
+consumer connections.
+
+On `2e0aef37d`, the regression test completes a full TLS 1.3
+handshake and two resumptions using one ticket per connection.
+The published implementation returned identical certificate
+bytes with a different allocation. The patched implementation
+returned the same allocation on both resumed connections.
+All 87 default transport library tests passed with the patch.
+
+The initial standalone compile found a TLS 1.2 branch still
+converting the owned certificate chain. After reusing the stored
+chain there as well, Rustls 0.23.49 passed 263 default-feature unit
+tests and a locked no-std library check with `ring,tls12`.
+The transport's opt-in HTTP/3 tests and authenticated release
+resource measurements remain pending.
+
 ### Reuse the local consumer cancellation future
 
 The [isolated relay patch](experiments/local-consumer-close-future.patch)
@@ -5053,8 +5088,9 @@ The smaller handler's largest suspension is its ordinary write
 select at 1,135 bytes. Close, Pong and task cleanup suspend with
 1,007 bytes. Folding the close path alone would leave the current
 largest variant in place. Both layouts and workspace formatting
-passed. Local parked-write tests and authenticated release
-measurements are pending.
+passed. The 19 focused task-closure tests passed, including local
+stream closure and authorization expiry with a parked write.
+Authenticated release measurements are pending.
 
 Generate the compiler logs with the same command before and after
 applying the patch, then run the
