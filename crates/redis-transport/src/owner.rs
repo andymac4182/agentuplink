@@ -12,11 +12,13 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence},
     },
     task::Poll,
     time::Duration,
 };
+
+use arc_swap::ArcSwap;
 
 use tokio::{
     io::{AsyncRead, AsyncWrite},
@@ -30,11 +32,11 @@ use crate::{
     connect::{Dial, Factory, Verify},
     diagnostics::Diagnostics,
     error::{Error, Kind, Sent, Stage, Violation},
-    pipeline::{Admission, Held, PipelineLimits, Queued},
+    pipeline::Held,
     reply::{Scan, Scanner, Value, Values},
     request::{Place, Reply, Request},
-    script::Script,
-    shared::{Shared, SharedConfig},
+    script::{PreparedScript, Script},
+    shared::{ReclaimError, Shared, SharedConfig},
     words::{Gone, Taken},
 };
 
@@ -86,6 +88,7 @@ pub struct OwnerStats {
     pub last_recovery: Option<Duration>,
 }
 
+#[allow(clippy::large_enum_variant)]
 enum Mail {
     Call(Call),
     Shutdown {
@@ -98,12 +101,42 @@ struct Call {
     kind: OpKind,
     request: Request,
     bytes: usize,
-    script_fallback: Option<Request>,
+    script_fallback: Option<ScriptFallback>,
+    pinned_script_shared: Option<Shared>,
     deadline: Instant,
     policy: RetryPolicy,
     attempts: usize,
     reply: oneshot::Sender<Result<Reply, Error>>,
-    _queued: Queued,
+    reclaimed_ticket: Option<FastTicket>,
+    _queued: OwnerQueued,
+    _slow: SlowGuard,
+}
+
+struct ScriptFallback {
+    source: String,
+    keys: Vec<Vec<u8>>,
+    arguments: Vec<Vec<u8>>,
+}
+
+impl ScriptFallback {
+    fn new<K: AsRef<[u8]>, A: AsRef<[u8]>>(source: &str, keys: &[K], arguments: &[A]) -> Self {
+        Self {
+            source: source.to_owned(),
+            keys: keys.iter().map(|key| key.as_ref().to_vec()).collect(),
+            arguments: arguments
+                .iter()
+                .map(|argument| argument.as_ref().to_vec())
+                .collect(),
+        }
+    }
+
+    fn request(&self) -> Request {
+        Request::new("EVAL")
+            .arg(self.source.as_bytes())
+            .number(self.keys.len() as i64)
+            .args(self.keys.iter().map(Vec::as_slice))
+            .args(self.arguments.iter().map(Vec::as_slice))
+    }
 }
 
 impl Call {
@@ -175,11 +208,30 @@ where
     }
 }
 
+struct LaneReaders(Arc<ArcSwap<Box<[Shared]>>>);
+struct LaneWriter(Arc<ArcSwap<Box<[Shared]>>>);
+
+impl LaneReaders {
+    #[inline]
+    fn load(&self) -> arc_swap::Guard<Arc<Box<[Shared]>>> {
+        self.0.load()
+    }
+}
+
+impl LaneWriter {
+    fn publish(&self, lanes: Vec<Shared>) {
+        self.0.store(Arc::new(lanes.into_boxed_slice()));
+    }
+
+    fn clear(&self) {
+        self.0.store(Arc::new(Vec::new().into_boxed_slice()));
+    }
+}
+
 struct Inner {
     connect: Arc<dyn ConnectNow>,
     config: OwnerConfig,
-    queue_budget: Arc<Admission>,
-    sweep: Notify,
+    queue_budget: OwnerBudget,
     diagnostics: Diagnostics,
     closed: AtomicBool,
     connections: AtomicU64,
@@ -187,22 +239,435 @@ struct Inner {
     last_recovery_ms: AtomicU64,
     next_seq: AtomicU64,
     waiting: AtomicU64,
+    gate: Arc<FastGate>,
+    lanes: LaneReaders,
+    next_direct_lane: AtomicUsize,
+}
+
+struct OwnerBudget {
+    taken: Taken,
+    max_commands: usize,
+    max_bytes: usize,
+    closed: AtomicBool,
+    freed: Notify,
+}
+
+struct OwnerLine<'a>(&'a Taken);
+
+impl Drop for OwnerLine<'_> {
+    fn drop(&mut self) {
+        self.0.step_out();
+    }
+}
+
+impl OwnerBudget {
+    fn new(max_commands: usize, max_bytes: usize) -> Self {
+        Self {
+            taken: Taken::new(max_commands, max_bytes),
+            max_commands,
+            max_bytes,
+            closed: AtomicBool::new(false),
+            freed: Notify::new(),
+        }
+    }
+
+    fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        fence(Ordering::SeqCst);
+        self.freed.notify_waiters();
+    }
+
+    fn try_admit(&self, bytes: usize) -> Result<Option<u64>, Error> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(Error::unsent(Kind::Closed, Stage::Queue));
+        }
+        if bytes == 0 || bytes > self.max_bytes || 1 > self.max_commands {
+            return Err(Error::unsent(Kind::TooLarge, Stage::Check));
+        }
+        let share = Taken::share(1, bytes);
+        Ok(self.taken.enter_occupancy(share).map(|_| share))
+    }
+
+    async fn admit(&self, bytes: usize, deadline: Instant) -> Result<u64, Error> {
+        if Instant::now() >= deadline {
+            return Err(Error::unsent(Kind::TimedOut, Stage::Queue));
+        }
+        if let Some(share) = self.try_admit(bytes)? {
+            return Ok(share);
+        }
+        let share = Taken::share(1, bytes);
+        tokio::time::timeout_at(deadline, async {
+            self.taken.line_up();
+            let _line = OwnerLine(&self.taken);
+            loop {
+                let freed = self.freed.notified();
+                tokio::pin!(freed);
+                freed.as_mut().enable();
+                fence(Ordering::SeqCst);
+                if self.closed.load(Ordering::Acquire) {
+                    return Err(Error::unsent(Kind::Closed, Stage::Queue));
+                }
+                if self.taken.enter_from_line_occupancy(share).is_some() {
+                    return Ok(share);
+                }
+                freed.await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| Err(Error::unsent(Kind::TimedOut, Stage::Queue)))
+    }
+
+    fn release(&self, share: u64) {
+        if self.taken.leave(share) {
+            self.freed.notify_waiters();
+        }
+    }
+}
+
+const GATE_SHUTDOWN: u64 = 1 << 63;
+const GATE_CLOSED: u64 = 1 << 62;
+const GATE_CLASS_SHIFT: u32 = 60;
+const GATE_CLASS_MASK: u64 = 0b11 << GATE_CLASS_SHIFT;
+const GATE_DIRECT_SHIFT: u32 = 30;
+const GATE_DIRECT_MASK: u64 = ((1 << 30) - 1) << GATE_DIRECT_SHIFT;
+const GATE_SLOW_MASK: u64 = (1 << 30) - 1;
+const GATE_COUNT_MAX: u64 = (1 << 30) - 1;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FastClass {
+    UnknownNever = 1,
+    ReadNever = 2,
+}
+
+impl FastClass {
+    const fn bits(self) -> u64 {
+        (self as u64) << GATE_CLASS_SHIFT
+    }
+}
+
+/// Shared state for direct tickets and the actor's drain/reopen handshake.
+/// A request ticket clones this Arc, so ticket creation allocates nothing.
+pub(crate) struct FastGate {
+    actor_gate: AtomicU64,
+    fast_drained: Notify,
+    sweep: Notify,
+}
+
+impl FastGate {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            actor_gate: AtomicU64::new(0),
+            fast_drained: Notify::new(),
+            sweep: Notify::new(),
+        })
+    }
+
+    fn try_fast(self: &Arc<Self>, class: FastClass) -> Option<(FastTicket, usize)> {
+        let mut state = self.actor_gate.load(Ordering::SeqCst);
+        loop {
+            if state & (GATE_SHUTDOWN | GATE_CLOSED) != 0 {
+                return None;
+            }
+            let current_class = state & GATE_CLASS_MASK;
+            if current_class != 0 && current_class != class.bits() {
+                return None;
+            }
+            let direct = (state & GATE_DIRECT_MASK) >> GATE_DIRECT_SHIFT;
+            if direct == GATE_COUNT_MAX {
+                return None;
+            }
+            let next = (state & !(GATE_CLASS_MASK | GATE_DIRECT_MASK))
+                | class.bits()
+                | ((direct + 1) << GATE_DIRECT_SHIFT);
+            if self
+                .actor_gate
+                .compare_exchange(state, next, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                return Some((FastTicket(Arc::clone(self)), (direct + 1) as usize));
+            }
+            state = self.actor_gate.load(Ordering::SeqCst);
+        }
+    }
+
+    fn enter_slow(self: &Arc<Self>) -> SlowGuard {
+        let mut state = self.actor_gate.load(Ordering::SeqCst);
+        loop {
+            let slow = state & GATE_SLOW_MASK;
+            assert!(slow < GATE_COUNT_MAX, "owner slow reference count overflow");
+            let next = (state | GATE_CLOSED) + 1;
+            if self
+                .actor_gate
+                .compare_exchange(state, next, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                self.sweep.notify_one();
+                return SlowGuard {
+                    gate: Arc::clone(self),
+                };
+            }
+            state = self.actor_gate.load(Ordering::SeqCst);
+        }
+    }
+
+    fn leave_slow(&self) {
+        let mut state = self.actor_gate.load(Ordering::SeqCst);
+        loop {
+            let slow = state & GATE_SLOW_MASK;
+            debug_assert!(slow > 0, "owner slow reference count underflow");
+            if slow == 0 {
+                return;
+            }
+            if self
+                .actor_gate
+                .compare_exchange(state, state - 1, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                self.sweep.notify_one();
+                return;
+            }
+            state = self.actor_gate.load(Ordering::SeqCst);
+        }
+    }
+
+    fn direct_state(&self) -> (bool, Option<FastClass>, u64) {
+        let state = self.actor_gate.load(Ordering::SeqCst);
+        let closed = state & GATE_CLOSED != 0;
+        let direct = (state & GATE_DIRECT_MASK) >> GATE_DIRECT_SHIFT;
+        let class = match (state & GATE_CLASS_MASK) >> GATE_CLASS_SHIFT {
+            1 => Some(FastClass::UnknownNever),
+            2 => Some(FastClass::ReadNever),
+            _ => None,
+        };
+        (closed, class, direct)
+    }
+
+    fn direct_tickets(&self) -> u64 {
+        (self.actor_gate.load(Ordering::SeqCst) & GATE_DIRECT_MASK) >> GATE_DIRECT_SHIFT
+    }
+
+    pub(crate) fn direct_tickets_usize(&self) -> usize {
+        self.direct_tickets() as usize
+    }
+
+    fn gate_closed(&self) -> bool {
+        self.actor_gate.load(Ordering::SeqCst) & GATE_CLOSED != 0
+    }
+
+    fn try_reopen(&self) -> bool {
+        self.actor_gate
+            .compare_exchange(GATE_CLOSED, 0, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+
+    fn shutdown(&self) {
+        let mut state = self.actor_gate.load(Ordering::SeqCst);
+        loop {
+            let next = state | GATE_SHUTDOWN | GATE_CLOSED;
+            if self
+                .actor_gate
+                .compare_exchange(state, next, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                break;
+            }
+            state = self.actor_gate.load(Ordering::SeqCst);
+        }
+        self.fast_drained.notify_one();
+        self.sweep.notify_one();
+    }
+}
+
+pub(crate) struct FastTicket(Arc<FastGate>);
+
+impl Drop for FastTicket {
+    fn drop(&mut self) {
+        let gate = &self.0;
+        let mut state = gate.actor_gate.load(Ordering::SeqCst);
+        loop {
+            let direct = (state & GATE_DIRECT_MASK) >> GATE_DIRECT_SHIFT;
+            debug_assert!(direct > 0, "owner fast ticket count was lost");
+            if direct == 0 {
+                return;
+            }
+            let next = if direct == 1 {
+                state & !(GATE_DIRECT_MASK | GATE_CLASS_MASK)
+            } else {
+                state - (1 << GATE_DIRECT_SHIFT)
+            };
+            if gate
+                .actor_gate
+                .compare_exchange(state, next, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                if direct == 1 && state & GATE_CLOSED != 0 {
+                    gate.fast_drained.notify_one();
+                    gate.sweep.notify_one();
+                }
+                return;
+            }
+            state = gate.actor_gate.load(Ordering::SeqCst);
+        }
+    }
+}
+
+struct SlowGuard {
+    gate: Arc<FastGate>,
+}
+
+impl Drop for SlowGuard {
+    fn drop(&mut self) {
+        self.gate.leave_slow();
+    }
+}
+
+struct DirectOwnerQueued<'a> {
+    inner: &'a Inner,
+    share: Option<u64>,
+    bytes: usize,
+    counted: bool,
+}
+
+impl<'a> DirectOwnerQueued<'a> {
+    fn new(inner: &'a Inner, share: u64, bytes: usize) -> Self {
+        inner.diagnostics.inner_ref().owner_queue_entered(1, bytes);
+        Self {
+            inner,
+            share: Some(share),
+            bytes,
+            counted: true,
+        }
+    }
+
+    fn mark_dispatched(&mut self) {
+        if self.counted {
+            self.counted = false;
+            self.inner
+                .diagnostics
+                .inner_ref()
+                .owner_queue_left(1, self.bytes);
+        }
+    }
+
+    fn into_owned(mut self, inner: Arc<Inner>) -> OwnerQueued {
+        let share = self.share.take().expect("held");
+        let counted = self.counted;
+        self.counted = false;
+        OwnerQueued {
+            inner,
+            share,
+            bytes: self.bytes,
+            counted,
+        }
+    }
+}
+
+impl Drop for DirectOwnerQueued<'_> {
+    fn drop(&mut self) {
+        if self.counted {
+            self.inner
+                .diagnostics
+                .inner_ref()
+                .owner_queue_left(1, self.bytes);
+        }
+        if let Some(share) = self.share.take() {
+            self.inner.queue_budget.release(share);
+        }
+    }
+}
+
+struct OwnerQueued {
+    inner: Arc<Inner>,
+    share: u64,
+    bytes: usize,
+    counted: bool,
+}
+
+impl OwnerQueued {
+    fn new(inner: Arc<Inner>, share: u64, bytes: usize) -> Self {
+        inner.diagnostics.inner_ref().owner_queue_entered(1, bytes);
+        Self {
+            inner,
+            share,
+            bytes,
+            counted: true,
+        }
+    }
+
+    fn mark_dispatched(&mut self) {
+        if self.counted {
+            self.counted = false;
+            self.inner
+                .diagnostics
+                .inner_ref()
+                .owner_queue_left(1, self.bytes);
+        }
+    }
+
+    fn mark_queued(&mut self) {
+        if !self.counted {
+            self.counted = true;
+            self.inner
+                .diagnostics
+                .inner_ref()
+                .owner_queue_entered(1, self.bytes);
+        }
+    }
+}
+
+impl Drop for OwnerQueued {
+    fn drop(&mut self) {
+        if self.counted {
+            self.inner
+                .diagnostics
+                .inner_ref()
+                .owner_queue_left(1, self.bytes);
+        }
+        self.inner.queue_budget.release(self.share);
+    }
 }
 
 /// Decrements [`Inner::waiting`] on every exit path, including cancellation.
 struct WaitingGuard<'a> {
     inner: &'a Inner,
     finished: bool,
+    admission_recorded: bool,
+    direct_accepted: bool,
+    entered_at: Instant,
+}
+
+impl WaitingGuard<'_> {
+    fn admission_fast(&mut self) {
+        if !self.admission_recorded {
+            self.inner.diagnostics.inner_ref().admission_fast();
+            self.admission_recorded = true;
+        }
+    }
+
+    fn admission_wait(&mut self, nanos: u64) {
+        if !self.admission_recorded {
+            self.inner.diagnostics.inner_ref().admission_wait(nanos);
+            self.admission_recorded = true;
+        }
+    }
 }
 
 impl Drop for WaitingGuard<'_> {
     fn drop(&mut self) {
         self.inner.waiting.fetch_sub(1, Ordering::AcqRel);
-        let diag = self.inner.diagnostics.inner();
+        let diag = self.inner.diagnostics.inner_ref();
         diag.finished_active();
         if !self.finished {
+            if !self.admission_recorded {
+                if self.direct_accepted {
+                    diag.admission_fast();
+                } else {
+                    diag.admission_wait(self.entered_at.elapsed().as_nanos() as u64);
+                }
+                self.admission_recorded = true;
+            }
             diag.cancellation();
-            self.inner.sweep.notify_one();
+            self.inner.gate.sweep.notify_one();
         }
     }
 }
@@ -211,7 +676,9 @@ impl Drop for WaitingGuard<'_> {
 ///
 /// Dropping the last handle closes admission and wakes the worker to release
 /// idle connections.  [`Owner::shutdown`] waits until the task, sockets and
-/// pending callers are released.
+/// pending callers are released. Caller futures should be polled to completion
+/// or dropped promptly; a parked future after an unsent reconnect or NOSCRIPT
+/// fallback retains its ordering ticket until polled or dropped.
 #[derive(Clone)]
 pub struct Owner {
     inner: Arc<Inner>,
@@ -240,7 +707,9 @@ impl Owner {
         };
         let config = OwnerConfig {
             lanes: config.lanes.max(1),
-            waiting: config.waiting.max(1),
+            waiting: config
+                .waiting
+                .clamp(1, Taken::COMMANDS.min(GATE_COUNT_MAX as usize)),
             backoff: config.backoff.max(Duration::from_millis(1)),
             max_backoff: config
                 .max_backoff
@@ -255,11 +724,12 @@ impl Owner {
             retained_replies: owner_reply_slots,
             ..config.shared
         });
-        let queue_budget = Admission::new(PipelineLimits {
-            queue_commands: config.waiting,
-            queue_bytes: config.shared.queue_bytes,
-            ..PipelineLimits::default()
-        });
+        let queue_budget = OwnerBudget::new(config.waiting, config.shared.queue_bytes);
+        let lanes_slot = Arc::new(ArcSwap::from_pointee(Vec::new().into_boxed_slice()));
+        let gate = FastGate::new();
+        diagnostics
+            .inner_ref()
+            .watch_owner_gate(Arc::downgrade(&gate));
         let inner = Arc::new(Inner {
             connect: Arc::new(FactoryConnect {
                 factory,
@@ -267,7 +737,6 @@ impl Owner {
             }),
             config,
             queue_budget,
-            sweep: Notify::new(),
             diagnostics,
             closed: AtomicBool::new(false),
             connections: AtomicU64::new(0),
@@ -275,8 +744,11 @@ impl Owner {
             last_recovery_ms: AtomicU64::new(0),
             next_seq: AtomicU64::new(1),
             waiting: AtomicU64::new(0),
+            gate,
+            lanes: LaneReaders(Arc::clone(&lanes_slot)),
+            next_direct_lane: AtomicUsize::new(0),
         });
-        tokio::spawn(run(Arc::clone(&inner), incoming));
+        tokio::spawn(run(Arc::clone(&inner), incoming, LaneWriter(lanes_slot)));
         Self { inner, mail }
     }
 
@@ -315,18 +787,28 @@ impl Owner {
         deadline: Instant,
         policy: RetryPolicy,
     ) -> Result<Reply, Error> {
-        self.run_call(request, kind, deadline, policy, None).await
+        self.run_call(
+            request,
+            kind,
+            deadline,
+            policy,
+            None::<fn() -> ScriptFallback>,
+        )
+        .await
     }
 
-    async fn run_call(
+    async fn run_call<F>(
         &self,
         mut request: Request,
         kind: OpKind,
         deadline: Instant,
         policy: RetryPolicy,
-        mut script_fallback: Option<Request>,
-    ) -> Result<Reply, Error> {
-        let diag = self.inner.diagnostics.inner();
+        mut script_fallback: Option<F>,
+    ) -> Result<Reply, Error>
+    where
+        F: Fn() -> ScriptFallback,
+    {
+        let diag = self.inner.diagnostics.inner_ref();
         let entered_at = Instant::now();
         if request.place() != Place::Shared {
             let error = Error::unsent(
@@ -342,7 +824,7 @@ impl Owner {
             return Err(error);
         }
         let commands = request.command_count();
-        let bytes = request.encoded_len();
+        let mut bytes = request.encoded_len();
         if commands == 0
             || bytes == 0
             || commands > self.inner.config.shared.queue_commands
@@ -372,47 +854,213 @@ impl Owner {
         let mut guard = WaitingGuard {
             inner: &self.inner,
             finished: false,
+            admission_recorded: false,
+            direct_accepted: false,
+            entered_at,
         };
-        let queued = match self.inner.queue_budget.admit(1, bytes, deadline).await {
-            Ok(queued) => queued,
-            Err(error) => {
-                guard.finished = true;
-                diag.note_admission_error(&error);
-                diag.admission_wait(entered_at.elapsed().as_nanos() as u64);
-                return Err(error);
+        let fast_class = match (kind, policy) {
+            (OpKind::Unknown, RetryPolicy::Never) => Some(FastClass::UnknownNever),
+            (OpKind::Read, RetryPolicy::Never) => Some(FastClass::ReadNever),
+            _ => None,
+        };
+        let seq = self.inner.next_seq.fetch_add(1, Ordering::Relaxed);
+        let mut queued: Option<OwnerQueued> = None;
+        let mut reclaimed_ticket = None;
+        let mut pinned_script_shared = None;
+        let mut shared_accepted = false;
+        let slow = if let Some(class) = fast_class {
+            if let Some((ticket, direct_count)) = self.inner.gate.try_fast(class) {
+                diag.note_in_flight_peak(direct_count);
+                if let Some(shared) = self.pick_direct_lane() {
+                    match self.inner.queue_budget.try_admit(bytes) {
+                        Ok(Some(share)) => {
+                            let mut direct_queued =
+                                DirectOwnerQueued::new(&self.inner, share, bytes);
+                            let hint =
+                                (class == FastClass::ReadNever).then(|| request.min_reply_bytes());
+                            if let Err(ticket) =
+                                request.attach_fast_ticket(ticket, hint, script_fallback.is_some())
+                            {
+                                let slow = self.inner.gate.enter_slow();
+                                drop(ticket);
+                                queued = Some(direct_queued.into_owned(Arc::clone(&self.inner)));
+                                slow
+                            } else {
+                                let direct_result = shared
+                                    .run_reclaimable(request, deadline, entered_at, || {
+                                        shared_accepted = true;
+                                        guard.direct_accepted = true;
+                                        direct_queued.mark_dispatched();
+                                    })
+                                    .await;
+                                match direct_result {
+                                    Ok((mut reply, returned_at)) => {
+                                        drop(direct_queued);
+                                        guard.admission_fast();
+                                        guard.finished = true;
+                                        diag.redis_wait(
+                                            returned_at
+                                                .saturating_duration_since(entered_at)
+                                                .as_nanos()
+                                                as u64,
+                                        );
+                                        reply.track_owner(Arc::clone(diag));
+                                        return Ok(reply);
+                                    }
+                                    Err(ReclaimError::Recoverable(mut recovered)) => {
+                                        guard.direct_accepted = false;
+                                        // Close admission before releasing the ticket returned by
+                                        // Shared; keep it attached until the original seq enters
+                                        // the actor queue so barriers cannot overtake this call.
+                                        let slow = self.inner.gate.enter_slow();
+                                        reclaimed_ticket = recovered.take_fast_ticket();
+                                        request = recovered;
+                                        queued =
+                                            Some(direct_queued.into_owned(Arc::clone(&self.inner)));
+                                        slow
+                                    }
+                                    Err(ReclaimError::Noscript(error, ticket)) => {
+                                        let Some(make_eval) = script_fallback.take() else {
+                                            drop(ticket);
+                                            drop(direct_queued);
+                                            if shared.is_lost() {
+                                                self.inner.gate.sweep.notify_one();
+                                            }
+                                            guard.finished = true;
+                                            diag.note_admission_error(&error);
+                                            guard.admission_fast();
+                                            diag.redis_wait(
+                                                Instant::now()
+                                                    .saturating_duration_since(entered_at)
+                                                    .as_nanos()
+                                                    as u64,
+                                            );
+                                            diag.note_result(&Err(error.clone()));
+                                            return Err(error);
+                                        };
+                                        let mut eval = make_eval().request();
+                                        let eval_bytes = eval.encoded_len();
+                                        let invalid = if eval.place() > Place::Shared {
+                                            Some(Error::unsent(
+                                                Kind::Refused(
+                                                    "the command needs a connection of its own",
+                                                ),
+                                                Stage::Check,
+                                            ))
+                                        } else if eval_bytes == 0
+                                            || eval_bytes > self.inner.config.shared.queue_bytes
+                                        {
+                                            Some(Error::unsent(Kind::TooLarge, Stage::Check))
+                                        } else if deadline <= Instant::now() {
+                                            Some(Error::unsent(Kind::TimedOut, Stage::Queue))
+                                        } else {
+                                            None
+                                        };
+                                        if let Some(error) = invalid {
+                                            drop(ticket);
+                                            drop(direct_queued);
+                                            guard.admission_fast();
+                                            guard.finished = true;
+                                            diag.note_admission_error(&error);
+                                            diag.redis_wait(
+                                                Instant::now()
+                                                    .saturating_duration_since(entered_at)
+                                                    .as_nanos()
+                                                    as u64,
+                                            );
+                                            diag.note_result(&Err(error.clone()));
+                                            return Err(error);
+                                        }
+
+                                        guard.admission_fast();
+                                        let slow = self.inner.gate.enter_slow();
+                                        reclaimed_ticket = ticket;
+                                        request = eval;
+                                        bytes = eval_bytes;
+                                        pinned_script_shared = Some(shared.clone());
+                                        queued =
+                                            Some(direct_queued.into_owned(Arc::clone(&self.inner)));
+                                        slow
+                                    }
+                                    Err(ReclaimError::Final(error)) => {
+                                        drop(direct_queued);
+                                        if shared.is_lost() {
+                                            self.inner.gate.sweep.notify_one();
+                                        }
+                                        guard.finished = true;
+                                        diag.note_admission_error(&error);
+                                        if !shared_accepted && error.sent() == Sent::No {
+                                            guard.admission_wait(
+                                                entered_at.elapsed().as_nanos() as u64
+                                            );
+                                        } else {
+                                            guard.admission_fast();
+                                            diag.redis_wait(
+                                                Instant::now()
+                                                    .saturating_duration_since(entered_at)
+                                                    .as_nanos()
+                                                    as u64,
+                                            );
+                                        }
+                                        diag.note_result(&Err(error.clone()));
+                                        return Err(error);
+                                    }
+                                }
+                            }
+                        }
+                        Ok(None) => {
+                            let slow = self.inner.gate.enter_slow();
+                            drop(ticket);
+                            slow
+                        }
+                        Err(error) => {
+                            let _slow = self.inner.gate.enter_slow();
+                            drop(ticket);
+                            guard.finished = true;
+                            diag.note_admission_error(&error);
+                            guard.admission_wait(entered_at.elapsed().as_nanos() as u64);
+                            return Err(error);
+                        }
+                    }
+                } else {
+                    let slow = self.inner.gate.enter_slow();
+                    drop(ticket);
+                    slow
+                }
+            } else {
+                self.inner.gate.enter_slow()
             }
+        } else {
+            self.inner.gate.enter_slow()
         };
-        let Some(held) = request.duplicate() else {
-            guard.finished = true;
-            let error = Error::unsent(Kind::Closed, Stage::Check);
-            diag.note_admission_error(&error);
-            return Err(error);
-        };
-        let held_fallback = match script_fallback.as_mut() {
-            Some(fallback) => match fallback.duplicate() {
-                Some(dup) => Some(dup),
-                None => {
+
+        let queued = match queued {
+            Some(queued) => queued,
+            None => match self.inner.queue_budget.admit(bytes, deadline).await {
+                Ok(share) => OwnerQueued::new(Arc::clone(&self.inner), share, bytes),
+                Err(error) => {
                     guard.finished = true;
-                    let error = Error::unsent(Kind::Closed, Stage::Check);
                     diag.note_admission_error(&error);
+                    guard.admission_wait(entered_at.elapsed().as_nanos() as u64);
                     return Err(error);
                 }
             },
-            None => None,
         };
         let (reply, answer) = oneshot::channel();
-        let seq = self.inner.next_seq.fetch_add(1, Ordering::Relaxed);
         let call = Call {
             seq,
             kind,
-            request: held,
+            request,
             bytes,
-            script_fallback: held_fallback,
+            script_fallback: script_fallback.take().map(|make| make()),
+            pinned_script_shared,
             deadline,
             policy,
             attempts: 0,
             reply,
+            reclaimed_ticket,
             _queued: queued,
+            _slow: slow,
         };
         let published = if let Some(slot) = self.mail.reserve().await {
             slot.send(Mail::Call(call));
@@ -420,7 +1068,7 @@ impl Owner {
         } else {
             false
         };
-        diag.admission_wait(entered_at.elapsed().as_nanos() as u64);
+        guard.admission_wait(entered_at.elapsed().as_nanos() as u64);
         let redis_at = Instant::now();
         let outcome = if published {
             answer
@@ -436,6 +1084,25 @@ impl Owner {
             diag.note_result(&Err(error.clone()));
         }
         outcome
+    }
+
+    fn pick_direct_lane(&self) -> Option<Shared> {
+        let lanes = self.inner.lanes.load();
+        match lanes.as_ref().as_ref() {
+            [] => None,
+            [only] => (!only.is_lost()).then(|| only.clone()),
+            lanes => {
+                let start =
+                    self.inner.next_direct_lane.fetch_add(1, Ordering::Relaxed) % lanes.len();
+                for offset in 0..lanes.len() {
+                    let index = (start + offset) % lanes.len();
+                    if let Some(shared) = lanes.get(index).filter(|shared| !shared.is_lost()) {
+                        return Some(shared.clone());
+                    }
+                }
+                None
+            }
+        }
     }
 
     /// Run a script by its name.  `NOSCRIPT` still uses the original deadline
@@ -481,7 +1148,32 @@ impl Owner {
             OpKind::Unknown,
             deadline,
             policy,
-            Some(request("EVAL", script.source)),
+            Some(|| ScriptFallback::new(script.source, keys, arguments)),
+        )
+        .await
+    }
+
+    /// Run a [`PreparedScript`] without recomputing its SHA-1 on every call.
+    pub async fn prepared_script<K: AsRef<[u8]>, A: AsRef<[u8]>>(
+        &self,
+        script: &PreparedScript,
+        keys: &[K],
+        arguments: &[A],
+        deadline: Instant,
+    ) -> Result<Reply, Error> {
+        let request = |command, body| {
+            Request::new(command)
+                .arg(body)
+                .number(keys.len() as i64)
+                .args(keys)
+                .args(arguments)
+        };
+        self.run_call(
+            request("EVALSHA", script.hash()),
+            OpKind::Unknown,
+            deadline,
+            RetryPolicy::Never,
+            Some(|| ScriptFallback::new(script.source(), keys, arguments)),
         )
         .await
     }
@@ -489,6 +1181,7 @@ impl Owner {
     /// Stop admission, drop the sockets and release pending callers.
     pub async fn shutdown(&self, deadline: Instant) -> Result<(), Error> {
         self.inner.closed.store(true, Ordering::Release);
+        self.inner.gate.shutdown();
         self.inner.queue_budget.close();
         let (reply, answer) = oneshot::channel();
         if let Some(slot) = self.mail.reserve().await {
@@ -550,7 +1243,9 @@ type BatchOutcome = (BatchTag, Vec<CallOutcome>);
 struct Work {
     inner: Arc<Inner>,
     incoming: crate::inbox::Inbox<Mail>,
+    lanes_writer: LaneWriter,
     lanes: Vec<Lane>,
+    retired: Vec<Shared>,
     queued: VecDeque<Call>,
     inflight: JoinSet<BatchOutcome>,
     making: JoinSet<(usize, u64, Result<Shared, Error>)>,
@@ -566,14 +1261,16 @@ struct Work {
     next_lane: usize,
 }
 
-async fn run(inner: Arc<Inner>, incoming: crate::inbox::Inbox<Mail>) {
+async fn run(inner: Arc<Inner>, incoming: crate::inbox::Inbox<Mail>, lanes_writer: LaneWriter) {
     let lanes = (0..inner.config.lanes)
         .map(|_| Lane::new(inner.config.backoff))
         .collect();
     let mut work = Work {
         inner,
         incoming,
+        lanes_writer,
         lanes,
+        retired: Vec::new(),
         queued: VecDeque::new(),
         inflight: JoinSet::new(),
         making: JoinSet::new(),
@@ -590,6 +1287,7 @@ async fn run(inner: Arc<Inner>, incoming: crate::inbox::Inbox<Mail>) {
 
 impl Work {
     async fn drive(&mut self) {
+        let inner = Arc::clone(&self.inner);
         loop {
             self.expire_queued();
             self.retire_lost();
@@ -597,28 +1295,41 @@ impl Work {
                 if self.shutting.is_none() {
                     self.inner.closed.store(true, Ordering::Release);
                 }
+                self.inner.gate.shutdown();
+                self.lanes_writer.clear();
                 self.finish_shutdown().await;
                 return;
             }
+            self.reopen_gate_if_idle();
             self.start_connects();
             self.dispatch();
             let wake = self.next_wake();
+            let fast_drained = inner.gate.fast_drained.notified();
+            tokio::pin!(fast_drained);
+            fast_drained.as_mut().enable();
+            // Register before this recheck so a final ticket drop cannot be
+            // lost between observing the count and awaiting the notification.
+            let wait_for_fast = inner.gate.gate_closed() && inner.gate.direct_tickets() > 0;
             tokio::select! {
                 mail = self.incoming.recv() => match mail {
                     Some(Mail::Call(call)) => self.admit(call),
                     Some(Mail::Shutdown { reply }) => {
                         self.inner.closed.store(true, Ordering::Release);
+                        self.inner.gate.shutdown();
+                        self.lanes_writer.clear();
                         self.inner.queue_budget.close();
                         self.generation = self.generation.wrapping_add(1);
                         self.shutting = Some(reply);
                     }
                     None => {
                         self.inner.closed.store(true, Ordering::Release);
+                        self.inner.gate.shutdown();
+                        self.lanes_writer.clear();
                         self.inner.queue_budget.close();
                         self.generation = self.generation.wrapping_add(1);
                     }
                 },
-                () = self.inner.sweep.notified() => {}
+                () = inner.gate.sweep.notified() => {}
                 Some(done) = self.making.join_next(), if !self.making.is_empty() => {
                     if let Ok((lane, generation, made)) = done {
                         self.install(lane, generation, made);
@@ -629,19 +1340,40 @@ impl Work {
                         self.complete_batch(tag, results);
                     }
                 }
+                () = &mut fast_drained, if wait_for_fast => {}
                 () = sleep_until(wake.unwrap_or_else(Instant::now)), if wake.is_some() => {}
             }
         }
     }
 
     fn sync_diagnostics(&self) {
-        let bytes = self.queued.iter().map(|call| call.bytes).sum();
         let diag = self.inner.diagnostics.inner();
-        diag.set_queued(self.queued.len(), bytes);
         diag.set_batches(self.inflight.len());
+        diag.note_in_flight_peak(
+            self.inflight
+                .len()
+                .saturating_add(self.inner.gate.direct_tickets_usize()),
+        );
     }
 
-    fn admit(&mut self, call: Call) {
+    fn reopen_gate_if_idle(&self) {
+        if self.queued.is_empty() && self.inflight.is_empty() && self.lanes.iter().any(Lane::live) {
+            let _ = self.inner.gate.try_reopen();
+        }
+    }
+
+    fn publish_lanes(&self) {
+        let lanes: Vec<Shared> = self
+            .lanes
+            .iter()
+            .filter_map(|lane| lane.shared.as_ref())
+            .filter(|shared| !shared.is_lost())
+            .cloned()
+            .collect();
+        self.lanes_writer.publish(lanes);
+    }
+
+    fn admit(&mut self, mut call: Call) {
         if call.gone() {
             return;
         }
@@ -649,11 +1381,14 @@ impl Work {
             call.finish(Err(Error::unsent(Kind::TimedOut, Stage::Queue)));
             return;
         }
+        let ticket = call.reclaimed_ticket.take();
         self.insert_ordered(call);
+        drop(ticket);
         self.sync_diagnostics();
     }
 
-    fn insert_ordered(&mut self, call: Call) {
+    fn insert_ordered(&mut self, mut call: Call) {
+        call._queued.mark_queued();
         let seq = call.seq;
         let index = self
             .queued
@@ -665,18 +1400,20 @@ impl Work {
 
     fn expire_queued(&mut self) {
         let now = Instant::now();
-        let mut kept = VecDeque::new();
-        while let Some(call) = self.queued.pop_front() {
+        let len = self.queued.len();
+        for _ in 0..len {
+            let Some(call) = self.queued.pop_front() else {
+                break;
+            };
             if call.gone() {
                 continue;
             }
             if call.expired(now) {
                 call.finish(Err(Error::unsent(Kind::TimedOut, Stage::Queue)));
             } else {
-                kept.push_back(call);
+                self.queued.push_back(call);
             }
         }
-        self.queued = kept;
         self.sync_diagnostics();
     }
 
@@ -739,6 +1476,7 @@ impl Work {
                 slot.backoff = self.inner.config.backoff;
                 slot.backoff_until = None;
                 self.inner.connections.fetch_add(1, Ordering::Relaxed);
+                self.publish_lanes();
             }
             Err(_) => {
                 let now = Instant::now();
@@ -761,9 +1499,13 @@ impl Work {
                 }
                 continue;
             }
+            let (_, direct_class, direct_tickets) = self.inner.gate.direct_state();
             match front.kind {
                 OpKind::Read => {
-                    if self.explicit_barriers_inflight > 0 || self.unknown_non_safe_inflight > 0 {
+                    if self.explicit_barriers_inflight > 0
+                        || self.unknown_non_safe_inflight > 0
+                        || (direct_tickets > 0 && direct_class != Some(FastClass::ReadNever))
+                    {
                         break;
                     }
                     let Some(lane) = self.pick_read_lane() else {
@@ -870,6 +1612,7 @@ impl Work {
                                 kind: InflightKind::ReadBatch,
                                 has_safe_read,
                             };
+                            call._queued.mark_dispatched();
                             self.inflight.spawn(async move {
                                 let outcome =
                                     run_single_cancellable(shared, request, call, None).await;
@@ -897,6 +1640,7 @@ impl Work {
                             kind: InflightKind::ReadBatch,
                             has_safe_read,
                         };
+                        call._queued.mark_dispatched();
                         self.inflight.spawn(async move {
                             let outcome = run_single_cancellable(shared, request, call, None).await;
                             (tag, vec![outcome])
@@ -922,6 +1666,7 @@ impl Work {
                             kind: InflightKind::ReadBatch,
                             has_safe_read,
                         };
+                        call._queued.mark_dispatched();
                         self.inflight.spawn(async move {
                             let outcome =
                                 run_single_cancellable(shared, request, call, Some(hold)).await;
@@ -941,6 +1686,9 @@ impl Work {
                             kind: InflightKind::ReadBatch,
                             has_safe_read,
                         };
+                        for (call, _) in &mut reserved {
+                            call._queued.mark_dispatched();
+                        }
                         self.inflight.spawn(async move {
                             let results = run_merged_reads(shared, reserved).await;
                             (tag, results)
@@ -952,6 +1700,7 @@ impl Work {
                         || self.explicit_barriers_inflight > 0
                         || self.unknown_non_safe_inflight > 0
                         || self.safe_reads_inflight > 0
+                        || direct_tickets > 0
                     {
                         break;
                     }
@@ -975,6 +1724,7 @@ impl Work {
                         kind: InflightKind::ExplicitBarrier,
                         has_safe_read: false,
                     };
+                    call._queued.mark_dispatched();
                     self.inflight.spawn(async move {
                         let outcome = run_single_cancellable(shared, request, call, None).await;
                         (tag, vec![outcome])
@@ -983,53 +1733,53 @@ impl Work {
                 OpKind::Unknown => {
                     let is_safe_read = front.policy == RetryPolicy::SafeRead;
                     if is_safe_read {
-                        if self.explicit_barriers_inflight > 0 || self.unknown_non_safe_inflight > 0
+                        if self.explicit_barriers_inflight > 0
+                            || self.unknown_non_safe_inflight > 0
+                            || (direct_tickets > 0 && direct_class != Some(FastClass::ReadNever))
                         {
                             break;
                         }
                     } else if self.read_batches_inflight > 0
                         || self.explicit_barriers_inflight > 0
                         || self.safe_reads_inflight > 0
+                        || (direct_tickets > 0 && direct_class != Some(FastClass::UnknownNever))
                     {
                         break;
                     }
-                    let Some(lane) = self.pick_lane() else {
+                    let Some(mut call) = self.queued.pop_front() else {
                         break;
                     };
-                    let Some(mut call) = self.queued.pop_front() else {
+                    let lane = if call.pinned_script_shared.is_some() {
+                        None
+                    } else if let Some(lane) = self.pick_lane() {
+                        Some(lane)
+                    } else {
+                        self.queued.push_front(call);
                         break;
                     };
                     let Some(request) = call.request.duplicate() else {
                         call.finish(Err(Error::unsent(Kind::Closed, Stage::Check)));
                         continue;
                     };
-                    let fallback = match call.script_fallback.as_mut() {
-                        Some(fb) => match fb.duplicate() {
-                            Some(dup) => Some(dup),
-                            None => {
-                                call.finish(Err(Error::unsent(Kind::Closed, Stage::Check)));
-                                continue;
-                            }
-                        },
-                        None => None,
-                    };
-                    let shared = self.lanes[lane]
-                        .shared
-                        .clone()
-                        .expect("a live lane has a connection");
+                    let shared = call.pinned_script_shared.take().unwrap_or_else(|| {
+                        self.lanes[lane.expect("unpinned call has a selected lane")]
+                            .shared
+                            .clone()
+                            .expect("a live lane has a connection")
+                    });
                     if is_safe_read {
                         self.safe_reads_inflight += 1;
                     } else {
                         self.unknown_non_safe_inflight += 1;
                     }
                     let tag = BatchTag {
-                        lane,
+                        lane: lane.unwrap_or(usize::MAX),
                         kind: InflightKind::Unknown,
                         has_safe_read: is_safe_read,
                     };
+                    call._queued.mark_dispatched();
                     self.inflight.spawn(async move {
-                        let outcome =
-                            run_unknown_cancellable(shared, request, fallback, call).await;
+                        let outcome = run_unknown_cancellable(shared, request, call).await;
                         (tag, vec![outcome])
                     });
                 }
@@ -1129,13 +1879,23 @@ impl Work {
     }
 
     fn retire_lost(&mut self) {
+        self.retired.retain(|shared| !shared.is_ended());
+        let mut changed = false;
         for lane in &mut self.lanes {
             if lane.shared.as_ref().is_some_and(Shared::is_lost) {
-                lane.shared = None;
+                if let Some(shared) = lane.shared.take()
+                    && !shared.is_ended()
+                {
+                    self.retired.push(shared);
+                }
+                changed = true;
                 if lane.lost_at.is_none() {
                     lane.lost_at = Some(Instant::now());
                 }
             }
+        }
+        if changed {
+            self.publish_lanes();
         }
     }
 
@@ -1158,10 +1918,32 @@ impl Work {
     async fn finish_shutdown(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.inner.closed.store(true, Ordering::Release);
+        self.inner.gate.shutdown();
+        self.lanes_writer.clear();
         self.inner.queue_budget.close();
+        let drain_deadline = Instant::now() + Duration::from_secs(1);
+        let mut draining = Vec::with_capacity(self.lanes.len() + self.retired.len());
         for lane in &mut self.lanes {
             if let Some(shared) = lane.shared.take() {
-                let _ = shared.drain(Instant::now() + Duration::from_secs(1)).await;
+                draining.push(shared);
+            }
+        }
+        draining.append(&mut self.retired);
+        for shared in draining {
+            let _ = shared.drain(drain_deadline).await;
+        }
+        loop {
+            let drained = self.inner.gate.fast_drained.notified();
+            tokio::pin!(drained);
+            drained.as_mut().enable();
+            if self.inner.gate.direct_tickets() == 0 {
+                break;
+            }
+            if tokio::time::timeout_at(drain_deadline, drained)
+                .await
+                .is_err()
+            {
+                break;
             }
         }
         while let Some(call) = self.queued.pop_front() {
@@ -1185,6 +1967,15 @@ impl Work {
         if let Some(reply) = self.shutting.take() {
             let _ = reply.send(Ok(()));
         }
+    }
+}
+
+impl Drop for Work {
+    fn drop(&mut self) {
+        self.inner.closed.store(true, Ordering::Release);
+        self.inner.gate.shutdown();
+        self.lanes_writer.clear();
+        self.inner.queue_budget.close();
     }
 }
 
@@ -1212,12 +2003,7 @@ async fn run_single_cancellable(
     (call, outcome)
 }
 
-async fn run_unknown_cancellable(
-    shared: Shared,
-    request: Request,
-    fallback: Option<Request>,
-    mut call: Call,
-) -> CallOutcome {
+async fn run_unknown_cancellable(shared: Shared, request: Request, mut call: Call) -> CallOutcome {
     let outcome = {
         let first = shared.run(request, call.deadline);
         tokio::pin!(first);
@@ -1229,8 +2015,8 @@ async fn run_unknown_cancellable(
     };
     let outcome = match outcome {
         Err(ref error) if error.is_noscript() && !call.gone() => {
-            if let Some(fb) = fallback {
-                let second = shared.run(fb, call.deadline);
+            if let Some(fb) = call.script_fallback.as_ref() {
+                let second = shared.run(fb.request(), call.deadline);
                 tokio::pin!(second);
                 tokio::select! {
                     biased;
@@ -1409,7 +2195,7 @@ async fn run_merged_reads(shared: Shared, mut members: Vec<(Call, Held)>) -> Vec
                             Err(Error::answered(line))
                         } else {
                             Ok(Reply::from_wire_held(
-                                raw.to_vec(),
+                                raw,
                                 count,
                                 hold,
                                 Arc::clone(&lane_diag),
@@ -1455,7 +2241,7 @@ async fn run_merged_reads(shared: Shared, mut members: Vec<(Call, Held)>) -> Vec
                             Err(Error::answered(line))
                         } else {
                             Ok(Reply::from_wire_held(
-                                raw.to_vec(),
+                                raw,
                                 count,
                                 hold,
                                 Arc::clone(&lane_diag),

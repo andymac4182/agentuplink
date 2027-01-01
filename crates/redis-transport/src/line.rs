@@ -13,7 +13,7 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf},
     task::unconstrained,
-    time::{Instant, timeout_at},
+    time::{Instant, Sleep, sleep_until, timeout_at},
 };
 
 use crate::{
@@ -27,6 +27,35 @@ use crate::{
 const LOOK: usize = 512;
 /// Short transaction pipelines keep one command tag per position on the stack.
 const INLINE: usize = 16;
+
+/// Run `future` with a deadline, allocating its timer only when the future
+/// first needs to wait.
+pub(crate) async fn timeout_after_pending<F: Future>(
+    deadline: Instant,
+    future: F,
+) -> Result<F::Output, ()> {
+    let mut future = pin!(future);
+    let mut timer: Option<Pin<Box<Sleep>>> = None;
+    poll_fn(|context| match future.as_mut().poll(context) {
+        Poll::Ready(output) => Poll::Ready(Ok(output)),
+        Poll::Pending => {
+            if deadline <= Instant::now() {
+                return Poll::Ready(Err(()));
+            }
+            if timer
+                .get_or_insert_with(|| Box::pin(sleep_until(deadline)))
+                .as_mut()
+                .poll(context)
+                .is_ready()
+            {
+                Poll::Ready(Err(()))
+            } else {
+                Poll::Pending
+            }
+        }
+    })
+    .await
+}
 
 /// A transaction subsumes any preceding watch. Only its own terminal
 /// reply can end both, even if commands in the meantime failed.
@@ -196,7 +225,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Line<S> {
             at: 0,
             left: commands,
         };
-        let answered = timeout_at(
+        let answered = timeout_after_pending(
             deadline,
             poll_fn(|context| turn.poll(&mut self.stream, &mut self.scanner, parcel, context)),
         )

@@ -105,6 +105,20 @@ fn owner_with(
     Arc<AtomicUsize>,
     Arc<AtomicBool>,
 ) {
+    owner_with_waiting(verify, delay, hold, 256)
+}
+
+fn owner_with_waiting(
+    verify: impl Verify<Identity = ()>,
+    delay: Duration,
+    hold: Option<Arc<Notify>>,
+    waiting: usize,
+) -> (
+    Owner,
+    UnboundedReceiver<DuplexStream>,
+    Arc<AtomicUsize>,
+    Arc<AtomicBool>,
+) {
     let (sender, peers) = unbounded_channel();
     let dials = Arc::new(AtomicUsize::new(0));
     let fail = Arc::new(AtomicBool::new(false));
@@ -123,6 +137,7 @@ fn owner_with(
     let owner = Owner::new(
         factory,
         OwnerConfig {
+            waiting,
             shared: SharedConfig {
                 batches: 1,
                 far_batches: 1,
@@ -149,6 +164,14 @@ async fn expect(peer: &mut DuplexStream, wire: &str) {
     let mut got = vec![0; wire.len()];
     peer.read_exact(&mut got).await.unwrap();
     assert_eq!(String::from_utf8_lossy(&got), wire, "{wire}");
+}
+
+fn script_wire(command: &str, body: &str) -> String {
+    format!(
+        "*3\r\n${}\r\n{command}\r\n${}\r\n{body}\r\n$1\r\n0\r\n",
+        command.len(),
+        body.len(),
+    )
 }
 
 async fn read_command(peer: &mut DuplexStream) -> Option<String> {
@@ -192,6 +215,33 @@ async fn read_command(peer: &mut DuplexStream) -> Option<String> {
         words.push(String::from_utf8_lossy(&body[..len]).into_owned());
     }
     Some(words.join(" "))
+}
+
+async fn wait_for_owner_queue(owner: &Owner, queued: usize) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if owner.diagnostics().snapshot().queued_commands.current >= queued {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("owner call did not enter its queue");
+}
+
+async fn warm_owner(owner: &Owner, peers: &mut UnboundedReceiver<DuplexStream>) -> DuplexStream {
+    let warm = {
+        let owner = owner.clone();
+        tokio::spawn(async move { owner.run(Request::new("GET").arg("warm"), far()).await })
+    };
+    let mut peer = peers.recv().await.unwrap();
+    expect(&mut peer, "*1\r\n$4\r\nPING\r\n").await;
+    peer.write_all(b"+PONG\r\n").await.unwrap();
+    expect(&mut peer, "*2\r\n$3\r\nGET\r\n$4\r\nwarm\r\n").await;
+    peer.write_all(b"$4\r\nwarm\r\n").await.unwrap();
+    assert_eq!(bulk(warm.await.unwrap().unwrap()), "warm");
+    peer
 }
 
 async fn serve_ready(mut peers: UnboundedReceiver<DuplexStream>) {
@@ -516,6 +566,318 @@ async fn one_deadline_covers_queue_setup_write_reply_reconnect_and_script() {
         .unwrap_err();
     assert!(error.timed_out());
     assert!(start.elapsed() < SECOND + SECOND / 2);
+}
+
+#[tokio::test]
+async fn owner_prepared_script_uses_direct_path_and_handles_noscript_fallback() {
+    let (owner, mut peers, _, _) = owner_with_waiting(Ready, Duration::ZERO, None, 1);
+    let warm = {
+        let owner = owner.clone();
+        tokio::spawn(async move { owner.run(Request::new("GET").arg("warm"), far()).await })
+    };
+    let mut peer = peers.recv().await.unwrap();
+    expect(&mut peer, "*1\r\n$4\r\nPING\r\n").await;
+    peer.write_all(b"+PONG\r\n").await.unwrap();
+    expect(&mut peer, "*2\r\n$3\r\nGET\r\n$4\r\nwarm\r\n").await;
+    peer.write_all(b"$4\r\nwarm\r\n").await.unwrap();
+    assert_eq!(bulk(warm.await.unwrap().unwrap()), "warm");
+
+    let prepared = redis_transport::PreparedScript::new("return 7");
+    let before_hit = owner.diagnostics().snapshot().admission_wait;
+    let hit = {
+        let owner = owner.clone();
+        let prepared = prepared.clone();
+        tokio::spawn(async move {
+            owner
+                .prepared_script(&prepared, &[] as &[&str], &[] as &[&str], far())
+                .await
+        })
+    };
+    expect(&mut peer, &script_wire("EVALSHA", prepared.hash())).await;
+    peer.write_all(b":7\r\n").await.unwrap();
+    assert_eq!(bulk(hit.await.unwrap().unwrap()), "7");
+    assert_eq!(
+        owner.diagnostics().snapshot().admission_wait.count,
+        before_hit.count + 1
+    );
+    assert_eq!(
+        owner.diagnostics().snapshot().admission_wait.total_nanos,
+        before_hit.total_nanos
+    );
+
+    let script_hit = {
+        let owner = owner.clone();
+        let prepared = prepared.clone();
+        tokio::spawn(async move {
+            owner
+                .script(prepared.as_script(), &[] as &[&str], &[] as &[&str], far())
+                .await
+        })
+    };
+    expect(&mut peer, &script_wire("EVALSHA", prepared.hash())).await;
+    peer.write_all(b":7\r\n").await.unwrap();
+    assert_eq!(bulk(script_hit.await.unwrap().unwrap()), "7");
+    assert_eq!(
+        owner.diagnostics().snapshot().admission_wait.count,
+        before_hit.count + 2
+    );
+    assert_eq!(
+        owner.diagnostics().snapshot().admission_wait.total_nanos,
+        before_hit.total_nanos
+    );
+
+    let cold = redis_transport::PreparedScript::new("return 8");
+    let before_fallback = owner.diagnostics().snapshot().admission_wait;
+    let fallback = {
+        let owner = owner.clone();
+        let cold = cold.clone();
+        tokio::spawn(async move {
+            owner
+                .prepared_script(&cold, &[] as &[&str], &[] as &[&str], far())
+                .await
+        })
+    };
+    expect(&mut peer, &script_wire("EVALSHA", cold.hash())).await;
+    peer.write_all(b"-NOSCRIPT missing\r\n").await.unwrap();
+    expect(&mut peer, &script_wire("EVAL", cold.source())).await;
+    peer.write_all(b":8\r\n").await.unwrap();
+    assert_eq!(bulk(fallback.await.unwrap().unwrap()), "8");
+    assert_eq!(
+        owner.diagnostics().snapshot().admission_wait.count,
+        before_fallback.count + 1
+    );
+    assert_eq!(
+        owner.diagnostics().snapshot().admission_wait.total_nanos,
+        before_fallback.total_nanos
+    );
+
+    // Cancellation after EVAL is written leaves its reply to be drained, then
+    // releases the one waiting slot and direct gate for the next call.
+    let cancelled_script = redis_transport::PreparedScript::new("return 9");
+    let before_cancel = owner.diagnostics().snapshot().admission_wait.count;
+    let cancelled = {
+        let owner = owner.clone();
+        let cancelled_script = cancelled_script.clone();
+        tokio::spawn(async move {
+            owner
+                .prepared_script(&cancelled_script, &[] as &[&str], &[] as &[&str], far())
+                .await
+        })
+    };
+    expect(&mut peer, &script_wire("EVALSHA", cancelled_script.hash())).await;
+    peer.write_all(b"-NOSCRIPT missing\r\n").await.unwrap();
+    expect(&mut peer, &script_wire("EVAL", cancelled_script.source())).await;
+    cancelled.abort();
+    assert!(cancelled.await.unwrap_err().is_cancelled());
+    let snapshot = owner.diagnostics().snapshot();
+    assert_eq!(snapshot.admission_wait.count, before_cancel + 1);
+    assert_eq!(snapshot.queued_commands.current, 0);
+    assert_eq!(snapshot.queued_bytes.current, 0);
+    assert_eq!(snapshot.active_requests.current, 0);
+    assert_eq!(snapshot.reasons.cancellation, 1);
+
+    peer.write_all(b":9\r\n").await.unwrap();
+    let after = {
+        let owner = owner.clone();
+        tokio::spawn(async move { owner.run(Request::new("GET").arg("after"), far()).await })
+    };
+    expect(&mut peer, "*2\r\n$3\r\nGET\r\n$5\r\nafter\r\n").await;
+    peer.write_all(b"$5\r\nafter\r\n").await.unwrap();
+    assert_eq!(bulk(after.await.unwrap().unwrap()), "after");
+    assert_eq!(owner.diagnostics().snapshot().queued_commands.current, 0);
+    assert_eq!(owner.diagnostics().snapshot().queued_bytes.current, 0);
+    let _ = owner.shutdown(far()).await;
+}
+
+#[tokio::test]
+async fn actor_script_keeps_noscript_fallback_across_a_reconnect() {
+    let (owner, mut peers, _, _) = owner_with_waiting(Ready, Duration::ZERO, None, 8);
+    let write = {
+        let owner = owner.clone();
+        tokio::spawn(async move {
+            owner
+                .run_op(
+                    Request::new("SET").arg("hold").arg("1"),
+                    OpKind::Write,
+                    far(),
+                    RetryPolicy::Never,
+                )
+                .await
+        })
+    };
+    let mut first = peers.recv().await.unwrap();
+    expect(&mut first, "*1\r\n$4\r\nPING\r\n").await;
+    first.write_all(b"+PONG\r\n").await.unwrap();
+    expect(&mut first, "*3\r\n$3\r\nSET\r\n$4\r\nhold\r\n$1\r\n1\r\n").await;
+
+    let prepared = redis_transport::PreparedScript::new("return 7");
+    let script = {
+        let owner = owner.clone();
+        let prepared = prepared.clone();
+        tokio::spawn(async move {
+            owner
+                .script(prepared.as_script(), &[] as &[&str], &[] as &[&str], far())
+                .await
+        })
+    };
+    wait_for_owner_queue(&owner, 1).await;
+
+    first.write_all(b"+OK\r\n").await.unwrap();
+    assert!(write.await.unwrap().is_ok());
+    expect(&mut first, &script_wire("EVALSHA", prepared.hash())).await;
+    first.write_all(b"-NOSCRIPT missing\r\n").await.unwrap();
+    drop(first);
+
+    let mut second = tokio::time::timeout(Duration::from_secs(2), peers.recv())
+        .await
+        .expect("owner did not reconnect")
+        .unwrap();
+    expect(&mut second, "*1\r\n$4\r\nPING\r\n").await;
+    second.write_all(b"+PONG\r\n").await.unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        expect(&mut second, &script_wire("EVALSHA", prepared.hash())),
+    )
+    .await
+    .expect("reconnected EVALSHA was not sent");
+    second.write_all(b"-NOSCRIPT missing\r\n").await.unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        expect(&mut second, &script_wire("EVAL", prepared.source())),
+    )
+    .await
+    .expect("reconnected EVAL fallback was not sent");
+    second.write_all(b"+OK\r\n").await.unwrap();
+    assert_eq!(bulk(script.await.unwrap().unwrap()), "OK");
+    let _ = owner.shutdown(far()).await;
+}
+
+#[tokio::test]
+async fn noscript_eval_fallback_keeps_order_ahead_of_waiting_write() {
+    let (owner, mut peers, _, _) = owner_with_waiting(Ready, Duration::ZERO, None, 8);
+    let mut peer = warm_owner(&owner, &mut peers).await;
+
+    let prepared = redis_transport::PreparedScript::new("return 7");
+    let script = {
+        let owner = owner.clone();
+        let prepared = prepared.clone();
+        tokio::spawn(async move {
+            owner
+                .script(prepared.as_script(), &[] as &[&str], &[] as &[&str], far())
+                .await
+        })
+    };
+    expect(&mut peer, &script_wire("EVALSHA", prepared.hash())).await;
+    let write = {
+        let owner = owner.clone();
+        tokio::spawn(async move {
+            owner
+                .run_op(
+                    Request::new("SET").arg("k").arg("v"),
+                    OpKind::Write,
+                    far(),
+                    RetryPolicy::Never,
+                )
+                .await
+        })
+    };
+    wait_for_owner_queue(&owner, 1).await;
+
+    peer.write_all(b"-NOSCRIPT missing\r\n").await.unwrap();
+    expect(&mut peer, &script_wire("EVAL", prepared.source())).await;
+    peer.write_all(b"+OK\r\n").await.unwrap();
+    expect(&mut peer, "*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n").await;
+    peer.write_all(b"+OK\r\n").await.unwrap();
+
+    assert_eq!(bulk(script.await.unwrap().unwrap()), "OK");
+    assert!(write.await.unwrap().is_ok());
+    let _ = owner.shutdown(far()).await;
+}
+
+#[tokio::test]
+async fn cancelled_direct_call_does_not_count_redis_wait_as_admission_wait() {
+    let (owner, mut peers, _, _) = make_owner();
+    let mut peer = warm_owner(&owner, &mut peers).await;
+
+    let direct = {
+        let owner = owner.clone();
+        tokio::spawn(async move { owner.run(Request::new("GET").arg("held"), far()).await })
+    };
+    expect(&mut peer, "*2\r\n$3\r\nGET\r\n$4\r\nheld\r\n").await;
+    sleep(Duration::from_millis(40)).await;
+    direct.abort();
+    assert!(direct.await.unwrap_err().is_cancelled());
+    assert!(owner.diagnostics().snapshot().admission_wait.max_nanos < 20_000_000);
+
+    peer.write_all(b"$4\r\nheld\r\n").await.unwrap();
+    let _ = owner.shutdown(far()).await;
+}
+
+#[tokio::test]
+async fn direct_owner_calls_are_visible_as_in_flight_batches() {
+    let (owner, mut peers, _, _) = make_owner();
+    let mut peer = warm_owner(&owner, &mut peers).await;
+
+    let direct = {
+        let owner = owner.clone();
+        tokio::spawn(async move { owner.run(Request::new("GET").arg("held"), far()).await })
+    };
+    expect(&mut peer, "*2\r\n$3\r\nGET\r\n$4\r\nheld\r\n").await;
+    let in_flight = owner.diagnostics().snapshot().in_flight_batches;
+    assert!(in_flight.current >= 1, "{in_flight:?}");
+    assert!(in_flight.peak >= 1, "{in_flight:?}");
+
+    peer.write_all(b"$4\r\nheld\r\n").await.unwrap();
+    assert_eq!(bulk(direct.await.unwrap().unwrap()), "held");
+    let _ = owner.shutdown(far()).await;
+}
+
+#[tokio::test]
+async fn shared_prepared_script_matches_script_and_handles_noscript() {
+    let (ours, mut redis) = duplex(64 * 1024);
+    let shared = redis_transport::share_verified(ours, SharedConfig::default());
+    let prepared = redis_transport::PreparedScript::new("return 7");
+
+    let hit = {
+        let shared = shared.clone();
+        let prepared = prepared.clone();
+        tokio::spawn(async move {
+            shared
+                .prepared_script(&prepared, &[] as &[&str], &[] as &[&str], far())
+                .await
+        })
+    };
+    expect(&mut redis, &script_wire("EVALSHA", prepared.hash())).await;
+    redis.write_all(b":7\r\n").await.unwrap();
+    assert_eq!(bulk(hit.await.unwrap().unwrap()), "7");
+
+    let fallback = {
+        let shared = shared.clone();
+        let prepared = prepared.clone();
+        tokio::spawn(async move {
+            shared
+                .prepared_script(&prepared, &[] as &[&str], &[] as &[&str], far())
+                .await
+        })
+    };
+    expect(&mut redis, &script_wire("EVALSHA", prepared.hash())).await;
+    redis.write_all(b"-NOSCRIPT missing\r\n").await.unwrap();
+    expect(&mut redis, &script_wire("EVAL", prepared.source())).await;
+    redis.write_all(b":8\r\n").await.unwrap();
+    assert_eq!(bulk(fallback.await.unwrap().unwrap()), "8");
+
+    let legacy = {
+        let shared = shared.clone();
+        let prepared = prepared.clone();
+        tokio::spawn(async move {
+            shared
+                .script(prepared.as_script(), &[] as &[&str], &[] as &[&str], far())
+                .await
+        })
+    };
+    expect(&mut redis, &script_wire("EVALSHA", prepared.hash())).await;
+    redis.write_all(b":7\r\n").await.unwrap();
+    assert_eq!(bulk(legacy.await.unwrap().unwrap()), "7");
 }
 
 #[tokio::test(start_paused = true)]
@@ -1047,4 +1409,120 @@ async fn owner_diagnostics_tracks_live_gauges_and_returns_to_baseline() {
     assert_eq!(snap.queued_commands.current, 0);
     assert_eq!(snap.queued_bytes.current, 0);
     assert_eq!(snap.in_flight_batches.current, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn reclaimed_direct_call_keeps_order_ahead_of_later_write() {
+    let (owner, mut peers, dials, _) = make_owner();
+    let warm = {
+        let owner = owner.clone();
+        tokio::spawn(async move { owner.run(Request::new("GET").arg("w"), far()).await })
+    };
+    let mut first = peers.recv().await.unwrap();
+    expect(&mut first, "*1\r\n$4\r\nPING\r\n").await;
+    first.write_all(b"+PONG\r\n").await.unwrap();
+    expect(&mut first, "*2\r\n$3\r\nGET\r\n$1\r\nw\r\n").await;
+    first.write_all(b"$1\r\nw\r\n").await.unwrap();
+    assert_eq!(bulk(warm.await.unwrap().unwrap()), "w");
+    sleep(Duration::from_millis(1)).await;
+
+    // Occupy the single in-flight batch slot with a direct call.
+    let inflight = {
+        let owner = owner.clone();
+        tokio::spawn(async move { owner.run(Request::new("PING"), far()).await })
+    };
+    expect(&mut first, "*1\r\n$4\r\nPING\r\n").await;
+
+    // This direct SET is accepted by Shared but waits unsent in its driver.
+    let set_a = {
+        let owner = owner.clone();
+        tokio::spawn(async move {
+            owner
+                .run(Request::new("SET").arg("k").arg("a"), far())
+                .await
+        })
+    };
+    sleep(Duration::from_millis(1)).await;
+
+    // This later Write closes the gate and waits with a higher sequence number.
+    let set_b = {
+        let owner = owner.clone();
+        tokio::spawn(async move {
+            owner
+                .run_op(
+                    Request::new("SET").arg("k").arg("b"),
+                    OpKind::Write,
+                    far(),
+                    RetryPolicy::Never,
+                )
+                .await
+        })
+    };
+    sleep(Duration::from_millis(1)).await;
+
+    // Drop the peer before `set_a` is written so it is reclaimed as Sent::No.
+    drop(first);
+    assert_eq!(inflight.await.unwrap().unwrap_err().sent(), Sent::Unknown);
+
+    let mut second = peers.recv().await.unwrap();
+    expect(&mut second, "*1\r\n$4\r\nPING\r\n").await;
+    second.write_all(b"+PONG\r\n").await.unwrap();
+    // Reclaimed `set_a` must keep its earlier sequence ahead of `set_b`.
+    expect(&mut second, "*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\na\r\n").await;
+    second.write_all(b"+OK\r\n").await.unwrap();
+    expect(&mut second, "*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nb\r\n").await;
+    second.write_all(b"+OK\r\n").await.unwrap();
+
+    assert!(set_a.await.unwrap().is_ok());
+    assert!(set_b.await.unwrap().is_ok());
+    assert_eq!(dials.load(Ordering::SeqCst), 2);
+    assert_eq!(owner.diagnostics().snapshot().admission_wait.count, 4);
+    let _ = owner.shutdown(far()).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn direct_unsent_timeout_records_admission_timeout_and_counts_once() {
+    let (owner, mut peers, _, _) = make_owner();
+    let warm = {
+        let owner = owner.clone();
+        tokio::spawn(async move { owner.run(Request::new("GET").arg("w"), far()).await })
+    };
+    let mut peer = peers.recv().await.unwrap();
+    expect(&mut peer, "*1\r\n$4\r\nPING\r\n").await;
+    peer.write_all(b"+PONG\r\n").await.unwrap();
+    expect(&mut peer, "*2\r\n$3\r\nGET\r\n$1\r\nw\r\n").await;
+    peer.write_all(b"$1\r\nw\r\n").await.unwrap();
+    assert_eq!(bulk(warm.await.unwrap().unwrap()), "w");
+    sleep(Duration::from_millis(1)).await;
+
+    // Hold the single in-flight batch slot with a direct PING.
+    let inflight = {
+        let owner = owner.clone();
+        tokio::spawn(async move { owner.run(Request::new("PING"), far()).await })
+    };
+    expect(&mut peer, "*1\r\n$4\r\nPING\r\n").await;
+
+    let expiring = {
+        let owner = owner.clone();
+        tokio::spawn(async move {
+            owner
+                .run(
+                    Request::new("GET").arg("k"),
+                    Instant::now() + Duration::from_millis(10),
+                )
+                .await
+        })
+    };
+    sleep(Duration::from_millis(20)).await;
+    peer.write_all(b"+PONG\r\n").await.unwrap();
+    assert!(inflight.await.unwrap().is_ok());
+
+    let error = expiring.await.unwrap().unwrap_err();
+    assert!(error.timed_out(), "got {error:?}");
+    assert_eq!(error.sent(), Sent::No);
+
+    let snap = owner.diagnostics().snapshot();
+    assert_eq!(snap.reasons.admission_timeout, 1);
+    assert_eq!(snap.admission_wait.count, 3);
+    let _ = owner.shutdown(far()).await;
 }

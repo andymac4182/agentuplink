@@ -29,10 +29,13 @@ const TYPE_MISMATCH: &str = "Redis reply does not match the requested type";
 const INVALID_UTF8: &str = "Redis reply is not valid UTF-8";
 const INVALID_NUMBER: &str = "Redis reply is not a valid number";
 
+#[cold]
+#[inline(never)]
 fn mismatch() -> Error {
     Error::conversion(TYPE_MISMATCH)
 }
 
+#[inline]
 fn checked(value: Value<'_>) -> Result<Value<'_>, Error> {
     match value {
         Value::Error(line) => Err(Error::answered(line)),
@@ -47,6 +50,75 @@ fn parse_number<T: FromStr>(bytes: &[u8]) -> Result<T, Error> {
         .map_err(|_| Error::conversion(INVALID_NUMBER))
 }
 
+#[inline]
+fn ascii_magnitude(bytes: &[u8]) -> Option<(bool, u128)> {
+    let (negative, digits) = match bytes {
+        [b'-', digits @ ..] => (true, digits),
+        [b'+', ..] => return None,
+        _ => (false, bytes),
+    };
+    if digits.is_empty() {
+        return None;
+    }
+    let mut number = 0_u128;
+    for &byte in digits {
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        number = number
+            .checked_mul(10)?
+            .checked_add(u128::from(byte - b'0'))?;
+    }
+    Some((negative, number))
+}
+
+#[inline]
+fn parse_signed<T>(bytes: &[u8]) -> Result<T, Error>
+where
+    T: FromStr + TryFrom<i128>,
+{
+    let Some((negative, magnitude)) = ascii_magnitude(bytes) else {
+        return parse_number(bytes);
+    };
+    let number = if negative {
+        let minimum = (i128::MAX as u128) + 1;
+        if magnitude > minimum {
+            return parse_number(bytes);
+        }
+        if magnitude == minimum {
+            i128::MIN
+        } else {
+            -(magnitude as i128)
+        }
+    } else {
+        let Ok(number) = i128::try_from(magnitude) else {
+            return parse_number(bytes);
+        };
+        number
+    };
+    match T::try_from(number) {
+        Ok(number) => Ok(number),
+        Err(_) => parse_number(bytes),
+    }
+}
+
+#[inline]
+fn parse_unsigned<T>(bytes: &[u8]) -> Result<T, Error>
+where
+    T: FromStr + TryFrom<u128>,
+{
+    let Some((negative, magnitude)) = ascii_magnitude(bytes) else {
+        return parse_number(bytes);
+    };
+    if negative {
+        return parse_number(bytes);
+    }
+    match T::try_from(magnitude) {
+        Ok(number) => Ok(number),
+        Err(_) => parse_number(bytes),
+    }
+}
+
 fn array(value: Value<'_>) -> Result<Values<'_>, Error> {
     match checked(value)? {
         Value::Array(values) => Ok(values),
@@ -57,24 +129,27 @@ fn array(value: Value<'_>) -> Result<Values<'_>, Error> {
 fn byte(value: Value<'_>) -> Result<u8, Error> {
     match checked(value)? {
         Value::Integer(number) => u8::try_from(number).map_err(|_| mismatch()),
-        Value::Bulk(bytes) | Value::Status(bytes) => parse_number(bytes),
+        Value::Bulk(bytes) | Value::Status(bytes) => parse_unsigned(bytes),
         _ => Err(mismatch()),
     }
 }
 
 impl<'a> Decode<'a> for Value<'a> {
+    #[inline]
     fn decode(value: Value<'a>) -> Result<Self, Error> {
         Ok(value)
     }
 }
 
 impl<'a> Decode<'a> for Values<'a> {
+    #[inline]
     fn decode(value: Value<'a>) -> Result<Self, Error> {
         array(value)
     }
 }
 
 impl<'a> Decode<'a> for &'a [u8] {
+    #[inline]
     fn decode(value: Value<'a>) -> Result<Self, Error> {
         match checked(value)? {
             Value::Status(bytes) | Value::Bulk(bytes) => Ok(bytes),
@@ -84,12 +159,14 @@ impl<'a> Decode<'a> for &'a [u8] {
 }
 
 impl<'a> Decode<'a> for &'a str {
+    #[inline]
     fn decode(value: Value<'a>) -> Result<Self, Error> {
         std::str::from_utf8(<&[u8]>::decode(value)?).map_err(|_| Error::conversion(INVALID_UTF8))
     }
 }
 
 impl<'a> Decode<'a> for String {
+    #[inline]
     fn decode(value: Value<'a>) -> Result<Self, Error> {
         match checked(value)? {
             Value::Status(bytes) | Value::Bulk(bytes) => std::str::from_utf8(bytes)
@@ -102,6 +179,7 @@ impl<'a> Decode<'a> for String {
 }
 
 impl<'a> Decode<'a> for Vec<u8> {
+    #[inline]
     fn decode(value: Value<'a>) -> Result<Self, Error> {
         match checked(value)? {
             Value::Status(bytes) | Value::Bulk(bytes) => Ok(bytes.to_vec()),
@@ -111,16 +189,17 @@ impl<'a> Decode<'a> for Vec<u8> {
     }
 }
 
-macro_rules! decode_integer {
+macro_rules! decode_signed {
     ($($number:ty),+ $(,)?) => {
         $(
             impl<'a> Decode<'a> for $number {
+                #[inline]
                 fn decode(value: Value<'a>) -> Result<Self, Error> {
                     match checked(value)? {
                         Value::Integer(number) => {
                             <$number>::try_from(number).map_err(|_| mismatch())
                         }
-                        Value::Status(bytes) | Value::Bulk(bytes) => parse_number(bytes),
+                        Value::Status(bytes) | Value::Bulk(bytes) => parse_signed(bytes),
                         _ => Err(mismatch()),
                     }
                 }
@@ -129,9 +208,30 @@ macro_rules! decode_integer {
     };
 }
 
-decode_integer!(i8, i16, i32, i64, i128, isize, u16, u32, u64, u128, usize);
+macro_rules! decode_unsigned {
+    ($($number:ty),+ $(,)?) => {
+        $(
+            impl<'a> Decode<'a> for $number {
+                #[inline]
+                fn decode(value: Value<'a>) -> Result<Self, Error> {
+                    match checked(value)? {
+                        Value::Integer(number) => {
+                            <$number>::try_from(number).map_err(|_| mismatch())
+                        }
+                        Value::Status(bytes) | Value::Bulk(bytes) => parse_unsigned(bytes),
+                        _ => Err(mismatch()),
+                    }
+                }
+            }
+        )+
+    };
+}
+
+decode_signed!(i8, i16, i32, i64, i128, isize);
+decode_unsigned!(u16, u32, u64, u128, usize);
 
 impl<'a> Decode<'a> for bool {
+    #[inline]
     fn decode(value: Value<'a>) -> Result<Self, Error> {
         match checked(value)? {
             Value::Null | Value::NullArray => Ok(false),
@@ -145,6 +245,7 @@ impl<'a> Decode<'a> for bool {
 }
 
 impl<'a, T: Decode<'a>> Decode<'a> for Option<T> {
+    #[inline]
     fn decode(value: Value<'a>) -> Result<Self, Error> {
         match value {
             Value::Null | Value::NullArray => Ok(None),
@@ -154,12 +255,14 @@ impl<'a, T: Decode<'a>> Decode<'a> for Option<T> {
 }
 
 impl<'a, T: Decode<'a>> Decode<'a> for Vec<T> {
+    #[inline]
     fn decode(value: Value<'a>) -> Result<Self, Error> {
         array(value)?.map(T::decode).collect()
     }
 }
 
 impl<'a, T: Decode<'a> + Ord> Decode<'a> for BTreeSet<T> {
+    #[inline]
     fn decode(value: Value<'a>) -> Result<Self, Error> {
         match checked(value)? {
             Value::Null | Value::NullArray => Ok(Self::new()),
@@ -174,6 +277,7 @@ where
     K: Decode<'a> + Eq + Hash,
     V: Decode<'a>,
 {
+    #[inline]
     fn decode(value: Value<'a>) -> Result<Self, Error> {
         let values = match checked(value)? {
             Value::Null | Value::NullArray => return Ok(Self::new()),
@@ -198,6 +302,7 @@ where
     K: Decode<'a> + Ord,
     V: Decode<'a>,
 {
+    #[inline]
     fn decode(value: Value<'a>) -> Result<Self, Error> {
         let values = match checked(value)? {
             Value::Null | Value::NullArray => return Ok(Self::new()),
@@ -218,6 +323,7 @@ where
 }
 
 impl<'a> Decode<'a> for () {
+    #[inline]
     fn decode(value: Value<'a>) -> Result<Self, Error> {
         match value {
             Value::Error(line) => Err(Error::answered(line)),
@@ -298,6 +404,30 @@ mod tests {
 
         let error = <(String, String)>::decode(array(b"$1\r\nx\r\n", 1)).unwrap_err();
         assert!(error.is_conversion_error());
+    }
+
+    #[test]
+    fn integer_fast_path_keeps_utf8_and_number_errors_distinct() {
+        assert_eq!(
+            i64::decode(Value::Bulk(b"-9223372036854775808")).unwrap(),
+            i64::MIN
+        );
+        assert_eq!(
+            u64::decode(Value::Bulk(b"18446744073709551615")).unwrap(),
+            u64::MAX
+        );
+
+        let invalid_utf8 = u32::decode(Value::Bulk(b"\xff")).unwrap_err();
+        assert!(invalid_utf8.to_string().starts_with(INVALID_UTF8));
+
+        for bytes in [
+            b"word".as_slice(),
+            b"256",
+            b"340282366920938463463374607431768211456",
+        ] {
+            let invalid_number = i8::decode(Value::Bulk(bytes)).unwrap_err();
+            assert!(invalid_number.to_string().starts_with(INVALID_NUMBER));
+        }
     }
 
     #[test]

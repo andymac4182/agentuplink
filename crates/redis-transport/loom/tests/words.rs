@@ -18,7 +18,7 @@ mod atomics {
 }
 
 use atomics::{AtomicBool, AtomicUsize, Ordering};
-use words::{Gone, Left, Taken};
+use words::{Gone, Left, Retained, Taken};
 
 /// The bound holds, in commands and in bytes, and all that was taken is given
 /// back.
@@ -88,6 +88,79 @@ fn nobody_in_line_sleeps_through_room() {
         }
         taken.step_out();
         leaves.join().unwrap();
+    });
+}
+
+#[test]
+fn retained_slots_and_bytes_obey_their_limits_and_return_to_zero() {
+    model(|| {
+        let retained = Retained::new(4, 10);
+        assert_eq!(retained.enter(), Some((1, 0)));
+        retained.charge(0, 6);
+        assert_eq!(retained.enter(), Some((2, 6)));
+        retained.charge(0, 5);
+        assert_eq!(retained.enter(), None, "bytes over the limit must block");
+
+        assert!(!retained.leave(5));
+        assert_eq!(retained.occupancy(), (1, 6));
+        assert_eq!(retained.enter(), Some((2, 6)));
+        assert!(!retained.leave(6));
+        assert!(!retained.leave(0));
+        assert_eq!(retained.occupancy(), (0, 0));
+    });
+}
+
+#[test]
+fn oversized_retained_charge_cannot_carry_into_the_reply_count() {
+    model(|| {
+        let retained = Retained::new(3, 8);
+        assert_eq!(retained.enter(), Some((1, 0)));
+        retained.charge(0, usize::MAX);
+        assert_eq!(retained.occupancy().0, 1);
+        assert!(retained.enter().is_none());
+        assert!(!retained.leave(usize::MAX));
+        assert_eq!(retained.occupancy(), (0, 0));
+        assert_eq!(retained.enter(), Some((1, 0)));
+        assert!(!retained.leave(0));
+    });
+}
+
+#[test]
+fn custom_limits_outside_the_packed_width_use_the_wide_fallback() {
+    model(|| {
+        let retained = Retained::new(1 << 20, (1_usize << 44) + 32);
+        assert_eq!(retained.enter(), Some((1, 0)));
+        retained.charge(0, (1_usize << 44) + 17);
+        assert_eq!(retained.occupancy(), (1, (1_usize << 44) + 17));
+        assert!(!retained.leave((1_usize << 44) + 17));
+        assert_eq!(retained.occupancy(), (0, 0));
+    });
+}
+
+/// The same `in_line` plus SeqCst-fence handshake as `Taken`: a release either
+/// sees the waiter and wakes it, or the waiter sees the released slot itself.
+#[test]
+fn retained_waiter_does_not_sleep_through_a_released_slot() {
+    model(|| {
+        let retained = Arc::new(Retained::new(1, 1));
+        assert_eq!(retained.enter(), Some((1, 0)));
+        let freed = Arc::new(Notify::new());
+        let leaving = {
+            let (retained, freed) = (Arc::clone(&retained), Arc::clone(&freed));
+            spawn(move || {
+                if retained.leave(0) {
+                    freed.notify();
+                }
+            })
+        };
+        retained.line_up();
+        while retained.enter_from_line().is_none() {
+            freed.wait();
+        }
+        retained.step_out();
+        assert!(!retained.leave(0));
+        leaving.join().unwrap();
+        assert_eq!(retained.occupancy(), (0, 0));
     });
 }
 

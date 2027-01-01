@@ -46,8 +46,9 @@ pub use diagnostics::{Diagnostics, DiagnosticsSnapshot, Gauge, Reasons, TimingSu
 pub use error::{Error, ErrorLine, Kind, Sent, ServerError, Stage, TlsFailure, Violation};
 pub use lease::{LeaseConfig, Leased, Leases};
 pub use mget_snapshot::{
-    Isolation, Member, Plan, Projected, SnapshotError, SnapshotLimits, SnapshotRead, encode_shared,
-    execute_snapshot, plan, project, shared_cost, unshared_cost,
+    Isolation, Member, Plan, Projected, SnapshotError, SnapshotLimits, SnapshotRead,
+    SnapshotScratch, encode_shared, execute_snapshot, plan, plan_and_encode_into, project,
+    project_borrowed, project_into, shared_cost, unshared_cost,
 };
 pub use mode_contract::{ClientMode, Shutdown, ShutdownOutcome, ShutdownSave};
 pub use modes::Exclusive;

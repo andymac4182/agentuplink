@@ -7,41 +7,115 @@
 
 use std::{
     future::poll_fn,
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    },
     task::{Poll, Waker},
 };
 
 use atomic_waker::AtomicWaker;
 use crossbeam_queue::ArrayQueue;
 
-use crate::request::Parcel;
+use crate::{request::Parcel, words::Gone};
 
 /// None if the task lost the parcel before returning it.
 pub(crate) type Answer = Option<Box<Parcel>>;
 
-const PARCELS: usize = 1024;
+const LARGE_POOL_BUFFERS: usize = 128;
+const LARGE_POOL_BYTES: usize = 1024 * 1024;
+const LOOSE_BUFFER: usize = 8 * 1024;
+const KEPT_BUFFER: usize = 128 * 1024;
 
-fn parcels() -> &'static ArrayQueue<Box<Parcel>> {
-    static POOL: OnceLock<ArrayQueue<Box<Parcel>>> = OnceLock::new();
-    POOL.get_or_init(|| ArrayQueue::new(PARCELS))
+struct LargeBuffers {
+    large: ArrayQueue<Vec<u8>>,
+    bytes: AtomicUsize,
 }
 
-pub(crate) fn take_parcel(sent: std::sync::Arc<crate::words::Gone>) -> Box<Parcel> {
-    if let Some(mut parcel) = parcels().pop() {
-        parcel.bytes.clear();
-        parcel.commands = 0;
-        parcel.outcome = Ok(());
-        parcel.sent = sent;
-        parcel.detach();
-        parcel
-    } else {
-        Box::new(Parcel::fresh(sent))
+static LARGE_POOL: OnceLock<LargeBuffers> = OnceLock::new();
+
+fn large_buffers() -> &'static LargeBuffers {
+    LARGE_POOL.get_or_init(|| LargeBuffers {
+        large: ArrayQueue::new(LARGE_POOL_BUFFERS),
+        bytes: AtomicUsize::new(0),
+    })
+}
+
+/// Take a reusable large reply buffer only when its capacity can cover `want`.
+pub(crate) fn take_large(want: usize) -> Option<Vec<u8>> {
+    if want <= LOOSE_BUFFER || want > KEPT_BUFFER {
+        return None;
+    }
+    let pool = large_buffers();
+    let attempts = pool.large.len();
+    for _ in 0..attempts {
+        let Some(mut bytes) = pool.large.pop() else {
+            break;
+        };
+        let capacity = bytes.capacity();
+        if capacity >= want {
+            pool.bytes.fetch_sub(capacity, Ordering::AcqRel);
+            bytes.clear();
+            return Some(bytes);
+        }
+        if pool.large.push(bytes).is_err() {
+            pool.bytes.fetch_sub(capacity, Ordering::AcqRel);
+        }
+    }
+    None
+}
+
+/// Return an unused large reply allocation under the process-wide 1 MiB cap.
+pub(crate) fn keep_large(mut bytes: Vec<u8>) {
+    let capacity = bytes.capacity();
+    if !(LOOSE_BUFFER < capacity && capacity <= KEPT_BUFFER) {
+        return;
+    }
+    bytes.clear();
+    let pool = large_buffers();
+
+    // A queue entry can be displaced either by the byte cap or by the slot
+    // cap. Bound retries because other threads may change both at once; an
+    // incoming buffer is expendable when contention persists.
+    for _ in 0..LARGE_POOL_BUFFERS {
+        let used = pool.bytes.load(Ordering::Relaxed);
+        if let Some(after) = used
+            .checked_add(capacity)
+            .filter(|after| *after <= LARGE_POOL_BYTES)
+            && pool
+                .bytes
+                .compare_exchange(used, after, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        {
+            match pool.large.push(bytes) {
+                Ok(()) => return,
+                Err(returned) => {
+                    bytes = returned;
+                    pool.bytes.fetch_sub(capacity, Ordering::AcqRel);
+                }
+            }
+        }
+
+        if let Some(oldest) = pool.large.pop() {
+            pool.bytes.fetch_sub(oldest.capacity(), Ordering::AcqRel);
+        }
+    }
+}
+
+/// Release the bounded reply pool when a shared driver has been idle.
+pub(crate) fn trim_large() {
+    let Some(pool) = LARGE_POOL.get() else {
+        return;
+    };
+    while let Some(bytes) = pool.large.pop() {
+        pool.bytes.fetch_sub(bytes.capacity(), Ordering::AcqRel);
     }
 }
 
 pub(crate) struct Home {
     slot: ArrayQueue<Answer>,
     waker: AtomicWaker,
+    pub(crate) sent: Gone,
 }
 
 impl Home {
@@ -49,6 +123,7 @@ impl Home {
         Arc::new(Self {
             slot: ArrayQueue::new(1),
             waker: AtomicWaker::new(),
+            sent: Gone::new(),
         })
     }
 
@@ -65,15 +140,25 @@ impl Home {
     }
 
     pub(crate) async fn recv(&self) -> Answer {
-        struct Release<'a>(&'a Home);
+        struct Release<'a> {
+            home: &'a Home,
+            completed: bool,
+        }
         impl Drop for Release<'_> {
             fn drop(&mut self) {
-                // A dropped waiter must not keep the caller's waker.
-                self.0.waker.take();
+                if !self.completed {
+                    // A dropped waiter must not keep the caller's waker.
+                    self.home.waker.take();
+                }
             }
         }
-        let _release = Release(self);
-        poll_fn(|context| self.poll_recv(context.waker())).await
+        let mut release = Release {
+            home: self,
+            completed: false,
+        };
+        let answer = poll_fn(|context| self.poll_recv(context.waker())).await;
+        release.completed = true;
+        answer
     }
 
     fn poll_recv(&self, waker: &Waker) -> Poll<Answer> {

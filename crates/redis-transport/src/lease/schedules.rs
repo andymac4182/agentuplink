@@ -269,7 +269,7 @@ async fn checkout(leases: &Pool, owner: &mut Owner<Check, Local>) -> Leased<Dupl
     };
     owner.line.push_back(want);
     let connection = owner.factory.connect(deadline).await.unwrap();
-    owner.rest(Some(connection));
+    owner.rest(Some(Box::new(connection)));
     assert!(owner.serve().is_none());
     request.await.unwrap()
 }

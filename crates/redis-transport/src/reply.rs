@@ -6,7 +6,6 @@
 
 use crate::error::{ErrorLine, Violation};
 
-// The standalone scanner harness loads this file by path.
 #[path = "reply/allowance.rs"]
 mod allowance;
 pub(crate) use allowance::LEAST;
@@ -168,35 +167,275 @@ impl Scanner {
     pub(crate) fn scan(&mut self, input: &[u8], owed: usize) -> Result<Scan, Violation> {
         debug_assert!(owed > 0);
         // An invalid byte outside this request's budget must not change
-        // the error just because it arrived in the same read. Bound both
-        // whole_value and the incremental path before either looks ahead.
+        // the error just because it arrived in the same read.
         let input = &input[..input.len().min(self.bytes)];
-        let mut state = self.state;
-        let mut at = 0;
-        while let Some(&byte) = input.get(at) {
-            match state {
-                State::Marker => {
-                    if self.depth == 0 {
-                        self.values = self.values.checked_sub(1).ok_or(Violation::Limit)?;
+        if self.state != State::Marker {
+            return self.scan_slow(input, owed);
+        }
+        if self.depth == 0 && !input.is_empty() {
+            let first = input[0];
+            if first == b'$' {
+                if let Some(end) = scan_short_bulk_end(input, 0) {
+                    self.values = self.values.checked_sub(1).ok_or(Violation::Limit)?;
+                    return self.whole(end, owed);
+                }
+            } else if first == b'+'
+                && input.len() >= 5
+                && input[1] == b'O'
+                && input[2] == b'K'
+                && input[3] == b'\r'
+                && input[4] == b'\n'
+                && self.limits.line >= 2
+            {
+                self.values = self.values.checked_sub(1).ok_or(Violation::Limit)?;
+                return self.whole(5, owed);
+            }
+        }
+        self.scan_fast(input, owed)
+    }
+
+    #[inline(never)]
+    fn scan_fast(&mut self, input: &[u8], owed: usize) -> Result<Scan, Violation> {
+        let mut at = 0usize;
+        let mut depth = self.depth;
+        let mut open_top = if depth == 0 { 0 } else { self.open[depth - 1] };
+        let rem_bytes = self.bytes;
+        let mut rem_values = self.values;
+
+        while at < input.len() {
+            if depth > 0 && open_top > 0 {
+                while at < input.len() {
+                    let end = match input[at] {
+                        b'$' => {
+                            let Some(end) = scan_short_bulk_end(input, at) else {
+                                return self.scan_slow_from(
+                                    input, at, owed, rem_bytes, rem_values, depth, open_top,
+                                );
+                            };
+                            end
+                        }
+                        b':' => {
+                            let Some(end) = scan_short_integer_end(input, at) else {
+                                return self.scan_slow_from(
+                                    input, at, owed, rem_bytes, rem_values, depth, open_top,
+                                );
+                            };
+                            end
+                        }
+                        _ => break,
+                    };
+
+                    at = end;
+                    if open_top > 1 {
+                        open_top -= 1;
+                        continue;
                     }
-                    if let Some(end) = whole_value(&input[at..]) {
-                        at += end;
-                        if self.value_ends() {
-                            return self.whole(at, owed);
+                    if depth == 1 {
+                        return self.whole_local(at, owed, rem_bytes, rem_values, 0);
+                    }
+                    if finish_value(&self.open, &mut depth, &mut open_top) {
+                        return self.whole_local(at, owed, rem_bytes, rem_values, depth);
+                    }
+                    if depth == 0 {
+                        break;
+                    }
+                }
+            }
+            if at == input.len() {
+                break;
+            }
+
+            if depth == 0 {
+                rem_values = rem_values.checked_sub(1).ok_or(Violation::Limit)?;
+            }
+
+            match input[at] {
+                b'$' => {
+                    if let Some(end) = scan_short_bulk_end(input, at) {
+                        at = end;
+                        if finish_value(&self.open, &mut depth, &mut open_top) {
+                            return self.whole_local(at, owed, rem_bytes, rem_values, depth);
                         }
                         continue;
                     }
-                    at += 1;
-                    let number = |of| State::Number {
-                        of,
-                        sign: None,
-                        digits: 0,
-                        value: 0,
+                    return self
+                        .scan_slow_from(input, at, owed, rem_bytes, rem_values, depth, open_top);
+                }
+                b':' => {
+                    let Some(end) = scan_short_integer_end(input, at) else {
+                        return self.scan_slow_from(
+                            input, at, owed, rem_bytes, rem_values, depth, open_top,
+                        );
                     };
+                    at = end;
+                    if finish_value(&self.open, &mut depth, &mut open_top) {
+                        return self.whole_local(at, owed, rem_bytes, rem_values, depth);
+                    }
+                    continue;
+                }
+                b'*' => {
+                    let Some(next) = input.get(at + 1).copied() else {
+                        return self.scan_slow_from(
+                            input, at, owed, rem_bytes, rem_values, depth, open_top,
+                        );
+                    };
+                    let first_digit = next.wrapping_sub(b'0');
+                    if first_digit < 10 {
+                        let Some((count, header_end)) =
+                            scan_short_len_after_first(input, at + 1, first_digit)
+                        else {
+                            return self.scan_slow_from(
+                                input, at, owed, rem_bytes, rem_values, depth, open_top,
+                            );
+                        };
+                        let Ok(count) = fits_local(rem_bytes, count as u64, LEAST, header_end)
+                        else {
+                            return self.scan_slow_from(
+                                input, at, owed, rem_bytes, rem_values, depth, open_top,
+                            );
+                        };
+                        if depth >= self.limits.depth {
+                            return self.scan_slow_from(
+                                input, at, owed, rem_bytes, rem_values, depth, open_top,
+                            );
+                        }
+                        let Some(next_values) = rem_values.checked_sub(count) else {
+                            return self.scan_slow_from(
+                                input, at, owed, rem_bytes, rem_values, depth, open_top,
+                            );
+                        };
+                        rem_values = next_values;
+                        at = header_end;
+                        if count > 0 {
+                            let child_open = count as u32;
+                            if depth > 0 {
+                                self.open[depth - 1] = open_top;
+                            }
+                            self.open[depth] = child_open;
+                            depth += 1;
+                            open_top = child_open;
+                            continue;
+                        }
+                        if finish_value(&self.open, &mut depth, &mut open_top) {
+                            return self.whole_local(at, owed, rem_bytes, rem_values, depth);
+                        }
+                        continue;
+                    }
+                    if next == b'-' && input.get(at + 1..at + 5) == Some(&b"-1\r\n"[..]) {
+                        at += 5;
+                        if finish_value(&self.open, &mut depth, &mut open_top) {
+                            return self.whole_local(at, owed, rem_bytes, rem_values, depth);
+                        }
+                        continue;
+                    }
+                    return self
+                        .scan_slow_from(input, at, owed, rem_bytes, rem_values, depth, open_top);
+                }
+                b'+' | b'-' => {
+                    let start = at + 1;
+                    let mut end = start;
+                    while end < input.len() && !matches!(input[end], b'\r' | b'\n') {
+                        end += 1;
+                    }
+                    let length = end - start;
+                    if length > self.limits.line {
+                        return Err(Violation::Limit);
+                    }
+                    if end < input.len()
+                        && input[end] == b'\r'
+                        && input.get(end + 1) == Some(&b'\n')
+                    {
+                        at = end + 2;
+                        if finish_value(&self.open, &mut depth, &mut open_top) {
+                            return self.whole_local(at, owed, rem_bytes, rem_values, depth);
+                        }
+                        continue;
+                    }
+                    return self
+                        .scan_slow_from(input, at, owed, rem_bytes, rem_values, depth, open_top);
+                }
+                _ => return Err(Violation::Syntax),
+            }
+        }
+
+        if at >= rem_bytes {
+            return Err(Violation::Limit);
+        }
+        self.state = State::Marker;
+        self.bytes = rem_bytes - at;
+        self.values = rem_values;
+        self.depth = depth;
+        if depth > 0 {
+            self.open[depth - 1] = open_top;
+        }
+        Ok(Scan::More)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn scan_slow_from(
+        &mut self,
+        input: &[u8],
+        at: usize,
+        owed: usize,
+        rem_bytes: usize,
+        mut rem_values: usize,
+        depth: usize,
+        open_top: u32,
+    ) -> Result<Scan, Violation> {
+        if depth == 0 {
+            rem_values += 1;
+        }
+        self.bytes = rem_bytes - at;
+        self.values = rem_values;
+        self.depth = depth;
+        if depth > 0 {
+            self.open[depth - 1] = open_top;
+        }
+        self.state = State::Marker;
+        match self.scan_slow(&input[at..], owed)? {
+            Scan::Whole(end) => Ok(Scan::Whole(at + end)),
+            Scan::More => Ok(Scan::More),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn scan_slow(&mut self, input: &[u8], owed: usize) -> Result<Scan, Violation> {
+        let input = &input[..input.len().min(self.bytes)];
+        let mut state = self.state;
+        let mut at = 0;
+        let mut depth = self.depth;
+        let mut open_top = if depth == 0 { 0 } else { self.open[depth - 1] };
+        let rem_bytes = self.bytes;
+        let mut rem_values = self.values;
+        while at < input.len() {
+            let byte = input[at];
+            match state {
+                State::Marker => {
+                    if depth == 0 {
+                        rem_values = rem_values.checked_sub(1).ok_or(Violation::Limit)?;
+                    }
+                    at += 1;
                     state = match byte {
-                        b'$' => number(Of::Bulk),
-                        b':' => number(Of::Integer),
-                        b'*' => number(Of::Array),
+                        b'$' => State::Number {
+                            of: Of::Bulk,
+                            sign: None,
+                            digits: 0,
+                            value: 0,
+                        },
+                        b':' => State::Number {
+                            of: Of::Integer,
+                            sign: None,
+                            digits: 0,
+                            value: 0,
+                        },
+                        b'*' => State::Number {
+                            of: Of::Array,
+                            sign: None,
+                            digits: 0,
+                            value: 0,
+                        },
                         b'+' | b'-' => State::Text {
                             left: self.limits.line,
                         },
@@ -213,8 +452,7 @@ impl Scanner {
                     loop {
                         match next {
                             b'0'..=b'9' if digits < 19 => {
-                                // A padded integer can have more than 19 bytes but at
-                                // most 19 significant digits. Still charge every byte.
+                                // A padded integer can have more than 19 bytes but at most 19 significant digits.
                                 if of == Of::Integer && value == 0 {
                                     digits = 0;
                                 }
@@ -240,7 +478,7 @@ impl Scanner {
                             _ => return Err(Violation::Syntax),
                         }
                         at += 1;
-                        let Some(&byte) = input.get(at) else {
+                        let Some(&next_byte) = input.get(at) else {
                             state = State::Number {
                                 of,
                                 sign,
@@ -249,7 +487,7 @@ impl Scanner {
                             };
                             break;
                         };
-                        next = byte;
+                        next = next_byte;
                     }
                 }
                 State::NumberEnd {
@@ -268,10 +506,8 @@ impl Scanner {
                         }
                         (Of::Bulk | Of::Array, true, 1) => true,
                         (Of::Bulk, false, _) => {
-                            // A non-null bulk needs a trailing CRLF even
-                            // when empty. Check it before waiting for a body.
                             let overhead = at.checked_add(2).ok_or(Violation::Limit)?;
-                            let left = self.fits(value, 1, overhead)?;
+                            let left = fits_local(rem_bytes, value, 1, overhead)?;
                             state = if left == 0 {
                                 State::BodyReturn
                             } else {
@@ -280,15 +516,20 @@ impl Scanner {
                             false
                         }
                         (Of::Array, false, _) => {
-                            let count = self.fits(value, LEAST, at)?;
-                            if self.depth >= self.limits.depth {
+                            let count = fits_local(rem_bytes, value, LEAST, at)?;
+                            if depth >= self.limits.depth {
                                 return Err(Violation::Limit);
                             }
-                            self.values = self.values.checked_sub(count).ok_or(Violation::Limit)?;
+                            rem_values = rem_values.checked_sub(count).ok_or(Violation::Limit)?;
                             if count > 0 {
-                                self.open[self.depth] =
+                                let child_open =
                                     u32::try_from(count).map_err(|_| Violation::Limit)?;
-                                self.depth += 1;
+                                if depth > 0 {
+                                    self.open[depth - 1] = open_top;
+                                }
+                                self.open[depth] = child_open;
+                                depth += 1;
+                                open_top = child_open;
                                 state = State::Marker;
                             }
                             count == 0
@@ -296,18 +537,15 @@ impl Scanner {
                         _ => return Err(Violation::Syntax),
                     };
                     if ended {
-                        if self.value_ends() {
-                            return self.whole(at, owed);
+                        if finish_value(&self.open, &mut depth, &mut open_top) {
+                            return self.whole_local(at, owed, rem_bytes, rem_values, depth);
                         }
                         state = State::Marker;
                     }
                 }
                 State::Text { left } => {
                     let rest = &input[at..];
-                    let end = rest
-                        .iter()
-                        .position(|byte| matches!(byte, b'\r' | b'\n'))
-                        .unwrap_or(rest.len());
+                    let end = line_ending(rest);
                     let left = left.checked_sub(end).ok_or(Violation::Limit)?;
                     at += end;
                     state = match input.get(at) {
@@ -340,41 +578,28 @@ impl Scanner {
                         return Err(Violation::Framing);
                     }
                     at += 1;
-                    if self.value_ends() {
-                        return self.whole(at, owed);
+                    if finish_value(&self.open, &mut depth, &mut open_top) {
+                        return self.whole_local(at, owed, rem_bytes, rem_values, depth);
                     }
                     state = State::Marker;
                 }
             }
         }
-        // Only a final reply may consume the last byte via whole(). Here at
-        // least one more byte is required, even if the peer stays silent.
-        if at >= self.bytes {
+        if at >= rem_bytes {
             return Err(Violation::Limit);
         }
         self.state = state;
-        self.bytes -= at;
+        self.bytes = rem_bytes - at;
+        self.values = rem_values;
+        self.depth = depth;
+        if depth > 0 {
+            self.open[depth - 1] = open_top;
+        }
         Ok(Scan::More)
     }
 
-    /// Check the declared items against the bytes left after this piece's
-    /// prefix and any mandatory trailer. Charge bytes only as they arrive.
-    fn fits(&self, count: u64, size: usize, overhead: usize) -> Result<usize, Violation> {
-        allowance::declared_items(self.bytes, count, size, overhead).ok_or(Violation::Limit)
-    }
-
     /// One value more is whole.  Says whether that ends the answer.
-    fn value_ends(&mut self) -> bool {
-        while let Some(last) = self.depth.checked_sub(1) {
-            self.open[last] -= 1;
-            if self.open[last] > 0 {
-                return false;
-            }
-            self.depth = last;
-        }
-        true
-    }
-
+    #[inline(always)]
     fn whole(&mut self, at: usize, owed: usize) -> Result<Scan, Violation> {
         self.state = State::Marker;
         self.bytes = self.bytes.checked_sub(at).ok_or(Violation::Limit)?;
@@ -383,6 +608,182 @@ impl Scanner {
         }
         Ok(Scan::Whole(at))
     }
+
+    #[inline(always)]
+    fn whole_local(
+        &mut self,
+        at: usize,
+        owed: usize,
+        rem_bytes: usize,
+        rem_values: usize,
+        depth: usize,
+    ) -> Result<Scan, Violation> {
+        self.bytes = rem_bytes;
+        self.values = rem_values;
+        self.depth = depth;
+        self.whole(at, owed)
+    }
+}
+
+#[inline(always)]
+fn fits_local(
+    rem_bytes: usize,
+    count: u64,
+    size: usize,
+    overhead: usize,
+) -> Result<usize, Violation> {
+    allowance::declared_items(rem_bytes, count, size, overhead).ok_or(Violation::Limit)
+}
+
+#[inline(always)]
+fn scan_short_len_after_first(
+    input: &[u8],
+    start: usize,
+    first_digit: u8,
+) -> Option<(usize, usize)> {
+    if first_digit == 0 {
+        return (input.get(start + 1) == Some(&b'\r') && input.get(start + 2) == Some(&b'\n'))
+            .then_some((0, start + 3));
+    }
+
+    let mut end = start + 1;
+    let mut number = usize::from(first_digit);
+    let mut digits = 1usize;
+    loop {
+        let byte = *input.get(end)?;
+        let digit = byte.wrapping_sub(b'0');
+        if digit < 10 {
+            if digits == 7 {
+                return None;
+            }
+            number = number * 10 + usize::from(digit);
+            digits += 1;
+            end += 1;
+        } else if byte == b'\r' && input.get(end + 1) == Some(&b'\n') {
+            return Some((number, end + 2));
+        } else {
+            return None;
+        }
+    }
+}
+
+#[inline(always)]
+fn scan_short_bulk_end(input: &[u8], at: usize) -> Option<usize> {
+    let next = *input.get(at + 1)?;
+    let first_digit = next.wrapping_sub(b'0');
+    if first_digit < 10 {
+        let (body, header_end) = scan_short_len_after_first(input, at + 1, first_digit)?;
+        if input.len() - header_end < body + 2 {
+            return None;
+        }
+        let body_end = header_end + body;
+        if input[body_end] == b'\r' && input[body_end + 1] == b'\n' {
+            return Some(body_end + 2);
+        }
+        return None;
+    }
+    if next == b'-' && input.get(at + 1..at + 5) == Some(&b"-1\r\n"[..]) {
+        return Some(at + 5);
+    }
+    None
+}
+
+#[inline(always)]
+fn scan_short_integer_end(input: &[u8], at: usize) -> Option<usize> {
+    let mut end = at + 1;
+    if input.get(end) == Some(&b'-') {
+        end += 1;
+    }
+    let mut digits = 0usize;
+    loop {
+        let byte = *input.get(end)?;
+        let digit = byte.wrapping_sub(b'0');
+        if digit < 10 {
+            if digits == 0
+                && digit == 0
+                && input
+                    .get(end + 1)
+                    .is_some_and(|next| next.wrapping_sub(b'0') < 10)
+            {
+                return None;
+            }
+            if digits == 18 {
+                return None;
+            }
+            digits += 1;
+            end += 1;
+        } else if byte == b'\r' && digits > 0 && input.get(end + 1) == Some(&b'\n') {
+            return Some(end + 2);
+        } else {
+            return None;
+        }
+    }
+}
+
+#[inline(always)]
+fn finish_value(open: &[u32; DEPTH], depth: &mut usize, open_top: &mut u32) -> bool {
+    if *depth == 0 {
+        return true;
+    }
+    *open_top -= 1;
+    if *open_top > 0 {
+        return false;
+    }
+    loop {
+        *depth -= 1;
+        if *depth == 0 {
+            *open_top = 0;
+            return true;
+        }
+        *open_top = open[*depth - 1] - 1;
+        if *open_top > 0 {
+            return false;
+        }
+    }
+}
+
+#[inline]
+fn line_ending(bytes: &[u8]) -> usize {
+    if bytes.len() < 8 {
+        return bytes
+            .iter()
+            .position(|byte| matches!(byte, b'\r' | b'\n'))
+            .unwrap_or(bytes.len());
+    }
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    for (index, chunk) in chunks.iter().enumerate() {
+        let word = u64::from_ne_bytes(*chunk);
+        let cr = zero_byte_mask(word ^ 0x0d0d_0d0d_0d0d_0d0d);
+        let lf = zero_byte_mask(word ^ 0x0a0a_0a0a_0a0a_0a0a);
+        let hits = cr | lf;
+        if hits != 0 {
+            let byte = if cfg!(target_endian = "little") {
+                hits.trailing_zeros() / 8
+            } else {
+                hits.leading_zeros() / 8
+            };
+            let byte = usize::try_from(byte).expect("byte index fits usize");
+            if matches!(chunk[byte], b'\r' | b'\n') {
+                return index * 8 + byte;
+            }
+            if let Some(byte) = chunk
+                .iter()
+                .position(|value| matches!(value, b'\r' | b'\n'))
+            {
+                return index * 8 + byte;
+            }
+        }
+    }
+    chunks.len() * 8
+        + tail
+            .iter()
+            .position(|byte| matches!(byte, b'\r' | b'\n'))
+            .unwrap_or(tail.len())
+}
+
+#[inline]
+fn zero_byte_mask(value: u64) -> u64 {
+    value.wrapping_sub(0x0101_0101_0101_0101) & !value & 0x8080_8080_8080_8080
 }
 
 /// A value of an answer, read where it lies.
@@ -418,6 +819,7 @@ pub struct Values<'a> {
 
 impl<'a> Values<'a> {
     /// `count` whole values that a [`Scanner`] has passed.
+    #[inline]
     pub(crate) fn new(scanned: &'a [u8], count: usize) -> Self {
         Self {
             rest: scanned,
@@ -425,31 +827,159 @@ impl<'a> Values<'a> {
         }
     }
 
+    #[inline]
+    pub(crate) fn remaining_len(&self) -> usize {
+        self.rest.len()
+    }
+
+    #[inline]
+    pub(crate) fn is_exhausted(&self) -> bool {
+        self.left == 0 && self.rest.is_empty()
+    }
+
+    #[inline]
     #[must_use]
     pub fn len(&self) -> usize {
         self.left
     }
 
+    #[inline]
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.left == 0
+    }
+
+    #[inline(never)]
+    fn next_array(&mut self) -> Option<Value<'a>> {
+        let bytes = self.rest;
+        let rest = bytes.get(1..)?;
+        let mut at = 0usize;
+        let mut count = 0usize;
+        while let Some(&b) = rest.get(at) {
+            let d = b.wrapping_sub(b'0');
+            if d < 10 {
+                if at == 7 {
+                    return self.next_slow();
+                }
+                count = count * 10 + usize::from(d);
+                at += 1;
+            } else {
+                if b == b'\r' && at > 0 && rest.get(at + 1) == Some(&b'\n') {
+                    let after = at + 3;
+                    let values = Values {
+                        rest: &bytes[after..],
+                        left: count,
+                    };
+                    let left = self.left.checked_sub(1)?;
+                    if left == 0 {
+                        self.left = 0;
+                        return Some(Value::Array(values));
+                    }
+                    let end = after.checked_add(length(values)?)?;
+                    self.rest = bytes.get(end..)?;
+                    self.left = left;
+                    return Some(Value::Array(values));
+                }
+                break;
+            }
+        }
+        self.next_slow()
+    }
+
+    #[inline(never)]
+    fn next_slow(&mut self) -> Option<Value<'a>> {
+        let left = self.left.checked_sub(1)?;
+        let (value, end) = read(self.rest)?;
+        if matches!(value, Value::Array(_)) && left == 0 {
+            self.left = left;
+            return Some(value);
+        }
+        let end = match value {
+            Value::Array(values) => end.checked_add(length(values)?)?,
+            _ => end,
+        };
+        let rest = self.rest.get(end..)?;
+        self.left = left;
+        self.rest = rest;
+        Some(value)
     }
 }
 
 impl<'a> Iterator for Values<'a> {
     type Item = Value<'a>;
 
+    #[inline]
     fn next(&mut self) -> Option<Value<'a>> {
-        self.left = self.left.checked_sub(1)?;
-        let (value, end) = read(self.rest)?;
-        let end = match value {
-            // Nobody reads on after the last one.
-            Value::Array(_) if self.left == 0 => return Some(value),
-            Value::Array(values) => end + length(values)?,
-            _ => end,
-        };
-        self.rest = self.rest.get(end..)?;
-        Some(value)
+        if self.left == 0 {
+            return None;
+        }
+        let bytes = self.rest;
+        match *bytes.first()? {
+            b'$' => {
+                let rest = &bytes[1..];
+                if rest.starts_with(b"-1\r\n") {
+                    self.left -= 1;
+                    self.rest = &bytes[5..];
+                    return Some(Value::Null);
+                }
+                let mut at = 0usize;
+                let mut len = 0usize;
+                while let Some(&b) = rest.get(at) {
+                    let d = b.wrapping_sub(b'0');
+                    if d < 10 {
+                        if at == 7 {
+                            return self.next_slow();
+                        }
+                        len = len * 10 + usize::from(d);
+                        at += 1;
+                    } else {
+                        if b == b'\r' && at > 0 && rest.get(at + 1) == Some(&b'\n') {
+                            let after = at + 3;
+                            let body_end = after + len;
+                            let end = body_end + 2;
+                            if end <= bytes.len() {
+                                self.left -= 1;
+                                self.rest = &bytes[end..];
+                                return Some(Value::Bulk(&bytes[after..body_end]));
+                            }
+                        }
+                        break;
+                    }
+                }
+                self.next_slow()
+            }
+            b':' => {
+                let rest = &bytes[1..];
+                let (negative, mut at) = match rest.first().copied() {
+                    Some(b'-') => (true, 1usize),
+                    Some(b'0'..=b'9') => (false, 0usize),
+                    _ => return self.next_slow(),
+                };
+                let start = at;
+                let mut mag = 0u64;
+                while let Some(&b) = rest.get(at) {
+                    let d = b.wrapping_sub(b'0');
+                    if d < 10 {
+                        if at - start == 18 {
+                            return self.next_slow();
+                        }
+                        mag = mag * 10 + u64::from(d);
+                        at += 1;
+                    } else {
+                        if b == b'\r' && at > start && rest.get(at + 1) == Some(&b'\n') {
+                            let value = if negative { -(mag as i64) } else { mag as i64 };
+                            self.left -= 1;
+                            self.rest = &bytes[at + 3..];
+                            return Some(Value::Integer(value));
+                        }
+                        break;
+                    }
+                }
+                self.next_slow()
+            }
+            b'*' => self.next_array(),
+            _ => self.next_slow(),
+        }
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -457,136 +987,263 @@ impl<'a> Iterator for Values<'a> {
     }
 }
 
+impl ExactSizeIterator for Values<'_> {}
+
 /// How many bytes these values take, with all that is in them.
+#[inline]
 fn length(values: Values<'_>) -> Option<usize> {
-    let (mut left, mut at) = (values.left, 0);
+    let rest = values.rest;
+    let (mut left, mut at) = (values.left, 0usize);
     while left > 0 {
-        let bytes = values.rest.get(at..)?;
         left -= 1;
-        if let b'+' | b'-' = bytes.first()? {
-            at += bytes.iter().position(|byte| *byte == b'\n')? + 1;
-            continue;
-        }
-        let (negative, number, after) = number(bytes)?;
-        at += after;
-        match bytes.first()? {
-            b'$' if !negative => at += usize::try_from(number).ok()? + 2,
-            b'*' if !negative => left += usize::try_from(number).ok()?,
-            _ => {}
+        let marker = *rest.get(at)?;
+        match marker {
+            b':' | b'+' | b'-' => {
+                let mut pos = at + 1;
+                while pos < rest.len() && rest[pos] != b'\n' {
+                    pos += 1;
+                }
+                if pos == rest.len() {
+                    return None;
+                }
+                at = pos + 1;
+            }
+            b'$' | b'*' => {
+                let (negative, number, after) = {
+                    let mut end = at + 1;
+                    if rest
+                        .get(end)
+                        .is_some_and(|byte| byte.wrapping_sub(b'0') < 10)
+                    {
+                        let mut number = 0usize;
+                        let mut digits = 0usize;
+                        loop {
+                            let byte = *rest.get(end)?;
+                            let digit = byte.wrapping_sub(b'0');
+                            if digit < 10 {
+                                if digits == 7 {
+                                    break parse_scanned_len(rest.get(at + 1..)?)?;
+                                }
+                                number = number * 10 + usize::from(digit);
+                                digits += 1;
+                                end += 1;
+                            } else if byte == b'\r'
+                                && digits > 0
+                                && rest.get(end + 1) == Some(&b'\n')
+                            {
+                                break (false, number, end + 2 - at);
+                            } else {
+                                return None;
+                            }
+                        }
+                    } else {
+                        parse_scanned_len(rest.get(at + 1..)?)?
+                    }
+                };
+                at = at.checked_add(after)?;
+                match (marker, negative) {
+                    (b'$', false) => {
+                        at = at.checked_add(number)?.checked_add(2)?;
+                    }
+                    (b'*', false) => {
+                        left = left.checked_add(number)?;
+                    }
+                    (b'$' | b'*', true) => {}
+                    _ => return None,
+                }
+            }
+            _ => return None,
         }
     }
     Some(at)
 }
 
-/// The value at the front and where it ends.  An array ends after its head.
+/// A validated bulk or array length and its offset from the marker.
+#[inline]
+fn parse_scanned_len(rest: &[u8]) -> Option<(bool, usize, usize)> {
+    if *rest.first()? == b'-' {
+        if rest.starts_with(b"-1\r\n") {
+            return Some((true, 0, 5));
+        }
+        return parse_scanned_null_len(rest);
+    }
+
+    let mut at = 0usize;
+    let mut number = 0usize;
+    loop {
+        match *rest.get(at)? {
+            digit @ b'0'..=b'9' if at < 9 => {
+                number = number * 10 + usize::from(digit - b'0');
+                at += 1;
+            }
+            digit @ b'0'..=b'9' if at < 19 => {
+                number = number
+                    .checked_mul(10)?
+                    .checked_add(usize::from(digit - b'0'))?;
+                at += 1;
+            }
+            b'\r' if at > 0 && rest.get(at.checked_add(1)?) == Some(&b'\n') => {
+                return Some((false, number, at.checked_add(3)?));
+            }
+            _ => return None,
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn parse_scanned_null_len(rest: &[u8]) -> Option<(bool, usize, usize)> {
+    let mut at = 1usize;
+    let mut number = 0u64;
+    let mut digits = 0usize;
+    loop {
+        match *rest.get(at)? {
+            digit @ b'0'..=b'9' if digits < 19 => {
+                number = number * 10 + u64::from(digit - b'0');
+                digits += 1;
+                at += 1;
+            }
+            b'\r' if digits > 0 && number == 1 && rest.get(at.checked_add(1)?) == Some(&b'\n') => {
+                return Some((true, 0, at.checked_add(3)?));
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// The value at the front and where it ends. An array ends after its head.
+#[inline]
 fn read(bytes: &[u8]) -> Option<(Value<'_>, usize)> {
-    let marker = *bytes.first()?;
-    if let b'+' | b'-' = marker {
-        let line = bytes.iter().position(|byte| *byte == b'\r')?;
-        let text = &bytes[1..line];
-        let value = if marker == b'+' {
-            Value::Status(text)
-        } else {
-            Value::Error(ErrorLine::new(text))
-        };
-        return Some((value, line + 2));
-    }
-    let (negative, number, after) = number(bytes)?;
-    Some(match (marker, negative) {
-        (b':', false) => (Value::Integer(i64::try_from(number).ok()?), after),
-        (b':', true) => (Value::Integer(0_i64.checked_sub_unsigned(number)?), after),
-        (b'$', true) => (Value::Null, after),
-        (b'*', true) => (Value::NullArray, after),
-        (b'$', false) => {
-            let end = after.checked_add(usize::try_from(number).ok()?)?;
-            (Value::Bulk(bytes.get(after..end)?), end + 2)
+    match *bytes.first()? {
+        marker @ (b'$' | b'*') => {
+            let (negative, length, after) = parse_scanned_len(bytes.get(1..)?)?;
+            if marker == b'$' {
+                if negative {
+                    return Some((Value::Null, after));
+                }
+                let body_end = after.checked_add(length)?;
+                let end = body_end.checked_add(2)?;
+                Some((Value::Bulk(bytes.get(after..body_end)?), end))
+            } else if negative {
+                Some((Value::NullArray, after))
+            } else {
+                Some((
+                    Value::Array(Values {
+                        rest: bytes.get(after..)?,
+                        left: length,
+                    }),
+                    after,
+                ))
+            }
         }
-        _ => {
-            let values = Values {
-                rest: bytes.get(after..)?,
-                left: usize::try_from(number).ok()?,
+        b':' => {
+            let (number, after) = parse_scanned_int(bytes.get(1..)?)?;
+            Some((Value::Integer(number), after))
+        }
+        marker @ (b'+' | b'-') => {
+            let line = bytes.iter().position(|&byte| byte == b'\r')?;
+            let text = bytes.get(1..line)?;
+            let end = line.checked_add(2)?;
+            let value = if marker == b'+' {
+                Value::Status(text)
+            } else {
+                Value::Error(ErrorLine::new(text))
             };
-            (Value::Array(values), after)
+            Some((value, end))
         }
-    })
-}
-
-/// The number after the marker, and what comes after its line.  `None` if it
-/// is incomplete or has more than nineteen significant decimal digits.
-#[inline]
-fn number(bytes: &[u8]) -> Option<(bool, u64, usize)> {
-    let (&marker, rest) = bytes.split_first()?;
-    let (negative, mut rest) = match rest {
-        [b'-', rest @ ..] => (true, rest),
-        [b'+', rest @ ..] if marker == b':' => (false, rest),
-        _ => (false, rest),
-    };
-    if marker == b':' {
-        while let [b'0', b'0'..=b'9', ..] = rest {
-            rest = &rest[1..];
-        }
-    }
-    let prefix = bytes.len() - rest.len();
-    let mut number = 0_u64;
-    for (count, byte) in rest.iter().enumerate().take(20) {
-        let digit = byte.wrapping_sub(b'0');
-        if digit <= 9 {
-            number = number.wrapping_mul(10).wrapping_add(u64::from(digit));
-            continue;
-        }
-        let ends = count > 0 && *byte == b'\r' && rest.get(count + 1) == Some(&b'\n');
-        return ends.then_some((negative, number, prefix + count + 2));
-    }
-    None
-}
-
-/// The common short bulk length lines, including nil. The scanner still
-/// checks the reply budget and trailer.
-#[inline]
-fn short_bulk_number(rest: &[u8]) -> Option<(bool, u64, usize)> {
-    let digit = |byte: u8| u64::from(byte - b'0');
-    match rest {
-        [a @ b'0'..=b'9', b'\r', b'\n', ..] => Some((false, digit(*a), 4)),
-        [a @ b'0'..=b'9', b @ b'0'..=b'9', b'\r', b'\n', ..] => {
-            Some((false, digit(*a) * 10 + digit(*b), 5))
-        }
-        [b'-', b'1', b'\r', b'\n', ..] => Some((true, 1, 5)),
-        [
-            a @ b'0'..=b'9',
-            b @ b'0'..=b'9',
-            c @ b'0'..=b'9',
-            b'\r',
-            b'\n',
-            ..,
-        ] => Some((false, digit(*a) * 100 + digit(*b) * 10 + digit(*c), 6)),
         _ => None,
     }
 }
 
-/// Where the text, number or missing value at the front ends, if all of it is
-/// here and there is nothing wrong with it.  Most values are read in this one
-/// step, and what this does not know the scanner takes byte by byte.
 #[inline]
-fn whole_value(bytes: &[u8]) -> Option<usize> {
-    let marker = *bytes.first()?;
-    if marker != b'$' && marker != b':' {
+fn parse_scanned_int(rest: &[u8]) -> Option<(i64, usize)> {
+    let mut at = 0usize;
+    let negative = match *rest.first()? {
+        b'-' => {
+            at = 1;
+            true
+        }
+        b'+' => return parse_scanned_int_slow(rest),
+        b'0'..=b'9' => false,
+        _ => return None,
+    };
+    if rest.get(at) == Some(&b'0') && rest.get(at + 1).is_some_and(u8::is_ascii_digit) {
+        return parse_scanned_int_slow(rest);
+    }
+
+    let mut magnitude = 0u64;
+    let mut digits = 0usize;
+    while let Some(&digit @ b'0'..=b'9') = rest.get(at) {
+        if digits == 18 {
+            return parse_scanned_int_slow(rest);
+        }
+        magnitude = magnitude * 10 + u64::from(digit - b'0');
+        digits += 1;
+        at += 1;
+    }
+    if digits == 0 {
         return None;
     }
-    let (negative, number, after) = if marker == b'$' {
-        short_bulk_number(&bytes[1..]).or_else(|| number(bytes))?
-    } else {
-        number(bytes)?
+    if rest
+        .get(at..)
+        .is_some_and(|suffix| suffix.starts_with(b"\r\n"))
+    {
+        let value = if negative {
+            0_i64.checked_sub_unsigned(magnitude)?
+        } else {
+            i64::try_from(magnitude).ok()?
+        };
+        return Some((value, at.checked_add(3)?));
+    }
+    parse_scanned_int_slow(rest)
+}
+
+#[cold]
+#[inline(never)]
+fn parse_scanned_int_slow(rest: &[u8]) -> Option<(i64, usize)> {
+    let mut at = 0usize;
+    let negative = match *rest.first()? {
+        b'-' => {
+            at = 1;
+            true
+        }
+        b'+' => {
+            at = 1;
+            false
+        }
+        b'0'..=b'9' => false,
+        _ => return None,
     };
-    if marker == b':' {
-        // The least and the largest number are for the scanner.
-        return (number < i64::MAX as u64).then_some(after);
+    let maximum = if negative {
+        i64::MAX.unsigned_abs() + 1
+    } else {
+        i64::MAX.unsigned_abs()
+    };
+    let mut magnitude = 0u64;
+    let mut digits = 0usize;
+    loop {
+        match *rest.get(at)? {
+            digit @ b'0'..=b'9' => {
+                magnitude = magnitude
+                    .checked_mul(10)?
+                    .checked_add(u64::from(digit - b'0'))?;
+                if magnitude > maximum {
+                    return None;
+                }
+                digits += 1;
+                at += 1;
+            }
+            b'\r' if digits > 0 && rest.get(at.checked_add(1)?) == Some(&b'\n') => {
+                let value = if negative {
+                    0_i64.checked_sub_unsigned(magnitude)?
+                } else {
+                    i64::try_from(magnitude).ok()?
+                };
+                return Some((value, at.checked_add(3)?));
+            }
+            _ => return None,
+        }
     }
-    if negative {
-        return (number == 1).then_some(after);
-    }
-    let end = after.checked_add(usize::try_from(number).ok()?)?;
-    let ends = bytes.get(end..end.checked_add(2)?)? == b"\r\n";
-    ends.then_some(end + 2)
 }
 
 impl std::fmt::Debug for Value<'_> {
@@ -701,6 +1358,392 @@ mod tests {
 
     fn scan_all(input: &[u8], limits: ReplyLimits) -> Result<Scan, Violation> {
         Scanner::new(limits).scan(input, 1)
+    }
+
+    fn assert_chunked_parity(
+        input: &[u8],
+        limits: ReplyLimits,
+        owed: usize,
+        chunk_size: usize,
+        expected: Result<Scan, Violation>,
+    ) {
+        let mut fast = Scanner::new(limits);
+        let mut slow = Scanner::new(limits);
+        let mut offset = 0usize;
+        loop {
+            let end = offset.saturating_add(chunk_size).min(input.len());
+            let chunk = &input[offset..end];
+            let fast_result = fast.scan(chunk, owed);
+            let slow_result = slow.scan_slow(chunk, owed);
+            assert_eq!(
+                fast_result,
+                slow_result,
+                "chunk size {chunk_size}, offset {offset}, wire {}",
+                input.escape_ascii()
+            );
+            match fast_result {
+                Ok(Scan::Whole(consumed)) => {
+                    assert_eq!(Ok(Scan::Whole(offset + consumed)), expected);
+                    return;
+                }
+                Err(violation) => {
+                    assert_eq!(Err(violation), expected);
+                    return;
+                }
+                Ok(Scan::More) if end == input.len() => {
+                    assert_eq!(Ok(Scan::More), expected);
+                    return;
+                }
+                Ok(Scan::More) => offset = end,
+            }
+        }
+    }
+
+    fn assert_resumed_flat_parity(input: &[u8], header_end: usize, chunk_size: usize) {
+        let limits = ReplyLimits::default();
+        let mut fast = Scanner::new(limits);
+        let mut slow = Scanner::new(limits);
+        let fast_first = fast.scan(&input[..header_end], 1);
+        let slow_first = slow.scan_slow(&input[..header_end], 1);
+        assert_eq!(fast_first, slow_first);
+        assert_eq!(fast_first, Ok(Scan::More));
+
+        let mut offset = header_end;
+        loop {
+            let end = offset.saturating_add(chunk_size).min(input.len());
+            let chunk = &input[offset..end];
+            let fast_result = fast.scan(chunk, 1);
+            let slow_result = slow.scan_slow(chunk, 1);
+            assert_eq!(
+                fast_result,
+                slow_result,
+                "resumed chunk size {chunk_size}, offset {offset}, wire {}",
+                input.escape_ascii()
+            );
+            match fast_result {
+                Ok(Scan::Whole(consumed)) => {
+                    assert_eq!(offset + consumed, input.len());
+                    return;
+                }
+                Ok(Scan::More) if end == input.len() => {
+                    panic!("complete array remained partial: {}", input.escape_ascii());
+                }
+                Ok(Scan::More) => offset = end,
+                Err(violation) => panic!("unexpected {violation:?}: {}", input.escape_ascii()),
+            }
+        }
+    }
+
+    #[test]
+    fn flat_array_fast_path_matches_slow_across_tiny_chunks() {
+        let values = b"*12\r\n$0\r\n\r\n$-1\r\n*-1\r\n:0\r\n:-1\r\n:9223372036854775807\r\n:-9223372036854775808\r\n:+1\r\n:0001\r\n:-0001\r\n*0\r\n*2\r\n+ok\r\n-ERR\r\n";
+        let long_zero_headers = b"*2\r\n$0000000000000000000\r\n\r\n*0000000000000000000\r\n";
+        let oversized_bulk = b"*1\r\n$1234567890123456789\r\n";
+        let oversized_array = b"*1\r\n*1234567890123456789\r\n";
+        let flat_last_child = b"*1\r\n$1\r\nx\r\n";
+        let nested_last_child = b"*1\r\n*1\r\n:1\r\n";
+        let nested_then_flat_sibling = b"*2\r\n*1\r\n:1\r\n:2\r\n";
+
+        assert_eq!(
+            scan_all(values, ReplyLimits::default()),
+            Ok(Scan::Whole(values.len()))
+        );
+        assert_eq!(
+            scan_all(long_zero_headers, ReplyLimits::default()),
+            Ok(Scan::Whole(long_zero_headers.len()))
+        );
+        for (wire, expected) in [
+            (values.as_slice(), Ok(Scan::Whole(values.len()))),
+            (
+                long_zero_headers.as_slice(),
+                Ok(Scan::Whole(long_zero_headers.len())),
+            ),
+            (
+                flat_last_child.as_slice(),
+                Ok(Scan::Whole(flat_last_child.len())),
+            ),
+            (
+                nested_last_child.as_slice(),
+                Ok(Scan::Whole(nested_last_child.len())),
+            ),
+            (
+                nested_then_flat_sibling.as_slice(),
+                Ok(Scan::Whole(nested_then_flat_sibling.len())),
+            ),
+            (oversized_bulk.as_slice(), Err(Violation::Limit)),
+            (oversized_array.as_slice(), Err(Violation::Limit)),
+        ] {
+            for chunk_size in [1, 2] {
+                assert_chunked_parity(wire, ReplyLimits::default(), 1, chunk_size, expected);
+            }
+        }
+
+        for chunk_size in [1, 2] {
+            assert_resumed_flat_parity(values, b"*12\r\n".len(), chunk_size);
+        }
+        assert_resumed_flat_parity(values, b"*12\r\n".len(), values.len());
+        for wire in [
+            flat_last_child.as_slice(),
+            nested_last_child.as_slice(),
+            nested_then_flat_sibling.as_slice(),
+        ] {
+            assert_resumed_flat_parity(wire, 4, wire.len());
+        }
+    }
+
+    #[test]
+    fn chunked_budget_boundaries_match_the_slow_scanner() {
+        let bytes_wire = b"$3\r\nabc\r\n";
+        let bytes_short = ReplyLimits {
+            bytes: bytes_wire.len() - 1,
+            ..ReplyLimits::default()
+        };
+        let bytes_exact = ReplyLimits {
+            bytes: bytes_wire.len(),
+            ..ReplyLimits::default()
+        };
+
+        let line_wire = b"+four\r\n";
+        let line_short = ReplyLimits {
+            line: 3,
+            ..ReplyLimits::default()
+        };
+        let line_exact = ReplyLimits {
+            line: 4,
+            ..ReplyLimits::default()
+        };
+
+        let depth_wire = b"*1\r\n*1\r\n+ok\r\n";
+        let depth_short = ReplyLimits {
+            depth: 1,
+            ..ReplyLimits::default()
+        };
+        let depth_exact = ReplyLimits {
+            depth: 2,
+            ..ReplyLimits::default()
+        };
+
+        let values_wire = b"*1\r\n+ok\r\n";
+        let values_short = ReplyLimits {
+            values: 1,
+            ..ReplyLimits::default()
+        };
+        let values_exact = ReplyLimits {
+            values: 2,
+            ..ReplyLimits::default()
+        };
+
+        let owed_short = b"+ok\r\n";
+        let owed_short_limits = ReplyLimits {
+            bytes: owed_short.len(),
+            ..ReplyLimits::default()
+        };
+        let owed_exact = b"+ok\r\n+next\r\n";
+        let owed_exact_limits = ReplyLimits {
+            bytes: owed_exact.len(),
+            ..ReplyLimits::default()
+        };
+
+        for chunk_size in [1, 2] {
+            for (wire, limits, owed, expected) in [
+                (bytes_wire.as_slice(), bytes_short, 1, Err(Violation::Limit)),
+                (
+                    bytes_wire.as_slice(),
+                    bytes_exact,
+                    1,
+                    Ok(Scan::Whole(bytes_wire.len())),
+                ),
+                (line_wire.as_slice(), line_short, 1, Err(Violation::Limit)),
+                (
+                    line_wire.as_slice(),
+                    line_exact,
+                    1,
+                    Ok(Scan::Whole(line_wire.len())),
+                ),
+                (depth_wire.as_slice(), depth_short, 1, Err(Violation::Limit)),
+                (
+                    depth_wire.as_slice(),
+                    depth_exact,
+                    1,
+                    Ok(Scan::Whole(depth_wire.len())),
+                ),
+                (
+                    values_wire.as_slice(),
+                    values_short,
+                    1,
+                    Err(Violation::Limit),
+                ),
+                (
+                    values_wire.as_slice(),
+                    values_exact,
+                    1,
+                    Ok(Scan::Whole(values_wire.len())),
+                ),
+                (
+                    owed_short.as_slice(),
+                    owed_short_limits,
+                    2,
+                    Err(Violation::Limit),
+                ),
+                (
+                    owed_exact.as_slice(),
+                    owed_exact_limits,
+                    2,
+                    Ok(Scan::Whole(5)),
+                ),
+            ] {
+                assert_chunked_parity(wire, limits, owed, chunk_size, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn top_level_leaf_fast_paths_match_slow_across_tiny_chunks() {
+        let ok = b"+OK\r\n";
+        let ok_line_short = ReplyLimits {
+            line: 1,
+            ..ReplyLimits::default()
+        };
+        let ok_line_exact = ReplyLimits {
+            line: 2,
+            ..ReplyLimits::default()
+        };
+        let ok_bytes_short = ReplyLimits {
+            bytes: 4,
+            ..ReplyLimits::default()
+        };
+        let ok_values_short = ReplyLimits {
+            values: 0,
+            ..ReplyLimits::default()
+        };
+        let owed_bytes_short = ReplyLimits {
+            bytes: 7,
+            ..ReplyLimits::default()
+        };
+        let owed_values_short = ReplyLimits {
+            bytes: 8,
+            values: 1,
+            ..ReplyLimits::default()
+        };
+        let owed_exact = ReplyLimits {
+            bytes: 8,
+            values: 2,
+            ..ReplyLimits::default()
+        };
+
+        for chunk_size in [1, 2] {
+            for (limits, owed, expected) in [
+                (ok_line_short, 1, Err(Violation::Limit)),
+                (ok_line_exact, 1, Ok(Scan::Whole(ok.len()))),
+                (ok_bytes_short, 1, Err(Violation::Limit)),
+                (ok_values_short, 1, Err(Violation::Limit)),
+                (owed_bytes_short, 2, Err(Violation::Limit)),
+                (owed_values_short, 2, Err(Violation::Limit)),
+                (owed_exact, 2, Ok(Scan::Whole(ok.len()))),
+            ] {
+                assert_chunked_parity(ok, limits, owed, chunk_size, expected);
+            }
+        }
+
+        let leaves = [
+            (&b"$0\r\n\r\n"[..], Ok(Scan::Whole(6))),
+            (b"$00\r\n\r\n", Ok(Scan::Whole(7))),
+            (b"$01\r\na\r\n", Ok(Scan::Whole(8))),
+            (b"$-1\r\n", Ok(Scan::Whole(5))),
+        ];
+        for (wire, expected) in leaves {
+            for chunk_size in [1, 2] {
+                assert_chunked_parity(wire, ReplyLimits::default(), 1, chunk_size, expected);
+                assert_chunked_parity(
+                    wire,
+                    ReplyLimits {
+                        values: 0,
+                        ..ReplyLimits::default()
+                    },
+                    1,
+                    chunk_size,
+                    Err(Violation::Limit),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn top_level_leaf_fast_paths_commit_whole_state_without_touching_open_arrays() {
+        let limits = ReplyLimits {
+            bytes: 10,
+            values: 2,
+            ..ReplyLimits::default()
+        };
+        let mut scanner = Scanner::new(limits);
+        scanner.open[0] = 7;
+        scanner.open[3] = 11;
+
+        assert_eq!(scanner.scan(b"$0\r\n\r\n", 1), Ok(Scan::Whole(6)));
+        assert_eq!(scanner.state, State::Marker);
+        assert_eq!(scanner.bytes, 4);
+        assert_eq!(scanner.values, 1);
+        assert_eq!(scanner.depth, 0);
+        assert_eq!(scanner.open[0], 7);
+        assert_eq!(scanner.open[3], 11);
+    }
+
+    #[test]
+    fn short_length_digit_ceiling_falls_back_without_changing_budget_results() {
+        let seven_digits = b"9999999\r\n";
+        assert_eq!(
+            scan_short_len_after_first(seven_digits, 0, 9),
+            Some((9_999_999, seven_digits.len()))
+        );
+        let eight_digits = b"99999999\r\n";
+        assert_eq!(scan_short_len_after_first(eight_digits, 0, 9), None);
+
+        for (wire, expected) in [
+            (&b"$9999999\r\n"[..], Ok(Scan::More)),
+            (b"$99999999\r\n", Err(Violation::Limit)),
+        ] {
+            for chunk_size in [1, 2] {
+                assert_chunked_parity(wire, ReplyLimits::default(), 1, chunk_size, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn chunked_flat_array_syntax_and_framing_match_the_slow_scanner() {
+        for (wire, expected) in [
+            (&b"*1\r\n$+1\r\n"[..], Err(Violation::Syntax)),
+            (b"*1\r\n:x\r\n", Err(Violation::Syntax)),
+            (b"*1\r\n%1\r\n", Err(Violation::Syntax)),
+            (b"*1\r\n$1\r\naX", Err(Violation::Framing)),
+            (b"*1\r\n:1\rX", Err(Violation::Framing)),
+            (b"*1\r\n+ok\n", Err(Violation::Framing)),
+        ] {
+            for chunk_size in [1, 2] {
+                assert_chunked_parity(wire, ReplyLimits::default(), 1, chunk_size, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn length_walks_nested_lines_bulks_nulls_and_long_headers() {
+        let wire = b"*2\r\n+outer\r\n*00000003\r\n$2\r\nxy\r\n$-1\r\n*-1\r\n";
+        assert_eq!(length(Values::new(wire, 1)), Some(wire.len()));
+        assert_eq!(length(Values::new(&wire[..wire.len() - 1], 1)), None);
+    }
+
+    #[test]
+    fn short_lengths_fall_back_on_noncanonical_or_incomplete_headers() {
+        for header in [&b"01\r\n"[..], b"12345678\r\n", b"1\r", b"1\n"] {
+            let first_digit = header[0].wrapping_sub(b'0');
+            assert!(first_digit < 10);
+            assert_eq!(
+                scan_short_len_after_first(header, 0, first_digit),
+                None,
+                "{}",
+                header.escape_ascii()
+            );
+        }
+        assert_eq!(scan_short_len_after_first(b"0\r\n", 0, 0), Some((0, 3)));
     }
 
     #[test]

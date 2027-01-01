@@ -23,6 +23,7 @@
 use std::{
     collections::VecDeque,
     future::{Future, poll_fn},
+    num::NonZeroUsize,
     pin::{Pin, pin},
     sync::{
         Arc, OnceLock, Weak,
@@ -48,8 +49,8 @@ use crate::{
     line::unasked,
     pipeline::{Held, RetainedBudget},
     reply::{ReplyLimits, Scan, Scanner, Value, Values},
-    request::{Caller, Parcel, Place, Reply, Request, short_get_key},
-    script::Script,
+    request::{Caller, FIRST_BUFFER, LOOSE_BUFFER, Parcel, Place, Reply, Request, extend_short},
+    script::{PreparedScript, Script},
     words::{Gone, Left, Taken},
 };
 
@@ -148,6 +149,12 @@ pub struct Shared {
     diagnostics: Diagnostics,
 }
 
+pub(crate) enum ReclaimError {
+    Recoverable(Request),
+    Noscript(Error, Option<crate::owner::FastTicket>),
+    Final(Error),
+}
+
 impl Shared {
     /// Share `stream`, on which a server that was already verified waits for
     /// commands.  Must be called inside a Tokio runtime.
@@ -209,6 +216,234 @@ impl Shared {
         hold: Held,
     ) -> Result<Reply, Error> {
         self.run_inner(request, deadline, None, Some(hold)).await
+    }
+
+    /// Run a request without waiting for this lane's queue or retained-reply
+    /// credit. A definitely unclaimed request is returned so its owner can
+    /// enter the ordered actor path without opening its fast gate.
+    pub(crate) async fn run_reclaimable(
+        &self,
+        mut request: Request,
+        deadline: Instant,
+        started: Instant,
+        on_accepted: impl FnOnce(),
+    ) -> Result<(Reply, Instant), ReclaimError> {
+        if deadline <= started {
+            let error = Error::unsent(Kind::TimedOut, Stage::Queue);
+            self.room.diagnostics.note_admission_error(&error);
+            return Err(ReclaimError::Final(error));
+        }
+        if request.place() != Place::Shared {
+            let error = Error::unsent(
+                Kind::Refused("the command needs a connection of its own"),
+                Stage::Check,
+            );
+            self.room.diagnostics.note_admission_error(&error);
+            return Err(ReclaimError::Final(error));
+        }
+        let commands = request.command_count();
+        let bytes = request.encoded_len();
+        if !self.room.taken.fits(commands, bytes) {
+            let error = Error::unsent(Kind::TooLarge, Stage::Check);
+            self.room.diagnostics.note_admission_error(&error);
+            return Err(ReclaimError::Final(error));
+        }
+
+        if self.is_lost() {
+            let (error, request) = if deadline <= Instant::now() {
+                (Error::unsent(Kind::TimedOut, Stage::Queue), None)
+            } else {
+                (
+                    Error::unsent(self.room.queue_failure(), Stage::Queue),
+                    Some(request),
+                )
+            };
+            self.room.diagnostics.note_admission_error(&error);
+            return Err(match request {
+                Some(request) => ReclaimError::Recoverable(request),
+                None => ReclaimError::Final(error),
+            });
+        }
+
+        let Some(hold) = self.room.retained.try_reserve() else {
+            let expired = deadline <= Instant::now();
+            let error = if expired {
+                Error::unsent(Kind::TimedOut, Stage::Queue)
+            } else if self
+                .room
+                .diagnostics
+                .retained_closed
+                .load(Ordering::Acquire)
+            {
+                Error::unsent(self.room.queue_failure(), Stage::Queue)
+            } else {
+                Error::unsent(Kind::Refused("retained reply capacity"), Stage::Queue)
+            };
+            self.room.diagnostics.note_admission_error(&error);
+            return Err(if expired {
+                ReclaimError::Final(error)
+            } else {
+                ReclaimError::Recoverable(request)
+            });
+        };
+        match self.room.try_enter(commands, bytes) {
+            Ok(true) => {}
+            Ok(false) => {
+                drop(hold);
+                let expired = deadline <= Instant::now();
+                let error = if expired {
+                    Error::unsent(Kind::TimedOut, Stage::Queue)
+                } else {
+                    Error::unsent(Kind::Refused("shared queue capacity"), Stage::Queue)
+                };
+                self.room.diagnostics.note_admission_error(&error);
+                return Err(if expired {
+                    ReclaimError::Final(error)
+                } else {
+                    ReclaimError::Recoverable(request)
+                });
+            }
+            Err(error) => {
+                drop(hold);
+                let recoverable = error.sent() == Sent::No
+                    && !matches!(error.kind(), Kind::TooLarge | Kind::Refused(_))
+                    && deadline > Instant::now();
+                self.room.diagnostics.note_admission_error(&error);
+                return Err(if recoverable {
+                    ReclaimError::Recoverable(request)
+                } else {
+                    ReclaimError::Final(error)
+                });
+            }
+        }
+        self.room.diagnostics.admitted();
+        let redis_at = started;
+
+        let Some((mut caller, parts)) = request.into_parts() else {
+            self.room.leave(Taken::share(commands, bytes));
+            drop(hold);
+            self.room.diagnostics.finished_active();
+            let error = Error::unsent(Kind::Closed, Stage::Queue);
+            self.room.diagnostics.note_admission_error(&error);
+            self.room
+                .diagnostics
+                .admission_wait(started.elapsed().as_nanos() as u64);
+            return Err(ReclaimError::Final(error));
+        };
+        let Some(mut parcel) = caller.hand_over(deadline) else {
+            self.room.leave(Taken::share(commands, bytes));
+            drop(hold);
+            self.room.diagnostics.finished_active();
+            let error = Error::unsent(Kind::Closed, Stage::Queue);
+            self.room.diagnostics.note_admission_error(&error);
+            self.room
+                .diagnostics
+                .admission_wait(started.elapsed().as_nanos() as u64);
+            return Err(if deadline > Instant::now() {
+                ReclaimError::Recoverable(Request::from_parts(caller, parts))
+            } else {
+                ReclaimError::Final(error)
+            });
+        };
+        parcel.reply_limit = None;
+        let queue_share = Taken::share(commands, bytes);
+        if let Err(refused) = self.publish(Mail::Command(parcel)) {
+            let Mail::Command(parcel) = refused else {
+                unreachable!("run_reclaimable only publishes a command")
+            };
+            self.room.leave(queue_share);
+            caller.put_back(parcel);
+            self.room.diagnostics.finished_active();
+            let error = Error::unsent(self.room.queue_failure(), Stage::Queue);
+            self.room.diagnostics.note_admission_error(&error);
+            self.room
+                .diagnostics
+                .admission_wait(started.elapsed().as_nanos() as u64);
+            return Err(if deadline > Instant::now() {
+                ReclaimError::Recoverable(Request::from_parts(caller, parts))
+            } else {
+                ReclaimError::Final(error)
+            });
+        }
+
+        self.room.diagnostics.admission_fast();
+        on_accepted();
+        let mut waits = Waits {
+            shared: self,
+            caller: Some(caller),
+            admitted: true,
+        };
+        let came_back = match &mut waits.caller {
+            Some(caller) => caller.come_back().await.is_some(),
+            None => false,
+        };
+        let Some(mut caller) = waits.caller.take() else {
+            return Err(ReclaimError::Final(Error::unsent(
+                Kind::Closed,
+                Stage::Queue,
+            )));
+        };
+        waits.admitted = false;
+        self.room.diagnostics.finished_active();
+        let Some(parcel) = caller.parcel_mut().filter(|_| came_back) else {
+            self.room.diagnostics.redis_wait(
+                Instant::now()
+                    .saturating_duration_since(redis_at)
+                    .as_nanos() as u64,
+            );
+            let error = if caller.had_left() {
+                Error::unanswered(Kind::Closed)
+            } else {
+                Error::unsent(self.room.queue_failure(), Stage::Queue)
+            };
+            self.room.diagnostics.note_result(&Err(error.clone()));
+            return Err(ReclaimError::Final(error));
+        };
+        let returned_at = if parcel.outcome.is_ok() {
+            parcel.deadline
+        } else {
+            Instant::now()
+        };
+        self.room
+            .diagnostics
+            .redis_wait(returned_at.saturating_duration_since(redis_at).as_nanos() as u64);
+        if let Err(error) = std::mem::replace(&mut parcel.outcome, Ok(())) {
+            let recoverable = error.sent() == Sent::No
+                && error.stage() != Stage::Check
+                && !matches!(error.kind(), Kind::TooLarge | Kind::Refused(_))
+                && deadline > Instant::now();
+            if recoverable {
+                self.room.diagnostics.note_result(&Err(error.clone()));
+                return Err(ReclaimError::Recoverable(Request::from_parts(
+                    caller, parts,
+                )));
+            }
+            caller.keep();
+            self.room.diagnostics.note_result(&Err(error.clone()));
+            return Err(ReclaimError::Final(error));
+        }
+        if commands == 1
+            && parcel.bytes.first() == Some(&b'-')
+            && let Some(Value::Error(line)) = Values::new(&parcel.bytes, 1).next()
+        {
+            let error = Error::answered(line);
+            if error.is_noscript() {
+                let ticket = parcel.fast_ticket.take();
+                caller.keep();
+                return Err(ReclaimError::Noscript(error, ticket));
+            }
+            caller.keep();
+            return Err(ReclaimError::Final(error));
+        }
+        parcel.fast_ticket = None;
+        Ok((
+            Reply::with_hold_and_diagnostics(caller, hold, self.diagnostics.inner()),
+            returned_at,
+        ))
+    }
+
+    pub(crate) fn is_ended(&self) -> bool {
+        self.room.outcome.get().is_some()
     }
 
     pub(crate) fn try_reserve_retained(&self) -> Option<Held> {
@@ -335,7 +570,7 @@ impl Shared {
         reply_limit: Option<usize>,
         pre_reserved: Option<Held>,
     ) -> Result<Reply, Error> {
-        let admitted_at = Instant::now();
+        let started = Instant::now();
         if request.place() != Place::Shared {
             return Err(Error::unsent(
                 Kind::Refused("the command needs a connection of its own"),
@@ -352,48 +587,62 @@ impl Shared {
             self.room.diagnostics.note_admission_error(&error);
             self.room
                 .diagnostics
-                .admission_wait(admitted_at.elapsed().as_nanos() as u64);
+                .admission_wait(started.elapsed().as_nanos() as u64);
             caller.put_back(parcel);
             caller.keep();
             return Err(error);
         }
-        let hold = match pre_reserved {
-            Some(hold) => hold,
-            None => match self.room.retained.reserve(deadline).await {
-                Ok(hold) => hold,
-                Err(error) => {
-                    let error = if matches!(error.kind(), Kind::Closed) {
-                        gone(Sent::No)
-                    } else {
-                        error
-                    };
-                    self.room.diagnostics.note_admission_error(&error);
-                    self.room
-                        .diagnostics
-                        .admission_wait(admitted_at.elapsed().as_nanos() as u64);
-                    caller.put_back(parcel);
-                    caller.keep();
-                    return Err(error);
-                }
+        let (hold, retained_fast) = match pre_reserved {
+            Some(hold) => (hold, true),
+            None => match self.room.retained.try_reserve() {
+                Some(hold) => (hold, true),
+                None => match self.room.retained.reserve(deadline, started).await {
+                    Ok(hold) => (hold, false),
+                    Err(error) => {
+                        let error = if matches!(error.kind(), Kind::Closed) {
+                            gone(Sent::No)
+                        } else {
+                            error
+                        };
+                        self.room.diagnostics.note_admission_error(&error);
+                        self.room
+                            .diagnostics
+                            .admission_wait(started.elapsed().as_nanos() as u64);
+                        caller.put_back(parcel);
+                        caller.keep();
+                        return Err(error);
+                    }
+                },
             },
         };
-        if let Err(error) = self
+        let queue_fast = match self
             .room
             .enter(commands, parcel.bytes.len(), deadline)
             .await
         {
-            self.room.diagnostics.note_admission_error(&error);
+            Ok(fast) => fast,
+            Err(error) => {
+                self.room.diagnostics.note_admission_error(&error);
+                self.room
+                    .diagnostics
+                    .admission_wait(started.elapsed().as_nanos() as u64);
+                caller.put_back(parcel);
+                caller.keep();
+                return Err(error);
+            }
+        };
+        self.room.diagnostics.admitted();
+        let fast = retained_fast && queue_fast;
+        let redis_at = if fast {
+            self.room.diagnostics.admission_fast();
+            started
+        } else {
+            let admitted = Instant::now();
             self.room
                 .diagnostics
-                .admission_wait(admitted_at.elapsed().as_nanos() as u64);
-            caller.put_back(parcel);
-            caller.keep();
-            return Err(error);
-        }
-        self.room.diagnostics.admitted();
-        self.room
-            .diagnostics
-            .admission_wait(admitted_at.elapsed().as_nanos() as u64);
+                .admission_wait(admitted.saturating_duration_since(started).as_nanos() as u64);
+            admitted
+        };
         if let Err(refused) = self.publish(Mail::Command(parcel)) {
             if let Mail::Command(parcel) = refused {
                 // The receiver closed between admission and publication.
@@ -406,7 +655,6 @@ impl Shared {
             self.room.diagnostics.note_admission_error(&error);
             return Err(error);
         }
-        let redis_at = Instant::now();
         let mut waits = Waits {
             shared: self,
             caller: Some(caller),
@@ -419,10 +667,11 @@ impl Shared {
         let mut caller = waits.caller.take().ok_or_else(|| gone(Sent::No))?;
         waits.admitted = false;
         self.room.diagnostics.finished_active();
-        self.room
-            .diagnostics
-            .redis_wait(redis_at.elapsed().as_nanos() as u64);
         let Some(parcel) = caller.parcel_mut().filter(|_| came_back) else {
+            let returned_at = Instant::now();
+            self.room
+                .diagnostics
+                .redis_wait(returned_at.saturating_duration_since(redis_at).as_nanos() as u64);
             // Only when the runtime that ran the task is gone.
             let error = if caller.had_left() {
                 Error::unanswered(Kind::Closed)
@@ -432,6 +681,14 @@ impl Shared {
             self.room.diagnostics.note_result(&Err(error.clone()));
             return Err(error);
         };
+        let returned_at = if parcel.outcome.is_ok() {
+            parcel.deadline
+        } else {
+            Instant::now()
+        };
+        self.room
+            .diagnostics
+            .redis_wait(returned_at.saturating_duration_since(redis_at).as_nanos() as u64);
         if let Err(error) = std::mem::replace(&mut parcel.outcome, Ok(())) {
             caller.keep();
             self.room.diagnostics.note_result(&Err(error.clone()));
@@ -474,16 +731,43 @@ impl Shared {
                 Stage::Check,
             ));
         }
-        let request = |command, script| {
-            Request::new(command)
-                .arg(script)
-                .number(keys.len() as i64)
-                .args(keys)
-                .args(arguments)
-        };
-        match self.run(request("EVALSHA", script.hash), deadline).await {
+        self.run_script_checked(script.source, script.hash, keys, arguments, deadline)
+            .await
+    }
+
+    /// Run a [`PreparedScript`] without recomputing its SHA-1 on every call.
+    pub async fn prepared_script<K: AsRef<[u8]>, A: AsRef<[u8]>>(
+        &self,
+        script: &PreparedScript,
+        keys: &[K],
+        arguments: &[A],
+        deadline: Instant,
+    ) -> Result<Reply, Error> {
+        self.run_script_checked(script.source(), script.hash(), keys, arguments, deadline)
+            .await
+    }
+
+    async fn run_script_checked<K: AsRef<[u8]>, A: AsRef<[u8]>>(
+        &self,
+        source: &str,
+        hash: &str,
+        keys: &[K],
+        arguments: &[A],
+        deadline: Instant,
+    ) -> Result<Reply, Error> {
+        let evalsha = Request::new("EVALSHA")
+            .arg(hash)
+            .number(keys.len() as i64)
+            .args(keys)
+            .args(arguments);
+        match self.run(evalsha, deadline).await {
             Err(error) if error.is_noscript() => {
-                self.run(request("EVAL", script.source), deadline).await
+                let eval = Request::new("EVAL")
+                    .arg(source)
+                    .number(keys.len() as i64)
+                    .args(keys)
+                    .args(arguments);
+                self.run(eval, deadline).await
             }
             answer => answer,
         }
@@ -584,7 +868,7 @@ impl std::fmt::Debug for Shared {
 ///
 /// A command reserves available room in one atomic step. Only those that find
 /// none wait in line, and only they use what has a lock inside.
-struct Room {
+pub(crate) struct Room {
     publishers: Weak<Publishers>,
     taken: Taken,
     retained: RetainedBudget,
@@ -606,10 +890,11 @@ struct Room {
 
 impl Room {
     fn new(config: SharedConfig, publishers: Weak<Publishers>, diagnostics: Arc<Inner>) -> Self {
+        let retained = RetainedBudget::new(Arc::clone(&diagnostics));
         Self {
             publishers,
             taken: Taken::new(config.queue_commands, config.queue_bytes),
-            retained: RetainedBudget::new(config.retained_replies, config.retained_bytes),
+            retained,
             closed: AtomicU8::new(0),
             line: Semaphore::new(1),
             freed: Notify::new(),
@@ -624,9 +909,8 @@ impl Room {
         }
     }
 
-    fn observe_queue(&self) {
-        let (commands, bytes) = self.taken.occupancy();
-        self.diagnostics.set_queued(commands, bytes);
+    pub(crate) fn queued_occupancy(&self) -> (usize, usize) {
+        self.taken.occupancy()
     }
 
     /// Only an earlier deadline needs to wake the driver. A pending notice
@@ -693,7 +977,7 @@ impl Room {
         }
     }
 
-    async fn enter(&self, commands: usize, bytes: usize, deadline: Instant) -> Result<(), Error> {
+    async fn enter(&self, commands: usize, bytes: usize, deadline: Instant) -> Result<bool, Error> {
         if !self.taken.fits(commands, bytes) {
             return Err(Error::unsent(Kind::TooLarge, Stage::Check));
         }
@@ -701,11 +985,31 @@ impl Room {
             return Err(Error::unsent(self.queue_failure(), Stage::Queue));
         }
         let share = Taken::share(commands, bytes);
-        if self.taken.enter(share) {
-            self.observe_queue();
-            return Ok(());
+        if let Some((queued_commands, queued_bytes)) = self.taken.enter_occupancy(share) {
+            self.diagnostics
+                .queue_entered(queued_commands, queued_bytes);
+            return Ok(true);
         }
-        self.wait_in_line(share, deadline).await
+        self.wait_in_line(share, deadline).await?;
+        Ok(false)
+    }
+
+    /// Attempt queue credit without joining the wait line.
+    fn try_enter(&self, commands: usize, bytes: usize) -> Result<bool, Error> {
+        if !self.taken.fits(commands, bytes) {
+            return Err(Error::unsent(Kind::TooLarge, Stage::Check));
+        }
+        if self.closed.load(Ordering::Acquire) != 0 {
+            return Err(Error::unsent(self.queue_failure(), Stage::Queue));
+        }
+        let share = Taken::share(commands, bytes);
+        if let Some((queued_commands, queued_bytes)) = self.taken.enter_occupancy(share) {
+            self.diagnostics
+                .queue_entered(queued_commands, queued_bytes);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     #[cold]
@@ -726,8 +1030,11 @@ impl Room {
                 if self.closed.load(Ordering::Acquire) != 0 {
                     return Err(Error::unsent(self.queue_failure(), Stage::Queue));
                 }
-                if self.taken.enter_from_line(share) {
-                    self.observe_queue();
+                if let Some((queued_commands, queued_bytes)) =
+                    self.taken.enter_from_line_occupancy(share)
+                {
+                    self.diagnostics
+                        .queue_entered(queued_commands, queued_bytes);
                     return Ok(());
                 }
                 freed.await;
@@ -742,7 +1049,6 @@ impl Room {
         if self.taken.leave(share) {
             self.freed.notify_one();
         }
-        self.observe_queue();
     }
 
     fn reject(&self, parcel: Box<Parcel>, timed_out: bool) {
@@ -954,6 +1260,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
             Arc::downgrade(&publishers),
             diagnostics.inner(),
         ));
+        diagnostics.inner().watch_room(Arc::downgrade(&room));
         let shared = Shared {
             mailbox: sender,
             room: Arc::clone(&room),
@@ -1107,13 +1414,33 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
     /// Claim each request separately, keeping its commands together.
     fn gather(&mut self) {
         let mut started = None;
-        let (mut commands, mut freed) = (0, 0);
+        let (mut commands, mut freed) = (0usize, 0u64);
+        let mut batch_hint: Option<Option<NonZeroUsize>> = None;
+        let mut expected_reply_bytes = 0usize;
         while let Some(next) = self.waiting.front() {
             let size = next.bytes.len();
             let abandoned = next.abandoned();
             if !abandoned && commands > 0 {
+                let next_hint = next.read_batch_hint;
+                let hint_mismatch =
+                    batch_hint.is_some_and(|hint| hint.is_some() != next_hint.is_some());
+                let owner_read =
+                    batch_hint.is_some_and(|hint| hint.is_some()) && next_hint.is_some();
+                let next_reply_bytes = next_hint.map_or(0, NonZeroUsize::get);
+                let owner_commands_full = owner_read
+                    && commands.saturating_add(next.commands)
+                        > self
+                            .config
+                            .batch_commands
+                            .min(self.config.reply.values.max(1));
+                let owner_reply_full = owner_read
+                    && expected_reply_bytes.saturating_add(next_reply_bytes)
+                        > self.config.reply.bytes.max(1);
                 let full = self.out.len() + size > self.config.batch_bytes
-                    || commands + next.commands > self.config.batch_commands;
+                    || commands + next.commands > self.config.batch_commands
+                    || hint_mismatch
+                    || owner_commands_full
+                    || owner_reply_full;
                 if full && next.deadline > Instant::now() {
                     break;
                 }
@@ -1129,24 +1456,34 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
             if let Some(hook) = self.before_dispatch.take() {
                 hook();
             }
-            let deadline = self.room.until(parcel.deadline);
             let now = Instant::now();
+            let deadline = self.room.until(parcel.deadline);
             if deadline <= now {
                 parcel.go_back(Err(Error::unsent(Kind::TimedOut, Stage::Queue)));
                 continue;
             }
             // Withdrawal may have won since the earlier abandonment check.
-            if !parcel.sent.set() {
+            if !parcel.set_sent() {
                 continue;
+            }
+            if commands == 0 {
+                batch_hint = Some(parcel.read_batch_hint);
+            }
+            if let Some(hint) = parcel.read_batch_hint {
+                expected_reply_bytes = expected_reply_bytes.saturating_add(hint.get());
             }
             started.get_or_insert(now);
             commands += parcel.commands;
-            let get_width = short_get_key(&parcel.bytes).map(<[u8]>::len);
-            if commands == parcel.commands && size > self.config.batch_bytes {
-                // Alone, so it need not be copied.
+            if commands == parcel.commands
+                && (size > self.config.batch_bytes
+                    || size > 256
+                        && self.out.is_empty()
+                        && self.out.capacity() == parcel.bytes.capacity())
+            {
+                // A lone request can travel in its own reusable buffer.
                 std::mem::swap(&mut self.out, &mut parcel.bytes);
             } else {
-                self.out.extend_from_slice(&parcel.bytes);
+                extend_short(&mut self.out, &parcel.bytes);
             }
             parcel.bytes.clear();
             let reply_limit = parcel.reply_limit;
@@ -1156,9 +1493,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
                 reply_limit,
                 ends_batch: None,
             });
-            if let Some(width) = get_width {
-                self.gather_get_run(width, &mut commands, &mut freed);
-            }
         }
         if freed > 0 {
             self.room.leave(freed);
@@ -1172,66 +1506,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
             if self.silent.is_none() {
                 self.set_silent(Some(now));
             }
-        }
-    }
-
-    /// After a short `GET`, take following equal-width `GET`s as one tiled run.
-    fn gather_get_run(&mut self, width: usize, commands: &mut usize, freed: &mut u64) {
-        while let Some(next) = self.waiting.front() {
-            let Some(key) = short_get_key(&next.bytes) else {
-                break;
-            };
-            if key.len() != width {
-                break;
-            }
-            let size = next.bytes.len();
-            let abandoned = next.abandoned();
-            if !abandoned {
-                let full = self.out.len() + size > self.config.batch_bytes
-                    || *commands + next.commands > self.config.batch_commands;
-                if full && next.deadline > Instant::now() {
-                    break;
-                }
-            }
-            let Some(mut parcel) = self.waiting.pop_front() else {
-                break;
-            };
-            *freed += Taken::share(parcel.commands, size);
-            if abandoned {
-                continue;
-            }
-            #[cfg(test)]
-            if let Some(hook) = self.before_dispatch.take() {
-                hook();
-            }
-            let deadline = self.room.until(parcel.deadline);
-            if deadline <= Instant::now() {
-                parcel.go_back(Err(Error::unsent(Kind::TimedOut, Stage::Queue)));
-                continue;
-            }
-            if !parcel.sent.set() {
-                continue;
-            }
-            *commands += parcel.commands;
-            // Framing is identical across the run; only the key bytes change.
-            let start = self.out.len();
-            if start >= size {
-                self.out.extend_from_within(start - size..start);
-                if let Some(key) = short_get_key(&parcel.bytes) {
-                    let key_at = self.out.len() - 2 - key.len();
-                    self.out[key_at..key_at + key.len()].copy_from_slice(key);
-                }
-            } else {
-                self.out.extend_from_slice(&parcel.bytes);
-            }
-            parcel.bytes.clear();
-            let reply_limit = parcel.reply_limit;
-            self.owed.push_back(Owed {
-                left: parcel.commands,
-                parcel: Some(parcel),
-                reply_limit,
-                ends_batch: None,
-            });
         }
     }
 
@@ -1292,6 +1566,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
 
     /// One look at the stream: how many bytes came, and how many could have.
     fn read_once(&mut self, context: &mut Context<'_>) -> Poll<Result<(usize, usize), Kind>> {
+        let alone = self.owed.len() == 1;
         if let Some(owed) = self.owed.front_mut()
             && owed.reply_limit.is_none()
             && let Some(parcel) = owed.parcel.as_mut()
@@ -1301,11 +1576,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
             // handed on from there.
             let before = parcel.bytes.len();
             let left = self.scanner.likely_left().min(AHEAD);
+            let required = before.saturating_add(left);
+            if alone
+                && required > LOOSE_BUFFER
+                && parcel.bytes.capacity() < required
+                && let Some(mut large) = crate::recycle::take_large(required)
+            {
+                if before > 0 {
+                    large.extend_from_slice(&parcel.bytes);
+                }
+                std::mem::swap(&mut parcel.bytes, &mut large);
+            }
             if before > 0 && left >= STRAIGHT {
                 make_room(&mut parcel.bytes, left);
             }
             let room = parcel.bytes.capacity() - before;
-            if room >= BUSY_INPUT || before > 0 && left >= STRAIGHT {
+            if alone && room >= FIRST_BUFFER || room >= BUSY_INPUT || before > 0 && left >= STRAIGHT
+            {
                 let read = pin!(self.stream.read_buf(&mut parcel.bytes));
                 return Poll::Ready(match ready!(read.poll(context)) {
                     Ok(0) => Err(Kind::Closed),
@@ -1344,12 +1631,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
 
     // A ready read can win the poll against an already due timer. Consume
     // the bytes for alignment but never confirm an expired operation.
-    fn deliver(&self, parcel: Box<Parcel>) {
-        let outcome = if self.room.until(parcel.deadline) <= Instant::now() {
+    fn deliver(&self, mut parcel: Box<Parcel>, now: Instant) {
+        let drain = self.room.drain.load(Ordering::Acquire);
+        let timed_out = if drain == u64::MAX {
+            parcel.deadline <= now
+        } else {
+            self.room.until(parcel.deadline) <= Instant::now()
+        };
+        let outcome = if timed_out {
             Err(Error::unanswered(Kind::TimedOut))
         } else {
             Ok(())
         };
+        if outcome.is_ok() {
+            parcel.deadline = now;
+        }
         parcel.go_back(outcome);
     }
 
@@ -1383,9 +1679,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
                         } else {
                             self.scanner.likely_left()
                         };
+                        let before = parcel.bytes.len();
                         let want = (part.len() + likely.min(AHEAD)).min(limit - parcel.bytes.len());
+                        let required = before.saturating_add(want);
+                        if required > LOOSE_BUFFER
+                            && parcel.bytes.capacity() < required
+                            && let Some(mut large) = crate::recycle::take_large(required)
+                        {
+                            if before > 0 {
+                                large.extend_from_slice(&parcel.bytes);
+                            }
+                            std::mem::swap(&mut parcel.bytes, &mut large);
+                        }
                         make_room(&mut parcel.bytes, want);
-                        parcel.bytes.extend_from_slice(part);
+                        extend_short(&mut parcel.bytes, part);
                     }
                 } else {
                     // In one step what it will most likely need, or its next
@@ -1395,8 +1702,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
                     } else {
                         self.scanner.likely_left()
                     };
-                    make_room(&mut parcel.bytes, part.len() + likely.min(AHEAD));
-                    parcel.bytes.extend_from_slice(part);
+                    let before = parcel.bytes.len();
+                    let want = part.len() + likely.min(AHEAD);
+                    let required = before.saturating_add(want);
+                    if required > LOOSE_BUFFER
+                        && parcel.bytes.capacity() < required
+                        && let Some(mut large) = crate::recycle::take_large(required)
+                    {
+                        if before > 0 {
+                            large.extend_from_slice(&parcel.bytes);
+                        }
+                        std::mem::swap(&mut parcel.bytes, &mut large);
+                    }
+                    make_room(&mut parcel.bytes, want);
+                    extend_short(&mut parcel.bytes, part);
                 }
             }
             if !whole {
@@ -1406,7 +1725,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
             let last = owed.left == 0;
             let now = *completed.get_or_insert_with(Instant::now);
             if last && let Some(parcel) = self.settle(now) {
-                self.deliver(parcel);
+                self.deliver(parcel, now);
             }
         }
         self.progress(completed);
@@ -1432,7 +1751,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
                 self.progress(completed);
                 let others = self.answer(&parcel.bytes[at..]);
                 parcel.bytes.truncate(at);
-                self.deliver(parcel);
+                self.deliver(parcel, now);
                 return others;
             }
         }
@@ -1546,6 +1865,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
 
     /// A quiet connection keeps little.
     fn rest(&mut self) {
+        crate::recycle::trim_large();
         self.input = Box::default();
         if self.out.is_empty() {
             self.out = Vec::new();
@@ -1568,7 +1888,6 @@ impl<S> Driver<S> {
         self.room.close(timed_out);
         self.room.diagnostics.reconnect();
         self.room.diagnostics.set_batches(0);
-        self.room.observe_queue();
         self.mailbox.close();
         let why = ended.clone().err().unwrap_or(Kind::Closed);
         for owed in self.owed.drain(..) {

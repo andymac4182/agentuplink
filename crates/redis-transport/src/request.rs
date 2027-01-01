@@ -7,9 +7,10 @@
 mod arity;
 mod placement;
 
-use arity::{digits, finish_count};
+pub(crate) use arity::digits;
+use arity::finish_count;
 use placement::{place_by_name, place_of};
-use std::{cell::RefCell, io::Write, sync::Arc};
+use std::{cell::RefCell, num::NonZeroUsize, sync::Arc};
 
 use tokio::time::Instant;
 
@@ -17,6 +18,7 @@ pub use placement::Place;
 
 use crate::{
     error::Error,
+    owner::FastTicket,
     recycle::Home,
     reply::{Value, Values},
     words::Gone,
@@ -31,12 +33,183 @@ const KEPT_BYTES: usize = 1024 * 1024;
 /// After so many commands a thread gives up half of the callers that it had
 /// no use for in all that time.
 const LOOK_BACK: u32 = 1024;
-const FIRST_BUFFER: usize = 512;
+pub(crate) const FIRST_BUFFER: usize = 512;
 /// A buffer with more room than this is not kept.
 const KEPT_BUFFER: usize = 128 * 1024;
 /// A buffer with more room than this does not stay with a much smaller answer,
 /// which its caller may hold for long.
-const LOOSE_BUFFER: usize = 8 * 1024;
+pub(crate) const LOOSE_BUFFER: usize = 8 * 1024;
+
+/// ASCII pairs used when writing decimal RESP counts and lengths.
+pub(crate) const DEC2: &[u8; 200] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
+
+#[inline]
+fn write_u64_dec(buf: &mut [u8; 20], mut number: u64) -> &[u8] {
+    let mut at = buf.len();
+    while number >= 100 {
+        let pair = (number % 100) as usize * 2;
+        at -= 2;
+        buf[at..at + 2].copy_from_slice(&DEC2[pair..pair + 2]);
+        number /= 100;
+    }
+    if number < 10 {
+        at -= 1;
+        buf[at] = b'0' + number as u8;
+    } else {
+        let pair = number as usize * 2;
+        at -= 2;
+        buf[at..at + 2].copy_from_slice(&DEC2[pair..pair + 2]);
+    }
+    &buf[at..]
+}
+
+#[inline]
+pub(crate) fn write_usize_dec(buf: &mut [u8; 20], number: usize) -> &[u8] {
+    write_u64_dec(buf, number as u64)
+}
+
+#[inline(always)]
+pub(crate) fn copy_short(dst: &mut [u8], src: &[u8]) {
+    let n = src.len();
+    debug_assert_eq!(dst.len(), n);
+    if (16..=32).contains(&n) {
+        dst[..16].copy_from_slice(&src[..16]);
+        dst[n - 16..n].copy_from_slice(&src[n - 16..n]);
+    } else if (33..=64).contains(&n) {
+        dst[..16].copy_from_slice(&src[..16]);
+        dst[16..32].copy_from_slice(&src[16..32]);
+        dst[n - 32..n - 16].copy_from_slice(&src[n - 32..n - 16]);
+        dst[n - 16..n].copy_from_slice(&src[n - 16..n]);
+    } else if (8..=15).contains(&n) {
+        dst[..8].copy_from_slice(&src[..8]);
+        dst[n - 8..n].copy_from_slice(&src[n - 8..n]);
+    } else if (4..=7).contains(&n) {
+        dst[..4].copy_from_slice(&src[..4]);
+        dst[n - 4..n].copy_from_slice(&src[n - 4..n]);
+    } else if n <= 3 {
+        if n >= 2 {
+            dst[0] = src[0];
+            dst[1] = src[1];
+        }
+        if n & 1 != 0 {
+            dst[n - 1] = src[n - 1];
+        }
+    } else {
+        dst[..n].copy_from_slice(src);
+    }
+}
+
+#[inline(always)]
+pub(crate) fn extend_short(bytes: &mut Vec<u8>, src: &[u8]) {
+    let n = src.len();
+    if n > 64 {
+        bytes.extend_from_slice(src);
+        return;
+    }
+    if bytes.capacity() - bytes.len() < n {
+        reserve_cold(bytes, n);
+    }
+    let (chunks, mut rem) = src.as_chunks::<16>();
+    for chunk in chunks {
+        bytes.extend_from_slice(chunk);
+    }
+    if rem.len() >= 8 {
+        let part: [u8; 8] = rem[..8].try_into().expect("8 bytes");
+        bytes.extend_from_slice(&part);
+        rem = &rem[8..];
+    }
+    if rem.len() >= 4 {
+        let part: [u8; 4] = rem[..4].try_into().expect("4 bytes");
+        bytes.extend_from_slice(&part);
+        rem = &rem[4..];
+    }
+    if rem.len() >= 2 {
+        let part: [u8; 2] = rem[..2].try_into().expect("2 bytes");
+        bytes.extend_from_slice(&part);
+        rem = &rem[2..];
+    }
+    if let [last] = rem {
+        bytes.push(*last);
+    }
+}
+
+#[inline(always)]
+pub(crate) fn extend_short_crlf(bytes: &mut Vec<u8>, src: &[u8]) {
+    let n = src.len();
+    if n > 64 {
+        bytes.extend_from_slice(src);
+        bytes.extend_from_slice(b"\r\n");
+        return;
+    }
+    let needed = n + 2;
+    if bytes.capacity() - bytes.len() < needed {
+        reserve_cold(bytes, needed);
+    }
+    let (chunks, mut rem) = src.as_chunks::<16>();
+    for chunk in chunks {
+        bytes.extend_from_slice(chunk);
+    }
+    if rem.len() >= 8 {
+        let part: [u8; 8] = rem[..8].try_into().expect("8 bytes");
+        bytes.extend_from_slice(&part);
+        rem = &rem[8..];
+    }
+    if rem.len() >= 4 {
+        let part: [u8; 4] = rem[..4].try_into().expect("4 bytes");
+        bytes.extend_from_slice(&part);
+        rem = &rem[4..];
+    }
+    match rem {
+        [] => bytes.extend_from_slice(b"\r\n"),
+        [last] => bytes.extend_from_slice(&[*last, b'\r', b'\n']),
+        [first, last] => bytes.extend_from_slice(&[*first, *last, b'\r', b'\n']),
+        [first, middle, last] => {
+            bytes.extend_from_slice(&[*first, *middle, *last, b'\r', b'\n']);
+        }
+        _ => unreachable!("short field remainder is at most three bytes"),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn reserve_cold(bytes: &mut Vec<u8>, needed: usize) {
+    bytes.reserve(needed);
+}
+
+#[cold]
+#[inline(never)]
+fn write_argument_long(bytes: &mut Vec<u8>, argument: &[u8]) {
+    let header = 1 + digits(argument.len()) + 2;
+    bytes.reserve(header + argument.len() + 2);
+    bytes.push(b'$');
+    let mut decimal = [0; 20];
+    bytes.extend_from_slice(write_usize_dec(&mut decimal, argument.len()));
+    bytes.extend_from_slice(b"\r\n");
+    bytes.extend_from_slice(argument);
+    bytes.extend_from_slice(b"\r\n");
+}
+
+#[inline(always)]
+fn write_argument(bytes: &mut Vec<u8>, argument: &[u8]) {
+    let length = argument.len();
+    if length < 100 {
+        let needed = length + 7;
+        if bytes.capacity() - bytes.len() < needed {
+            reserve_cold(bytes, needed);
+        }
+        if length < 10 {
+            let header = [b'$', b'0' + length as u8, b'\r', b'\n'];
+            bytes.extend_from_slice(&header);
+        } else {
+            let pair = length * 2;
+            let header = [b'$', DEC2[pair], DEC2[pair + 1], b'\r', b'\n'];
+            bytes.extend_from_slice(&header);
+        }
+        extend_short_crlf(bytes, argument);
+    } else {
+        write_argument_long(bytes, argument);
+    }
+}
 
 /// Room for `more` bytes of a request.  How many there will be nobody knows,
 /// so a small buffer grows in large steps.
@@ -56,27 +229,50 @@ pub(crate) struct Parcel {
     pub(crate) deadline: Instant,
     /// Optional per-request wire reply byte cap (in addition to `ReplyLimits`).
     pub(crate) reply_limit: Option<usize>,
+    /// Keeps the owner's direct gate closed until this parcel is fully drained.
+    pub(crate) fast_ticket: Option<FastTicket>,
+    /// Lower bound used to keep owner read batches within their reply budget.
+    pub(crate) read_batch_hint: Option<NonZeroUsize>,
+    /// Keep the direct ordering ticket through a top-level NOSCRIPT reply.
+    pub(crate) keep_ticket_on_noscript: bool,
     pub(crate) outcome: Result<(), Error>,
     /// Set in the step that hands the command to the connection.
+    sent_override: Option<Arc<Gone>>,
+    /// Shared schedule tests observe the driver's one-winner transition.
+    #[cfg(test)]
     pub(crate) sent: Arc<Gone>,
     back: Option<Arc<Home>>,
 }
 
 impl Parcel {
-    pub(crate) fn fresh(sent: Arc<Gone>) -> Self {
+    pub(crate) fn fresh() -> Self {
         Self {
             bytes: Vec::new(),
             commands: 0,
             deadline: Instant::now(),
             reply_limit: None,
+            fast_ticket: None,
+            read_batch_hint: None,
+            keep_ticket_on_noscript: false,
             outcome: Ok(()),
-            sent,
+            sent_override: None,
+            #[cfg(test)]
+            sent: Arc::new(Gone::new()),
             back: None,
         }
     }
 
-    pub(crate) fn detach(&mut self) {
-        self.back = None;
+    pub(crate) fn set_sent(&self) -> bool {
+        let set = self
+            .sent_override
+            .as_deref()
+            .or_else(|| self.back.as_deref().map(|home| &home.sent))
+            .is_some_and(Gone::set);
+        #[cfg(test)]
+        if set {
+            let _ = self.sent.set();
+        }
+        set
     }
 
     /// Whether nobody waits for the answer any more.
@@ -87,7 +283,23 @@ impl Parcel {
     }
 
     pub(crate) fn go_back(mut self: Box<Self>, outcome: Result<(), Error>) {
+        let definitely_unsent = outcome
+            .as_ref()
+            .err()
+            .is_some_and(|error| error.sent() == crate::error::Sent::No);
+        let keep_for_noscript = self.keep_ticket_on_noscript
+            && outcome.is_ok()
+            && self.commands == 1
+            && self.bytes.starts_with(b"-NOSCRIPT")
+            && matches!(self.bytes.get(9), Some(b' ' | b'\r'));
+        self.keep_ticket_on_noscript = false;
         self.outcome = outcome;
+        if !definitely_unsent && !keep_for_noscript {
+            // The driver has consumed every reply owed by this request. The
+            // caller can now be cancelled without holding the owner gate closed.
+            self.fast_ticket = None;
+            self.read_batch_hint = None;
+        }
         // Never leave the parcel in a slot the caller has already dropped.
         if let Some(back) = self.back.take()
             && Arc::strong_count(&back) > 1
@@ -113,7 +325,7 @@ impl Drop for Parcel {
 pub(crate) struct Caller {
     parcel: Option<Box<Parcel>>,
     home: Arc<Home>,
-    sent: Arc<Gone>,
+    sent_override: Option<Arc<Gone>>,
 }
 
 /// What a thread keeps.  The last one kept is the next one used, so those at
@@ -163,6 +375,7 @@ impl Kept {
 
     fn keep(&mut self, mut caller: Caller) {
         if self.callers.len() >= KEPT {
+            caller.give_up_buffer();
             return;
         }
         let room = caller.room();
@@ -204,9 +417,15 @@ impl Caller {
             .unwrap_or_else(|_| Self::new())
     }
 
+    #[cold]
     fn give_up_buffer(&mut self) {
         if let Some(parcel) = self.parcel_mut() {
-            parcel.bytes = Vec::new();
+            let capacity = parcel.bytes.capacity();
+            if LOOSE_BUFFER < capacity && capacity <= KEPT_BUFFER {
+                crate::recycle::keep_large(std::mem::take(&mut parcel.bytes));
+            } else {
+                parcel.bytes = Vec::new();
+            }
         }
     }
 
@@ -217,12 +436,15 @@ impl Caller {
 
     fn new() -> Self {
         let home = Home::new();
-        let sent = Arc::new(Gone::new());
         Self {
-            parcel: Some(crate::recycle::take_parcel(Arc::clone(&sent))),
+            parcel: Some(Box::new(Parcel::fresh())),
             home,
-            sent,
+            sent_override: None,
         }
+    }
+
+    fn sent(&self) -> &Gone {
+        self.sent_override.as_deref().unwrap_or(&self.home.sent)
     }
 
     /// Give the parcel away and wait until it comes back.  `None` if whoever
@@ -237,7 +459,8 @@ impl Caller {
         parcel.deadline = deadline;
         parcel.reply_limit = None;
         parcel.back = Some(Arc::clone(&self.home));
-        self.sent.reset();
+        parcel.sent_override = self.sent_override.clone();
+        self.sent().reset();
         Some(parcel)
     }
 
@@ -250,26 +473,27 @@ impl Caller {
         parcel.deadline = deadline;
         parcel.reply_limit = None;
         parcel.back = Some(Arc::clone(&self.home));
-        self.sent = Arc::clone(&sent);
-        parcel.sent = sent;
+        self.sent_override = Some(Arc::clone(&sent));
+        parcel.sent_override = Some(sent);
         Some(parcel)
     }
 
     /// Whether the command had left.  Only for a caller whose parcel is lost.
     pub(crate) fn had_left(&self) -> bool {
-        self.sent.get()
+        self.sent().get()
     }
 
     pub(crate) fn withdraw(&self) -> bool {
-        self.sent.withdraw()
+        self.sent().withdraw()
     }
 
     pub(crate) fn was_withdrawn(&self) -> bool {
-        self.sent.is_withdrawn()
+        self.sent().is_withdrawn()
     }
 
     pub(crate) fn put_back(&mut self, mut parcel: Box<Parcel>) {
         parcel.back = None;
+        parcel.sent_override = None;
         self.parcel = Some(parcel);
     }
 
@@ -289,6 +513,7 @@ impl Caller {
 
     /// Change a buffer that is much too large for the answer in it for a small
     /// one: that of a kept caller, which costs nothing, or a new one.
+    #[cold]
     fn fit(&mut self) {
         let Some(parcel) = self.parcel_mut() else {
             return;
@@ -323,10 +548,15 @@ impl Caller {
         let Some(parcel) = self.parcel_mut() else {
             return;
         };
+        parcel.fast_ticket = None;
+        parcel.read_batch_hint = None;
+        parcel.keep_ticket_on_noscript = false;
+        parcel.commands = 0;
         parcel.bytes.clear();
         if parcel.bytes.capacity() > KEPT_BUFFER {
             parcel.bytes = Vec::new();
         }
+        self.sent_override = None;
         let _ = KEPT_HERE.try_with(|kept| kept.borrow_mut().keep(self));
     }
 }
@@ -350,6 +580,16 @@ pub struct Request {
     short_get: bool,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct RequestParts {
+    head: usize,
+    head_digits: usize,
+    arguments: usize,
+    place: Place,
+    look: bool,
+    short_get: bool,
+}
+
 impl Request {
     /// A command by its name, for example `GET`.
     #[must_use]
@@ -369,6 +609,7 @@ impl Request {
 
     /// One more command after this one.  Nobody else's comes in between, but
     /// Redis can run other connections' commands there.
+    #[inline]
     #[must_use]
     pub fn and(mut self, name: &str) -> Self {
         self.finish();
@@ -386,21 +627,122 @@ impl Request {
     /// The same command with these arguments added.
     #[must_use]
     pub fn args<A: AsRef<[u8]>>(mut self, arguments: impl IntoIterator<Item = A>) -> Self {
-        for argument in arguments {
-            self.push(argument.as_ref());
+        let mut arguments = arguments.into_iter();
+        if self.short_get {
+            let Some(argument) = arguments.next() else {
+                return self;
+            };
+            let argument = argument.as_ref();
+            if self.arguments == 1 && argument.len() < 100 {
+                self.arguments = 2;
+                if let Some(parcel) = self.parcel() {
+                    write_short_get(&mut parcel.bytes, argument);
+                }
+            } else {
+                self.push(argument);
+            }
+            for argument in arguments {
+                self.push(argument.as_ref());
+            }
+            return self;
         }
+
+        let (lower, _) = arguments.size_hint();
+        let expected = self.arguments.saturating_add(lower);
+        let head_digits = self.head_digits;
+        if let Some(wider_at) = 10usize.checked_pow(self.head_digits as u32)
+            && expected >= wider_at
+        {
+            let required = digits(expected);
+            if required > head_digits {
+                self.reserve_head_digits(required);
+            }
+        }
+        let mut count = self.arguments;
+        let Some(parcel) = self.parcel() else {
+            return self;
+        };
+        {
+            let bytes = &mut parcel.bytes;
+            let reserve = lower.saturating_mul(16).min(32 * 1024);
+            if bytes.capacity().saturating_sub(bytes.len()) < reserve {
+                reserve_cold(bytes, reserve);
+            }
+            if lower >= 4 {
+                let mut stage = [0u8; 512];
+                let mut pos = 0usize;
+                for argument in arguments {
+                    count = count.saturating_add(1);
+                    let argument = argument.as_ref();
+                    let length = argument.len();
+                    if length > 240 {
+                        if pos != 0 {
+                            bytes.extend_from_slice(&stage[..pos]);
+                            pos = 0;
+                        }
+                        write_argument(bytes, argument);
+                        continue;
+                    }
+                    let digits = if length < 10 {
+                        1
+                    } else if length < 100 {
+                        2
+                    } else {
+                        3
+                    };
+                    let needed = length + digits + 5;
+                    if stage.len() - pos < needed {
+                        bytes.extend_from_slice(&stage[..pos]);
+                        pos = 0;
+                    }
+                    stage[pos] = b'$';
+                    pos += 1;
+                    if length < 10 {
+                        stage[pos] = b'0' + length as u8;
+                        pos += 1;
+                    } else if length < 100 {
+                        let pair = length * 2;
+                        stage[pos..pos + 2].copy_from_slice(&DEC2[pair..pair + 2]);
+                        pos += 2;
+                    } else {
+                        stage[pos] = b'0' + (length / 100) as u8;
+                        let pair = (length % 100) * 2;
+                        stage[pos + 1..pos + 3].copy_from_slice(&DEC2[pair..pair + 2]);
+                        pos += 3;
+                    }
+                    stage[pos..pos + 2].copy_from_slice(b"\r\n");
+                    pos += 2;
+                    copy_short(&mut stage[pos..pos + length], argument);
+                    pos += length;
+                    stage[pos..pos + 2].copy_from_slice(b"\r\n");
+                    pos += 2;
+                }
+                if pos != 0 {
+                    bytes.extend_from_slice(&stage[..pos]);
+                }
+            } else {
+                for argument in arguments {
+                    count = count.saturating_add(1);
+                    write_argument(bytes, argument.as_ref());
+                }
+            }
+        }
+        self.arguments = count;
         self
     }
 
     /// The same command with a number added.
     #[must_use]
     pub fn number(self, number: i64) -> Self {
-        // An i64 has at most twenty characters.
-        let mut digits = [0; 20];
-        let mut rest = digits.as_mut_slice();
-        let _ = write!(rest, "{number}");
-        let length = 20 - rest.len();
-        self.arg(&digits[..length])
+        let mut text = [0; 20];
+        let bytes = write_u64_dec(&mut text, number.unsigned_abs());
+        let start = 20 - bytes.len();
+        if number < 0 {
+            text[start - 1] = b'-';
+            self.arg(&text[start - 1..])
+        } else {
+            self.arg(bytes)
+        }
     }
 
     fn parcel(&mut self) -> Option<&mut Parcel> {
@@ -446,7 +788,7 @@ impl Request {
     /// `MGET` replies are at least 4 bytes (`*0\r\n`), and every RESP2 frame is
     /// at least [`crate::reply::LEAST`] (3) bytes.
     pub(crate) fn min_reply_bytes(&mut self) -> usize {
-        if self.short_get {
+        if self.short_get && self.command_count() == 1 {
             return 5;
         }
         self.finish();
@@ -493,38 +835,46 @@ impl Request {
         true
     }
 
+    #[inline]
     fn begin(&mut self, name: &str) {
+        self.arguments = 1;
+        self.head_digits = 1;
+        if name == "GET" {
+            self.short_get = true;
+            let head = if let Some(parcel) = self.parcel() {
+                let head = parcel.bytes.len();
+                parcel.commands += 1;
+                Some(head)
+            } else {
+                None
+            };
+            if let Some(head) = head {
+                self.head = head;
+            }
+            return;
+        }
         match place_by_name(name.as_bytes()) {
             Some(place) => self.place = self.place.combine(place),
             None => self.look = true,
         }
-        self.arguments = 0;
-        self.head_digits = 1;
-        self.short_get = name == "GET"
-            && self
-                .caller
-                .as_ref()
-                .and_then(|caller| caller.parcel.as_deref())
-                .is_some_and(|parcel| parcel.bytes.is_empty());
-        if self.short_get {
-            self.arguments = 1;
-            if let Some(parcel) = self.parcel() {
-                parcel.commands = 1;
-            }
-            return;
-        }
         let mut head = 0;
         if let Some(parcel) = self.parcel() {
             head = parcel.bytes.len();
-            widen(&mut parcel.bytes, HEAD);
-            parcel.bytes.extend_from_slice(b"*0\r\n");
+            write_begin(&mut parcel.bytes, name.as_bytes());
             parcel.commands = if head == 0 { 1 } else { parcel.commands + 1 };
         }
         self.head = head;
-        self.push(name.as_bytes());
     }
 
+    #[inline]
     fn push(&mut self, argument: &[u8]) {
+        if !self.short_get {
+            self.arguments = self.arguments.saturating_add(1);
+            if let Some(parcel) = self.parcel() {
+                write_argument(&mut parcel.bytes, argument);
+            }
+            return;
+        }
         if self.short_get && self.arguments == 1 {
             self.arguments = 2;
             if argument.len() < 100 {
@@ -537,52 +887,48 @@ impl Request {
             return;
         }
         if self.short_get && self.arguments >= 2 {
+            let head = self.head;
             let key = self
                 .parcel()
-                .and_then(|parcel| short_get_key(&parcel.bytes))
+                .and_then(|parcel| short_get_key(&parcel.bytes[head..]))
                 .map(<[u8]>::to_vec);
             if let Some(key) = key {
                 self.rewrite_get(&key, Some(argument));
-                return;
             }
-        }
-        self.arguments += 1;
-        if let Some(parcel) = self.parcel() {
-            // The head in one piece from its end to its start.
-            let mut head = [0; 24];
-            head[22] = b'\r';
-            head[23] = b'\n';
-            let mut at = 22;
-            let mut rest = argument.len();
-            loop {
-                at -= 1;
-                head[at] = b'0' + (rest % 10) as u8;
-                rest /= 10;
-                if rest == 0 {
-                    break;
-                }
-            }
-            at -= 1;
-            head[at] = b'$';
-            let bytes = &mut parcel.bytes;
-            widen(bytes, argument.len() + 24 - at + 2);
-            bytes.extend_from_slice(&head[at..]);
-            bytes.extend_from_slice(argument);
-            bytes.extend_from_slice(b"\r\n");
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn reserve_head_digits(&mut self, new_digits: usize) {
+        let old_digits = self.head_digits;
+        if new_digits <= old_digits {
+            return;
+        }
+        let head = self.head;
+        let Some(parcel) = self.parcel() else {
+            return;
+        };
+        let end = parcel.bytes.len();
+        parcel.bytes.resize(end + new_digits - old_digits, 0);
+        parcel
+            .bytes
+            .copy_within(head + 1 + old_digits..end, head + 1 + new_digits);
+        self.head_digits = new_digits;
+    }
+
+    #[cold]
+    #[inline(never)]
     fn rewrite_get(&mut self, key: &[u8], extra: Option<&[u8]>) {
         self.short_get = false;
+        let head = self.head;
         if let Some(parcel) = self.parcel() {
-            parcel.bytes.clear();
+            parcel.bytes.truncate(head);
             widen(&mut parcel.bytes, HEAD);
             parcel.bytes.extend_from_slice(b"*0\r\n");
-            parcel.commands = 1;
         }
-        self.head = 0;
-        self.head_digits = 1;
         self.arguments = 0;
+        self.head_digits = 1;
         self.push(b"GET");
         self.push(key);
         if let Some(extra) = extra {
@@ -591,21 +937,43 @@ impl Request {
     }
 
     /// Write the count of the last command where it belongs.
+    #[inline]
     fn finish(&mut self) {
         if self.short_get {
+            let head = self.head;
             if self.arguments < 2
                 && let Some(parcel) = self.parcel()
             {
-                parcel.bytes.clear();
+                parcel.bytes.truncate(head);
                 parcel.bytes.extend_from_slice(b"*1\r\n$3\r\nGET\r\n");
             }
             self.short_get = false;
             return;
         }
-        let (head, arguments, width) = (self.head, self.arguments, self.head_digits);
-        if let Some(parcel) = self.parcel() {
-            self.head_digits = finish_count(&mut parcel.bytes, head, width, arguments);
+        let (head, arguments) = (self.head, self.arguments);
+        let old_digits = self.head_digits;
+        if arguments < 10 && old_digits == 1 {
+            if let Some(parcel) = self.parcel() {
+                parcel.bytes[head + 1] = b'0' + arguments as u8;
+            }
+            return;
         }
+        let new_digits = digits(arguments);
+        let Some(parcel) = self.parcel() else {
+            self.head_digits = new_digits;
+            return;
+        };
+        let width = if new_digits < old_digits {
+            let end = parcel.bytes.len();
+            parcel
+                .bytes
+                .copy_within(head + 1 + old_digits..end, head + 1 + new_digits);
+            parcel.bytes.truncate(end - (old_digits - new_digits));
+            new_digits
+        } else {
+            old_digits
+        };
+        self.head_digits = finish_count(&mut parcel.bytes, head, width, arguments);
     }
 
     /// The whole request, ready to go.
@@ -614,15 +982,63 @@ impl Request {
         self.caller.take()
     }
 
+    /// Move the caller out while retaining the encoder state needed to put a
+    /// definitely unclaimed request back together.
+    pub(crate) fn into_parts(mut self) -> Option<(Caller, RequestParts)> {
+        self.finish();
+        let parts = RequestParts {
+            head: self.head,
+            head_digits: self.head_digits,
+            arguments: self.arguments,
+            place: self.place,
+            look: self.look,
+            short_get: self.short_get,
+        };
+        self.caller.take().map(|caller| (caller, parts))
+    }
+
+    pub(crate) fn from_parts(caller: Caller, parts: RequestParts) -> Self {
+        Self {
+            caller: Some(caller),
+            head: parts.head,
+            head_digits: parts.head_digits,
+            arguments: parts.arguments,
+            place: parts.place,
+            look: parts.look,
+            short_get: parts.short_get,
+        }
+    }
+
+    pub(crate) fn attach_fast_ticket(
+        &mut self,
+        ticket: FastTicket,
+        read_batch_hint: Option<usize>,
+        keep_ticket_on_noscript: bool,
+    ) -> Result<(), FastTicket> {
+        let Some(parcel) = self.caller.as_mut().and_then(Caller::parcel_mut) else {
+            return Err(ticket);
+        };
+        parcel.fast_ticket = Some(ticket);
+        parcel.read_batch_hint = read_batch_hint.and_then(NonZeroUsize::new);
+        parcel.keep_ticket_on_noscript = keep_ticket_on_noscript;
+        Ok(())
+    }
+
+    /// Entering the actor path closes the direct path first, then moves the
+    /// ticket carried by the definitely unclaimed request into the queued Call
+    /// so barriers wait until the original sequence number is inserted.
+    pub(crate) fn take_fast_ticket(&mut self) -> Option<FastTicket> {
+        let parcel = self.caller.as_mut().and_then(Caller::parcel_mut)?;
+        parcel.read_batch_hint = None;
+        parcel.fast_ticket.take()
+    }
+
     /// Where all of its commands may run, by their names in any case.
     ///
     /// A command this crate does not know counts as [`Place::Shared`].  The
     /// tests compare the names here with what a Redis says of itself.
     #[must_use]
     pub fn place(&self) -> Place {
-        if self.short_get {
-            return Place::Shared;
-        }
         if !self.look {
             return self.place;
         }
@@ -633,6 +1049,20 @@ impl Request {
         let Some(parcel) = parcel else {
             return Place::Refused;
         };
+        if self.short_get {
+            let earlier = Values::new(&parcel.bytes[..self.head], parcel.commands - 1);
+            let mut place = self.place;
+            for command in earlier {
+                if let Value::Array(words) = command {
+                    let words = words.filter_map(|word| match word {
+                        Value::Bulk(word) => Some(word),
+                        _ => None,
+                    });
+                    place = place.combine(place_of(words));
+                }
+            }
+            return place;
+        }
         let arguments = self.head + HEAD + self.head_digits - 1;
         if parcel.commands == 1 {
             return place_of(Arguments(&parcel.bytes[arguments..]));
@@ -690,19 +1120,112 @@ impl std::fmt::Debug for Request {
     }
 }
 
-/// `*2\r\n$3\r\nGET\r\n$<len>\r\n<key>\r\n` for a key shorter than 100 bytes.
-fn write_short_get(bytes: &mut Vec<u8>, key: &[u8]) {
-    bytes.clear();
-    let extra = usize::from(key.len() >= 10);
-    bytes.reserve(19 + key.len() + extra);
-    bytes.extend_from_slice(b"*2\r\n$3\r\nGET\r\n$");
-    if key.len() >= 10 {
-        bytes.push(b'0' + (key.len() / 10) as u8);
+#[inline(always)]
+fn write_short_len(frame: &mut [u8], at: &mut usize, length: usize) {
+    if length < 10 {
+        frame[*at] = b'0' + length as u8;
+        *at += 1;
+    } else {
+        let pair = length * 2;
+        frame[*at..*at + 2].copy_from_slice(&DEC2[pair..pair + 2]);
+        *at += 2;
     }
-    bytes.push(b'0' + (key.len() % 10) as u8);
-    bytes.extend_from_slice(b"\r\n");
-    bytes.extend_from_slice(key);
-    bytes.extend_from_slice(b"\r\n");
+}
+
+#[inline]
+fn command_frame<const N: usize>(frame: &mut [u8; N], name: &[u8]) -> usize {
+    let mut at = 0;
+    frame[at..at + 4].copy_from_slice(b"*0\r\n");
+    at += 4;
+    frame[at] = b'$';
+    at += 1;
+    write_short_len(frame, &mut at, name.len());
+    frame[at..at + 2].copy_from_slice(b"\r\n");
+    at += 2;
+    frame[at..at + name.len()].copy_from_slice(name);
+    at += name.len();
+    frame[at..at + 2].copy_from_slice(b"\r\n");
+    at + 2
+}
+
+#[inline]
+fn write_begin(bytes: &mut Vec<u8>, name: &[u8]) {
+    if name.len() <= 25 {
+        let mut frame = [0; 36];
+        let end = command_frame(&mut frame, name);
+        widen(bytes, end);
+        bytes.extend_from_slice(&frame[..end]);
+    } else if name.len() <= 80 {
+        let mut frame = [0; 92];
+        let end = command_frame(&mut frame, name);
+        widen(bytes, end);
+        bytes.extend_from_slice(&frame[..end]);
+    } else {
+        widen(bytes, HEAD + name.len() + digits(name.len()) + 5);
+        bytes.extend_from_slice(b"*0\r\n");
+        write_argument(bytes, name);
+    }
+}
+
+/// `*2\r\n$3\r\nGET\r\n$<len>\r\n<key>\r\n` for a key shorter than 100 bytes.
+#[inline(always)]
+fn write_short_get(bytes: &mut Vec<u8>, key: &[u8]) {
+    let length = key.len();
+    if length >= 100 {
+        bytes.extend_from_slice(b"*2\r\n$3\r\nGET\r\n");
+        write_argument(bytes, key);
+        return;
+    }
+    let needed = length + 20;
+    if bytes.capacity() - bytes.len() < needed {
+        reserve_cold(bytes, needed);
+    }
+    if length < 10 {
+        let header = [
+            b'*',
+            b'2',
+            b'\r',
+            b'\n',
+            b'$',
+            b'3',
+            b'\r',
+            b'\n',
+            b'G',
+            b'E',
+            b'T',
+            b'\r',
+            b'\n',
+            b'$',
+            b'0' + length as u8,
+            b'\r',
+            b'\n',
+        ];
+        bytes.extend_from_slice(&header);
+    } else {
+        let pair = length * 2;
+        let header = [
+            b'*',
+            b'2',
+            b'\r',
+            b'\n',
+            b'$',
+            b'3',
+            b'\r',
+            b'\n',
+            b'G',
+            b'E',
+            b'T',
+            b'\r',
+            b'\n',
+            b'$',
+            DEC2[pair],
+            DEC2[pair + 1],
+            b'\r',
+            b'\n',
+        ];
+        bytes.extend_from_slice(&header);
+    }
+    extend_short_crlf(bytes, key);
 }
 
 /// The key of a short `GET` frame, if `bytes` is exactly that command.
@@ -795,11 +1318,9 @@ impl Reply {
     pub(crate) fn with_hold_and_diagnostics(
         caller: Caller,
         hold: crate::pipeline::Held,
-        diagnostics: std::sync::Arc<crate::diagnostics::Inner>,
+        _diagnostics: std::sync::Arc<crate::diagnostics::Inner>,
     ) -> Self {
-        let mut reply = Self::with_hold(caller, hold);
-        reply.retained = Some(crate::diagnostics::Retained::new(diagnostics));
-        reply
+        Self::with_hold(caller, hold)
     }
 
     pub(crate) fn track_owner(&mut self, diagnostics: std::sync::Arc<crate::diagnostics::Inner>) {
@@ -825,14 +1346,23 @@ impl Reply {
     }
 
     pub(crate) fn from_wire_held(
-        bytes: Vec<u8>,
+        bytes: &[u8],
         commands: usize,
         hold: crate::pipeline::Held,
         diagnostics: std::sync::Arc<crate::diagnostics::Inner>,
     ) -> Self {
         let mut caller = Caller::take();
         if let Some(parcel) = caller.parcel_mut() {
-            parcel.bytes = bytes;
+            if parcel.bytes.capacity() < bytes.len() {
+                if let Some(large) = crate::recycle::take_large(bytes.len()) {
+                    let previous = std::mem::replace(&mut parcel.bytes, large);
+                    crate::recycle::keep_large(previous);
+                } else {
+                    parcel.bytes.reserve_exact(bytes.len());
+                }
+            }
+            parcel.bytes.clear();
+            parcel.bytes.extend_from_slice(bytes);
             parcel.commands = commands;
             parcel.outcome = Ok(());
         }
@@ -955,6 +1485,119 @@ mod tests {
             frame.extend_from_slice(b"\r\n");
         }
         frame
+    }
+
+    #[test]
+    fn copy_short_matches_slice_copy_at_chunk_boundaries() {
+        for length in (0usize..=66).chain([128]) {
+            let source: Vec<_> = (0..length).map(|index| (index * 37) as u8).collect();
+            let mut actual = vec![0xa5; length];
+            copy_short(&mut actual, &source);
+            assert_eq!(actual, source, "copy_short length={length}");
+        }
+    }
+
+    #[test]
+    fn extend_short_matches_slice_extend_at_chunk_boundaries() {
+        for length in (0usize..=66).chain([128]) {
+            let source: Vec<_> = (0..length).map(|index| (index * 37) as u8).collect();
+            let mut actual = b"prefix".to_vec();
+            let mut expected = actual.clone();
+            expected.extend_from_slice(&source);
+            extend_short(&mut actual, &source);
+            assert_eq!(actual, expected, "extend_short length={length}");
+        }
+    }
+
+    #[test]
+    fn extend_short_crlf_matches_bulk_string_tail_at_chunk_boundaries() {
+        for length in (0usize..=66).chain([128]) {
+            let source: Vec<_> = (0..length).map(|index| (index * 37) as u8).collect();
+            let mut actual = b"prefix".to_vec();
+            let mut expected = actual.clone();
+            expected.extend_from_slice(&source);
+            expected.extend_from_slice(b"\r\n");
+            extend_short_crlf(&mut actual, &source);
+            assert_eq!(actual, expected, "extend_short_crlf length={length}");
+        }
+    }
+
+    struct LyingSizeHint<I> {
+        inner: I,
+        lower: usize,
+        upper: Option<usize>,
+    }
+
+    impl<I: Iterator> Iterator for LyingSizeHint<I> {
+        type Item = I::Item;
+
+        fn next(&mut self) -> Option<Self::Item> {
+            self.inner.next()
+        }
+
+        fn size_hint(&self) -> (usize, Option<usize>) {
+            (self.lower, self.upper)
+        }
+    }
+
+    #[test]
+    fn args_finish_repairs_over_and_underreported_size_hints() {
+        for (lower, actual) in [
+            (15, vec![b"a".as_slice(), b"bc", b""]),
+            (120, vec![b"only".as_slice()]),
+        ] {
+            let expected = plain(
+                &std::iter::once(b"MGET".as_slice())
+                    .chain(actual.iter().copied())
+                    .collect::<Vec<_>>(),
+            );
+            let request = Request::new("MGET").args(LyingSizeHint {
+                inner: actual.into_iter(),
+                lower,
+                upper: Some(lower),
+            });
+            assert_eq!(frame(request), expected, "lower={lower}");
+        }
+
+        let actual: Vec<_> = (0..15).map(|n| vec![b'a' + n, b'!']).collect();
+        let words: Vec<_> = std::iter::once(b"MGET".as_slice())
+            .chain(actual.iter().map(Vec::as_slice))
+            .collect();
+        let request = Request::new("MGET").args(LyingSizeHint {
+            inner: actual.iter(),
+            lower: 0,
+            upper: Some(0),
+        });
+        assert_eq!(frame(request), plain(&words));
+    }
+
+    #[test]
+    fn short_get_frames_cover_digit_and_stack_boundaries() {
+        for length in [0, 9, 10, 27, 28, 43, 44, 99, 100] {
+            let key = vec![b'k'; length];
+            let expected = plain(&[b"GET", &key]);
+            let mut short = Vec::new();
+            write_short_get(&mut short, &key);
+            assert_eq!(short, expected, "write_short_get length={length}");
+            assert_eq!(frame(Request::new("GET").arg(&key)), expected);
+        }
+    }
+
+    #[test]
+    fn args_stage_short_fields_across_flushes_and_large_fields() {
+        let mut arguments: Vec<_> = (0..72)
+            .map(|index| vec![b'a' + (index % 26) as u8; 1 + index % 29])
+            .collect();
+        arguments.insert(17, vec![b's'; 240]);
+        arguments.insert(39, vec![b'l'; 241]);
+        arguments.push(vec![b'z'; 100]);
+        let words: Vec<_> = std::iter::once(b"MGET".as_slice())
+            .chain(arguments.iter().map(Vec::as_slice))
+            .collect();
+        assert_eq!(
+            frame(Request::new("MGET").args(arguments.iter())),
+            plain(&words)
+        );
     }
 
     #[test]

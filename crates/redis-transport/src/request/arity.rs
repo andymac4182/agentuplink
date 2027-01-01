@@ -1,6 +1,6 @@
 //! In-place encoding of the last command's array count.
 
-pub(super) fn digits(number: usize) -> usize {
+pub(crate) fn digits(number: usize) -> usize {
     number.checked_ilog10().unwrap_or(0) as usize + 1
 }
 

@@ -7,7 +7,7 @@
 
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering, fence},
 };
 
 use tokio::{
@@ -16,8 +16,10 @@ use tokio::{
 };
 
 use crate::{
+    diagnostics::Inner,
     error::{Error, Kind, Stage},
-    request::Request,
+    request::{DEC2, Request, digits, write_usize_dec},
+    words::Retained,
 };
 
 /// Configurable bounds for queued work, batches and retained replies.
@@ -71,10 +73,6 @@ impl PipelineLimits {
     }
 }
 
-fn digits(number: usize) -> usize {
-    number.checked_ilog10().unwrap_or(0) as usize + 1
-}
-
 /// Exact RESP2 length of one command, including framing.  `None` if the
 /// command is empty, the length overflows, or it exceeds `limit`.
 #[must_use]
@@ -82,15 +80,26 @@ pub fn command_len<'a, I>(fields: I, limit: usize) -> Option<usize>
 where
     I: IntoIterator<Item = &'a [u8]>,
 {
+    command_layout(fields, limit).map(|(_, size)| size)
+}
+
+fn command_layout<'a>(
+    fields: impl IntoIterator<Item = &'a [u8]>,
+    limit: usize,
+) -> Option<(usize, usize)> {
     let mut count = 0usize;
     // `*<count>\r\n` is filled in after the field count is known.
     let mut size = 0usize;
     for field in fields {
         count = count.checked_add(1)?;
         // `$<len>\r\n<body>\r\n`
-        let extra = 5usize
-            .checked_add(digits(field.len()))?
-            .checked_add(field.len())?;
+        let extra = if field.len() < 100 {
+            5 + fast_digits(field.len()) + field.len()
+        } else {
+            5usize
+                .checked_add(digits(field.len()))?
+                .checked_add(field.len())?
+        };
         size = size.checked_add(extra)?;
         if size > limit {
             return None;
@@ -100,7 +109,7 @@ where
         return None;
     }
     size = size.checked_add(3 + digits(count))?;
-    (size <= limit).then_some(size)
+    (size <= limit).then_some((count, size))
 }
 
 /// Length of a command whose field at `index` is `prefix` followed by `field`.
@@ -119,9 +128,14 @@ pub fn prefixed_command_len(
     let mut count = 0usize;
     let mut size = 0usize;
     for (at, field) in fields.iter().enumerate() {
-        count += 1;
+        count = count.checked_add(1)?;
         let len = if at == index { joined_len } else { field.len() };
-        size = size.checked_add(5 + digits(len) + len)?;
+        let extra = if len < 100 {
+            5 + fast_digits(len) + len
+        } else {
+            5usize.checked_add(digits(len))?.checked_add(len)?
+        };
+        size = size.checked_add(extra)?;
         if size > limit {
             return None;
         }
@@ -133,12 +147,8 @@ pub fn prefixed_command_len(
 /// Encode one command after proving it fits in `limit`.  The buffer is
 /// allocated only after that check.
 pub fn encode_command(fields: &[&[u8]], limit: usize) -> Result<Vec<u8>, Error> {
-    let size = command_len(fields.iter().copied(), limit)
-        .ok_or_else(|| Error::unsent(Kind::TooLarge, Stage::Check))?;
-    let mut out = Vec::with_capacity(size);
-    write_command(&mut out, fields);
-    debug_assert_eq!(out.len(), size);
-    Ok(out)
+    encode_fields(fields.iter().copied(), limit)
+        .ok_or_else(|| Error::unsent(Kind::TooLarge, Stage::Check))
 }
 
 /// Encode `prefix` + field `index` after the same preflight.
@@ -150,37 +160,196 @@ pub fn encode_prefixed(
 ) -> Result<Vec<u8>, Error> {
     let size = prefixed_command_len(fields, index, prefix, limit)
         .ok_or_else(|| Error::unsent(Kind::TooLarge, Stage::Check))?;
-    let mut joined = Vec::with_capacity(prefix.len() + fields[index].len());
-    joined.extend_from_slice(prefix);
-    joined.extend_from_slice(fields[index]);
-    let mut replaced: Vec<&[u8]> = fields.to_vec();
-    replaced[index] = &joined;
     let mut out = Vec::with_capacity(size);
-    write_command(&mut out, &replaced);
+    write_command_prefixed(&mut out, fields, index, prefix);
     debug_assert_eq!(out.len(), size);
     Ok(out)
 }
 
-fn write_command(out: &mut Vec<u8>, fields: &[&[u8]]) {
-    out.push(b'*');
-    out.extend_from_slice(fields.len().to_string().as_bytes());
-    out.extend_from_slice(b"\r\n");
-    for field in fields {
-        out.push(b'$');
-        out.extend_from_slice(field.len().to_string().as_bytes());
-        out.extend_from_slice(b"\r\n");
-        out.extend_from_slice(field);
-        out.extend_from_slice(b"\r\n");
+#[inline(always)]
+fn fast_digits(number: usize) -> usize {
+    if number < 10 {
+        1
+    } else if number < 100 {
+        2
+    } else {
+        digits(number)
     }
+}
+
+/// Write a decimal count and its line ending into the preflighted output.
+#[inline(always)]
+fn write_count(out: &mut Vec<u8>, count: usize) {
+    let mut decimal = [0; 20];
+    out.extend_from_slice(write_usize_dec(&mut decimal, count));
+    out.extend_from_slice(b"\r\n");
+}
+
+fn write_command_plain<'a>(
+    out: &mut Vec<u8>,
+    count: usize,
+    size: usize,
+    fields: impl Iterator<Item = &'a [u8]>,
+) {
+    if size <= 64 {
+        let mut buf = [0u8; 64];
+        let mut pos = 0usize;
+        write_staged_count(&mut buf, &mut pos, count);
+        for field in fields {
+            write_staged_field(&mut buf, &mut pos, field);
+        }
+        out.extend_from_slice(&buf[..pos]);
+    } else if count > 4 {
+        let mut stage = [0u8; 512];
+        let mut pos = 0usize;
+        write_staged_count(&mut stage, &mut pos, count);
+        for field in fields {
+            if field.len() > 240 {
+                if pos != 0 {
+                    out.extend_from_slice(&stage[..pos]);
+                    pos = 0;
+                }
+                write_plain_field(out, field);
+                continue;
+            }
+            let needed = 5 + fast_digits(field.len()) + field.len();
+            if stage.len() - pos < needed {
+                out.extend_from_slice(&stage[..pos]);
+                pos = 0;
+            }
+            write_staged_field(&mut stage, &mut pos, field);
+        }
+        if pos != 0 {
+            out.extend_from_slice(&stage[..pos]);
+        }
+    } else {
+        out.push(b'*');
+        write_count(out, count);
+        for field in fields {
+            write_plain_field(out, field);
+        }
+    }
+}
+
+fn write_command_prefixed(out: &mut Vec<u8>, fields: &[&[u8]], index: usize, prefix: &[u8]) {
+    out.push(b'*');
+    write_count(out, fields.len());
+    for field in &fields[..index] {
+        write_plain_field(out, field);
+    }
+    write_field(out, prefix, fields[index]);
+    for field in &fields[index + 1..] {
+        write_plain_field(out, field);
+    }
+}
+
+#[inline(always)]
+fn write_staged_count<const N: usize>(buf: &mut [u8; N], pos: &mut usize, count: usize) {
+    buf[*pos] = b'*';
+    *pos += 1;
+    if count < 10 {
+        buf[*pos] = b'0' + count as u8;
+        *pos += 1;
+    } else if count < 100 {
+        let pair = count * 2;
+        buf[*pos..*pos + 2].copy_from_slice(&DEC2[pair..pair + 2]);
+        *pos += 2;
+    } else if count < 1_000 {
+        buf[*pos] = b'0' + (count / 100) as u8;
+        let pair = (count % 100) * 2;
+        buf[*pos + 1..*pos + 3].copy_from_slice(&DEC2[pair..pair + 2]);
+        *pos += 3;
+    } else {
+        let mut decimal = [0; 20];
+        let digits = write_usize_dec(&mut decimal, count);
+        buf[*pos..*pos + digits.len()].copy_from_slice(digits);
+        *pos += digits.len();
+    }
+    buf[*pos..*pos + 2].copy_from_slice(b"\r\n");
+    *pos += 2;
+}
+
+#[inline(always)]
+fn write_staged_field<const N: usize>(buf: &mut [u8; N], pos: &mut usize, field: &[u8]) {
+    let length = field.len();
+    buf[*pos] = b'$';
+    *pos += 1;
+    if length < 10 {
+        buf[*pos] = b'0' + length as u8;
+        *pos += 1;
+    } else if length < 100 {
+        let pair = length * 2;
+        buf[*pos..*pos + 2].copy_from_slice(&DEC2[pair..pair + 2]);
+        *pos += 2;
+    } else {
+        buf[*pos] = b'0' + (length / 100) as u8;
+        let pair = (length % 100) * 2;
+        buf[*pos + 1..*pos + 3].copy_from_slice(&DEC2[pair..pair + 2]);
+        *pos += 3;
+    }
+    buf[*pos..*pos + 2].copy_from_slice(b"\r\n");
+    *pos += 2;
+    crate::request::copy_short(&mut buf[*pos..*pos + length], field);
+    *pos += length;
+    buf[*pos..*pos + 2].copy_from_slice(b"\r\n");
+    *pos += 2;
+}
+
+#[inline(always)]
+fn write_plain_field(out: &mut Vec<u8>, field: &[u8]) {
+    let length = field.len();
+    if length < 10 {
+        out.extend_from_slice(&[b'$', b'0' + length as u8, b'\r', b'\n']);
+    } else if length < 100 {
+        let pair = length * 2;
+        out.extend_from_slice(&[b'$', DEC2[pair], DEC2[pair + 1], b'\r', b'\n']);
+    } else {
+        out.push(b'$');
+        write_count(out, length);
+    }
+    if length <= 64 {
+        crate::request::extend_short(out, field);
+    } else {
+        out.extend_from_slice(field);
+    }
+    out.extend_from_slice(b"\r\n");
+}
+
+#[inline(always)]
+fn write_field(out: &mut Vec<u8>, prefix: &[u8], field: &[u8]) {
+    let length = prefix.len() + field.len();
+    if length < 10 {
+        out.extend_from_slice(&[b'$', b'0' + length as u8, b'\r', b'\n']);
+    } else if length < 100 {
+        let pair = length * 2;
+        out.extend_from_slice(&[b'$', DEC2[pair], DEC2[pair + 1], b'\r', b'\n']);
+    } else {
+        out.push(b'$');
+        write_count(out, length);
+    }
+    if !prefix.is_empty() {
+        out.extend_from_slice(prefix);
+    }
+    out.extend_from_slice(field);
+    out.extend_from_slice(b"\r\n");
+}
+
+pub(crate) fn encode_fields<'a>(
+    fields: impl Iterator<Item = &'a [u8]> + Clone,
+    limit: usize,
+) -> Option<Vec<u8>> {
+    let (count, size) = command_layout(fields.clone(), limit)?;
+    let mut out = Vec::with_capacity(size);
+    write_command_plain(&mut out, count, size, fields);
+    debug_assert_eq!(out.len(), size);
+    Some(out)
 }
 
 /// Build a [`Request`] only after its encoded size, including framing, fits.
 pub fn bounded_request(name: &str, args: &[&[u8]], limit: usize) -> Result<Request, Error> {
-    let mut fields = Vec::with_capacity(1 + args.len());
-    fields.push(name.as_bytes());
-    fields.extend_from_slice(args);
-    let _ = command_len(fields.iter().copied(), limit)
-        .ok_or_else(|| Error::unsent(Kind::TooLarge, Stage::Check))?;
+    let fields = std::iter::once(name.as_bytes()).chain(args.iter().copied());
+    let _ =
+        command_len(fields, limit).ok_or_else(|| Error::unsent(Kind::TooLarge, Stage::Check))?;
     Ok(Request::new(name).args(args.iter().copied()))
 }
 
@@ -203,6 +372,7 @@ pub struct Admission {
     retained_replies: AtomicUsize,
     retained_bytes: AtomicUsize,
     closed: AtomicBool,
+    waiters: AtomicUsize,
     freed: Notify,
 }
 
@@ -236,8 +406,28 @@ impl std::fmt::Debug for InFlight {
 
 /// Retained reply credit held until the view is dropped.
 pub struct Held {
-    owner: Arc<Admission>,
+    owner: HeldOwner,
     bytes: usize,
+}
+
+enum HeldOwner {
+    Admission(Arc<Admission>),
+    Shared(Arc<Inner>),
+}
+
+struct Waiter<'a>(&'a AtomicUsize);
+
+impl<'a> Waiter<'a> {
+    fn new(waiters: &'a AtomicUsize) -> Self {
+        waiters.fetch_add(1, Ordering::SeqCst);
+        Self(waiters)
+    }
+}
+
+impl Drop for Waiter<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl std::fmt::Debug for Held {
@@ -260,6 +450,7 @@ impl Admission {
             retained_replies: AtomicUsize::new(0),
             retained_bytes: AtomicUsize::new(0),
             closed: AtomicBool::new(false),
+            waiters: AtomicUsize::new(0),
             freed: Notify::new(),
         })
     }
@@ -282,7 +473,14 @@ impl Admission {
 
     pub fn close(&self) {
         self.closed.store(true, Ordering::Release);
-        self.freed.notify_waiters();
+        self.notify_freed();
+    }
+
+    fn notify_freed(&self) {
+        fence(Ordering::SeqCst);
+        if self.waiters.load(Ordering::Relaxed) != 0 {
+            self.freed.notify_waiters();
+        }
     }
 
     fn closed_error() -> Error {
@@ -342,7 +540,7 @@ impl Admission {
                 return Ok(true);
             }
             self.queued_commands.fetch_sub(commands, Ordering::AcqRel);
-            self.freed.notify_waiters();
+            self.notify_freed();
         }
     }
 
@@ -366,6 +564,10 @@ impl Admission {
         timeout_at(deadline, async {
             loop {
                 let freed = self.freed.notified();
+                tokio::pin!(freed);
+                freed.as_mut().enable();
+                let _waiter = Waiter::new(&self.waiters);
+                fence(Ordering::SeqCst);
                 if self.try_queue(commands, bytes)? {
                     return Ok(Queued {
                         owner: Arc::clone(self),
@@ -427,16 +629,20 @@ impl Admission {
         }
         if self.try_retain()? {
             return Ok(Held {
-                owner: Arc::clone(self),
+                owner: HeldOwner::Admission(Arc::clone(self)),
                 bytes: 0,
             });
         }
         timeout_at(deadline, async {
             loop {
                 let freed = self.freed.notified();
+                tokio::pin!(freed);
+                freed.as_mut().enable();
+                let _waiter = Waiter::new(&self.waiters);
+                fence(Ordering::SeqCst);
                 if self.try_retain()? {
                     return Ok(Held {
-                        owner: Arc::clone(self),
+                        owner: HeldOwner::Admission(Arc::clone(self)),
                         bytes: 0,
                     });
                 }
@@ -475,14 +681,14 @@ impl Drop for Queued {
         self.owner
             .queued_bytes
             .fetch_sub(self.bytes, Ordering::AcqRel);
-        self.owner.freed.notify_waiters();
+        self.owner.notify_freed();
     }
 }
 
 impl Drop for InFlight {
     fn drop(&mut self) {
         self.owner.in_flight.fetch_sub(1, Ordering::AcqRel);
-        self.owner.freed.notify_waiters();
+        self.owner.notify_freed();
     }
 }
 
@@ -490,16 +696,13 @@ impl Held {
     /// Charge the reply's wire bytes.  A view larger than the remaining
     /// budget is still kept; further admissions wait until it is dropped.
     pub fn charge(&mut self, bytes: usize) {
-        if self.bytes != 0 {
-            self.owner
-                .retained_bytes
-                .fetch_sub(self.bytes, Ordering::AcqRel);
+        match &self.owner {
+            HeldOwner::Admission(owner) => {
+                adjust_bytes(&owner.retained_bytes, self.bytes, bytes);
+            }
+            HeldOwner::Shared(owner) => owner.retained.charge(self.bytes, bytes),
         }
         self.bytes = bytes;
-        self.owner.retained_bytes.fetch_add(bytes, Ordering::AcqRel);
-        if !self.owner.retained_open() {
-            self.owner.freed.notify_waiters();
-        }
     }
 
     #[must_use]
@@ -510,68 +713,85 @@ impl Held {
 
 impl Drop for Held {
     fn drop(&mut self) {
-        self.owner.retained_replies.fetch_sub(1, Ordering::AcqRel);
-        if self.bytes != 0 {
-            self.owner
-                .retained_bytes
-                .fetch_sub(self.bytes, Ordering::AcqRel);
+        match &self.owner {
+            HeldOwner::Admission(owner) => {
+                owner.retained_replies.fetch_sub(1, Ordering::AcqRel);
+                if self.bytes != 0 {
+                    adjust_bytes(&owner.retained_bytes, self.bytes, 0);
+                }
+                owner.notify_freed();
+            }
+            HeldOwner::Shared(owner) => {
+                if owner.retained.leave(self.bytes) {
+                    owner.retained_freed.notify_waiters();
+                }
+            }
         }
-        self.owner.freed.notify_waiters();
     }
 }
 
 /// Slot-and-byte budget used by a shared connection for retained replies.
 pub(crate) struct RetainedBudget {
-    inner: Arc<Admission>,
+    inner: Arc<Inner>,
 }
 
 impl RetainedBudget {
-    pub(crate) fn new(replies: usize, bytes: usize) -> Self {
-        Self {
-            inner: Admission::new(PipelineLimits {
-                retained_replies: replies,
-                retained_bytes: bytes,
-                ..PipelineLimits::default()
-            }),
-        }
+    pub(crate) fn new(inner: Arc<Inner>) -> Self {
+        Self { inner }
     }
 
     pub(crate) fn close(&self) {
-        self.inner.close();
+        self.inner.retained_closed.store(true, Ordering::Release);
+        fence(Ordering::SeqCst);
+        if self.inner.retained.waiting() {
+            self.inner.retained_freed.notify_waiters();
+        }
     }
 
     pub(crate) fn try_reserve(&self) -> Option<Held> {
-        if self.inner.closed.load(Ordering::Acquire) || !self.inner.retained_open() {
+        if self.inner.retained_closed.load(Ordering::Acquire) {
             return None;
         }
-        match self.inner.try_retain() {
-            Ok(true) => Some(Held {
-                owner: Arc::clone(&self.inner),
+        self.inner.retained.enter().map(|(replies, _)| {
+            self.inner.note_retained_peak(replies);
+            Held {
+                owner: HeldOwner::Shared(Arc::clone(&self.inner)),
                 bytes: 0,
-            }),
-            _ => None,
-        }
+            }
+        })
     }
 
-    pub(crate) async fn reserve(&self, deadline: Instant) -> Result<Held, Error> {
-        if Instant::now() >= deadline {
+    pub(crate) async fn reserve(&self, deadline: Instant, started: Instant) -> Result<Held, Error> {
+        if started >= deadline {
             return Err(Error::unsent(Kind::TimedOut, Stage::Queue));
         }
         if let Some(hold) = self.try_reserve() {
             return Ok(hold);
         }
-        if self.inner.closed.load(Ordering::Acquire) {
+        if self.inner.retained_closed.load(Ordering::Acquire) {
             return Err(Error::unsent(Kind::Closed, Stage::Queue));
         }
         timeout_at(deadline, async {
+            self.inner.retained.line_up();
+            struct InLine<'a>(&'a Retained);
+            impl Drop for InLine<'_> {
+                fn drop(&mut self) {
+                    self.0.step_out();
+                }
+            }
+            let _in_line = InLine(&self.inner.retained);
             loop {
-                let freed = self.inner.freed.notified();
-                if self.inner.closed.load(Ordering::Acquire) {
+                let freed = self.inner.retained_freed.notified();
+                tokio::pin!(freed);
+                freed.as_mut().enable();
+                fence(Ordering::SeqCst);
+                if self.inner.retained_closed.load(Ordering::Acquire) {
                     return Err(Error::unsent(Kind::Closed, Stage::Queue));
                 }
-                if self.inner.retained_open() && self.inner.try_retain()? {
+                if let Some((replies, _)) = self.inner.retained.enter_from_line() {
+                    self.inner.note_retained_peak(replies);
                     return Ok(Held {
-                        owner: Arc::clone(&self.inner),
+                        owner: HeldOwner::Shared(Arc::clone(&self.inner)),
                         bytes: 0,
                     });
                 }
@@ -580,6 +800,17 @@ impl RetainedBudget {
         })
         .await
         .unwrap_or_else(|_| Err(Error::unsent(Kind::TimedOut, Stage::Queue)))
+    }
+}
+
+fn adjust_bytes(counter: &AtomicUsize, old: usize, new: usize) {
+    let mut current = counter.load(Ordering::Relaxed);
+    loop {
+        let after = current.saturating_sub(old).saturating_add(new);
+        match counter.compare_exchange_weak(current, after, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => return,
+            Err(now) => current = now,
+        }
     }
 }
 
@@ -598,6 +829,72 @@ mod tests {
 
     fn ping_len() -> usize {
         command_len([b"PING".as_slice()], 64).unwrap()
+    }
+
+    fn plain(fields: &[&[u8]]) -> Vec<u8> {
+        let mut out = format!("*{}\r\n", fields.len()).into_bytes();
+        for field in fields {
+            out.extend_from_slice(format!("${}\r\n", field.len()).as_bytes());
+            out.extend_from_slice(field);
+            out.extend_from_slice(b"\r\n");
+        }
+        out
+    }
+
+    #[test]
+    fn staged_count_fast_paths_keep_decimal_boundaries() {
+        for count in [0, 9, 10, 99, 100, 999, 1_000, usize::MAX] {
+            let mut actual = [0; 32];
+            let mut pos = 0;
+            write_staged_count(&mut actual, &mut pos, count);
+            assert_eq!(&actual[..pos], format!("*{count}\r\n").as_bytes());
+        }
+    }
+
+    #[test]
+    fn command_encoding_covers_small_and_staged_paths() {
+        let at_64 = vec![b'a'; 53];
+        let fields_64 = [at_64.as_slice()];
+        let expected_64 = plain(&fields_64);
+        assert_eq!(expected_64.len(), 64);
+        assert_eq!(encode_command(&fields_64, 64).unwrap(), expected_64);
+
+        let at_65 = vec![b'b'; 54];
+        let fields_65 = [at_65.as_slice()];
+        let expected_65 = plain(&fields_65);
+        assert_eq!(expected_65.len(), 65);
+        assert_eq!(encode_command(&fields_65, 65).unwrap(), expected_65);
+
+        let mut owned: Vec<_> = (0..60)
+            .map(|index| vec![b'a' + (index % 26) as u8; 8 + index % 17])
+            .collect();
+        owned[1] = vec![b'p'; 239];
+        owned[2] = vec![b'l'; 241];
+        owned.push(vec![b'm'; 240]);
+        owned.push(vec![b'z'; 100]);
+        let fields: Vec<_> = owned.iter().map(Vec::as_slice).collect();
+        let expected = plain(&fields);
+        assert_eq!(encode_command(&fields, expected.len()).unwrap(), expected);
+
+        let joined = [b"tenant:".as_slice(), fields[1]].concat();
+        let mut prefixed_fields = fields.clone();
+        prefixed_fields[1] = &joined;
+        let expected_prefixed = plain(&prefixed_fields);
+        assert_eq!(
+            encode_prefixed(&fields, 1, b"tenant:", expected_prefixed.len()).unwrap(),
+            expected_prefixed
+        );
+    }
+
+    #[test]
+    fn binary_prefix_across_digit_boundary() {
+        let fields: &[&[u8]] = &[b"SET", b"123456789", b""];
+        let expected = b"*3\r\n$3\r\nSET\r\n$10\r\n\x00123456789\r\n$0\r\n\r\n";
+        assert_eq!(
+            encode_prefixed(fields, 1, &[0], expected.len()).unwrap(),
+            expected
+        );
+        assert!(encode_prefixed(fields, 1, &[0], expected.len() - 1).is_err());
     }
 
     #[test]

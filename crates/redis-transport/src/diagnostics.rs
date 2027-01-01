@@ -5,13 +5,16 @@
 //! text, payloads, request identifiers, or per-key / per-tenant labels.
 
 use std::sync::{
-    Arc,
+    Arc, OnceLock, Weak,
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
+use tokio::sync::Notify;
+
 use crate::{
     error::{Error, Kind, Sent, Stage},
-    shared::SharedConfig,
+    shared::{Room, SharedConfig},
+    words::Retained as RetainedSlots,
 };
 
 /// Current occupancy of one bounded resource, its peak, and the configured limit.
@@ -22,8 +25,8 @@ pub struct Gauge {
     pub limit: usize,
 }
 
-/// Bounded, non-blocking wait summary. Totals saturate rather than wrap into
-/// a misleading small value.
+/// Bounded, non-blocking wait summary. Nanosecond totals wrap after roughly
+/// 585 caller-years of accumulated wait.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct TimingSummary {
     pub count: u64,
@@ -63,6 +66,11 @@ pub struct Diagnostics {
 }
 
 pub(crate) struct Inner {
+    room: OnceLock<Weak<Room>>,
+    owner_gate: OnceLock<Weak<crate::owner::FastGate>>,
+    pub(crate) retained: RetainedSlots,
+    pub(crate) retained_closed: AtomicBool,
+    pub(crate) retained_freed: Notify,
     queued_commands: AtomicUsize,
     queued_bytes: AtomicUsize,
     peak_queued_commands: AtomicUsize,
@@ -97,6 +105,14 @@ impl Diagnostics {
     pub(crate) fn new(config: SharedConfig) -> Self {
         Self {
             inner: Arc::new(Inner {
+                room: OnceLock::new(),
+                owner_gate: OnceLock::new(),
+                retained: RetainedSlots::new(
+                    config.retained_replies.max(1),
+                    config.retained_bytes.max(1),
+                ),
+                retained_closed: AtomicBool::new(false),
+                retained_freed: Notify::new(),
                 queued_commands: AtomicUsize::new(0),
                 queued_bytes: AtomicUsize::new(0),
                 peak_queued_commands: AtomicUsize::new(0),
@@ -138,14 +154,43 @@ impl Diagnostics {
 
 impl Inner {
     fn snapshot(&self) -> DiagnosticsSnapshot {
+        let queued = self
+            .room
+            .get()
+            .and_then(Weak::upgrade)
+            .map(|room| room.queued_occupancy());
+        let (queued_commands, queued_bytes) = queued.unwrap_or_else(|| {
+            (
+                self.queued_commands.load(Ordering::Acquire),
+                self.queued_bytes.load(Ordering::Acquire),
+            )
+        });
+        let retained_replies = self
+            .retained
+            .occupancy()
+            .0
+            .saturating_add(self.retained_replies.load(Ordering::Acquire));
+        let direct_batches = self
+            .owner_gate
+            .get()
+            .and_then(Weak::upgrade)
+            .map_or(0, |gate| gate.direct_tickets_usize());
+        let in_flight_current = self
+            .in_flight_batches
+            .load(Ordering::Acquire)
+            .saturating_add(direct_batches);
+        let in_flight_peak = self
+            .peak_in_flight_batches
+            .load(Ordering::Acquire)
+            .max(in_flight_current);
         DiagnosticsSnapshot {
             queued_commands: Gauge {
-                current: self.queued_commands.load(Ordering::Acquire),
+                current: queued_commands,
                 peak: self.peak_queued_commands.load(Ordering::Acquire),
                 limit: self.queue_commands,
             },
             queued_bytes: Gauge {
-                current: self.queued_bytes.load(Ordering::Acquire),
+                current: queued_bytes,
                 peak: self.peak_queued_bytes.load(Ordering::Acquire),
                 limit: self.queue_bytes,
             },
@@ -155,12 +200,12 @@ impl Inner {
                 limit: self.queue_commands,
             },
             in_flight_batches: Gauge {
-                current: self.in_flight_batches.load(Ordering::Acquire),
-                peak: self.peak_in_flight_batches.load(Ordering::Acquire),
+                current: in_flight_current,
+                peak: in_flight_peak,
                 limit: self.batches,
             },
             retained_reply_slots: Gauge {
-                current: self.retained_replies.load(Ordering::Acquire),
+                current: retained_replies,
                 peak: self.peak_retained_replies.load(Ordering::Acquire),
                 limit: self.reply_slots,
             },
@@ -186,32 +231,66 @@ impl Inner {
         }
     }
 
-    pub(crate) fn set_queued(&self, commands: usize, bytes: usize) {
-        self.queued_commands.store(commands, Ordering::Release);
-        self.queued_bytes.store(bytes, Ordering::Release);
+    pub(crate) fn watch_room(&self, room: Weak<Room>) {
+        let _ = self.room.set(room);
+    }
+
+    pub(crate) fn watch_owner_gate(&self, gate: Weak<crate::owner::FastGate>) {
+        let _ = self.owner_gate.set(gate);
+    }
+
+    #[inline]
+    pub(crate) fn note_in_flight_peak(&self, batches: usize) {
+        peak(&self.peak_in_flight_batches, batches);
+    }
+
+    #[inline]
+    pub(crate) fn queue_entered(&self, commands: usize, bytes: usize) {
         peak(&self.peak_queued_commands, commands);
         peak(&self.peak_queued_bytes, bytes);
     }
 
+    #[inline]
+    pub(crate) fn owner_queue_entered(&self, commands: usize, bytes: usize) {
+        let queued_commands = self.queued_commands.fetch_add(commands, Ordering::AcqRel) + commands;
+        let queued_bytes = self.queued_bytes.fetch_add(bytes, Ordering::AcqRel) + bytes;
+        peak(&self.peak_queued_commands, queued_commands);
+        peak(&self.peak_queued_bytes, queued_bytes);
+    }
+
+    #[inline]
+    pub(crate) fn owner_queue_left(&self, commands: usize, bytes: usize) {
+        self.queued_commands.fetch_sub(commands, Ordering::AcqRel);
+        self.queued_bytes.fetch_sub(bytes, Ordering::AcqRel);
+    }
+
+    #[inline]
     pub(crate) fn admitted(&self) {
         let current = self.active_requests.fetch_add(1, Ordering::AcqRel) + 1;
         peak(&self.peak_active_requests, current);
     }
 
+    #[inline]
     pub(crate) fn finished_active(&self) {
         self.active_requests.fetch_sub(1, Ordering::AcqRel);
     }
 
+    #[inline]
     pub(crate) fn set_batches(&self, batches: usize) {
         self.in_flight_batches.store(batches, Ordering::Release);
         peak(&self.peak_in_flight_batches, batches);
     }
 
+    #[inline]
     pub(crate) fn retain_reply(&self) {
         let current = self.retained_replies.fetch_add(1, Ordering::AcqRel) + 1;
-        peak(&self.peak_retained_replies, current);
+        peak(
+            &self.peak_retained_replies,
+            self.retained.occupancy().0.saturating_add(current),
+        );
     }
 
+    #[inline]
     pub(crate) fn release_reply(&self) {
         self.retained_replies.fetch_sub(1, Ordering::AcqRel);
     }
@@ -250,6 +329,7 @@ impl Inner {
         self.uncertain.fetch_add(1, Ordering::Relaxed);
     }
 
+    #[inline]
     pub(crate) fn admission_wait(&self, nanos: u64) {
         record(
             &self.admission_count,
@@ -259,6 +339,20 @@ impl Inner {
         );
     }
 
+    #[inline]
+    pub(crate) fn admission_fast(&self) {
+        self.admission_count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn note_retained_peak(&self, replies: usize) {
+        peak(
+            &self.peak_retained_replies,
+            replies.saturating_add(self.retained_replies.load(Ordering::Acquire)),
+        );
+    }
+
+    #[inline]
     pub(crate) fn redis_wait(&self, nanos: u64) {
         record(&self.redis_count, &self.redis_total, &self.redis_max, nanos);
     }
@@ -300,11 +394,17 @@ impl Drop for Retained {
 }
 
 impl Diagnostics {
+    #[inline]
+    pub(crate) fn inner_ref(&self) -> &Arc<Inner> {
+        &self.inner
+    }
+
     pub(crate) fn inner(&self) -> Arc<Inner> {
         Arc::clone(&self.inner)
     }
 }
 
+#[inline]
 fn peak(slot: &AtomicUsize, value: usize) {
     let mut seen = slot.load(Ordering::Relaxed);
     while value > seen {
@@ -315,6 +415,7 @@ fn peak(slot: &AtomicUsize, value: usize) {
     }
 }
 
+#[inline]
 fn record(count: &AtomicU64, total: &AtomicU64, max: &AtomicU64, nanos: u64) {
     count.fetch_add(1, Ordering::Relaxed);
     total.fetch_add(nanos, Ordering::Relaxed);

@@ -198,7 +198,7 @@ async fn skipping_an_expired_waiter_does_not_restart_an_idle_connection() {
     let deadline = Instant::now() + DELAY;
     let connection = owner.factory.connect(deadline).await.unwrap();
     let since = Instant::now();
-    owner.rest(Some(connection));
+    owner.rest(Some(Box::new(connection)));
     let mut first = pin!(leases.lease(deadline));
     assert!(poll_once(&mut first).is_pending());
     owner.line.push_back(owner.incoming.recv().await.unwrap());

@@ -36,8 +36,16 @@ impl<'a> Script<'a> {
     /// Whether `hash` is the SHA-1 of `source`.
     #[must_use]
     pub fn paired(self) -> bool {
-        let expected = sha1_hex(self.source.as_bytes());
-        self.hash.as_bytes() == expected
+        if self.hash.len() != 40 {
+            return false;
+        }
+        let digest = sha1(self.source.as_bytes());
+        let hash = self.hash.as_bytes();
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        digest.iter().enumerate().all(|(index, byte)| {
+            hash[index * 2] == HEX[(byte >> 4) as usize]
+                && hash[index * 2 + 1] == HEX[(byte & 0x0f) as usize]
+        })
     }
 }
 
@@ -104,19 +112,12 @@ fn sha1(source: &[u8]) -> [u8; 20] {
     ];
     let bit_len = (source.len() as u64).saturating_mul(8);
     let mut block = [0_u8; 64];
-    let mut filled = 0;
-    for chunk in source.chunks(64) {
-        if chunk.len() == 64 && filled == 0 {
-            compress(&mut state, chunk);
-            continue;
-        }
-        block[filled..filled + chunk.len()].copy_from_slice(chunk);
-        filled += chunk.len();
-        if filled == 64 {
-            compress(&mut state, &block);
-            filled = 0;
-        }
+    let (blocks, tail) = source.as_chunks::<64>();
+    for chunk in blocks {
+        compress(&mut state, chunk);
     }
+    let mut filled = tail.len();
+    block[..filled].copy_from_slice(tail);
     block[filled] = 0x80;
     filled += 1;
     if filled > 56 {
@@ -135,40 +136,156 @@ fn sha1(source: &[u8]) -> [u8; 20] {
     digest
 }
 
-fn compress(state: &mut [u32; 5], block: &[u8]) {
-    let mut words = [0_u32; 80];
-    for (index, chunk) in block.as_chunks::<4>().0.iter().enumerate() {
-        words[index] = u32::from_be_bytes(*chunk);
-    }
-    for index in 16..80 {
-        words[index] =
-            (words[index - 3] ^ words[index - 8] ^ words[index - 14] ^ words[index - 16])
-                .rotate_left(1);
-    }
+fn compress(state: &mut [u32; 5], block: &[u8; 64]) {
+    let [
+        chunk0,
+        chunk1,
+        chunk2,
+        chunk3,
+        chunk4,
+        chunk5,
+        chunk6,
+        chunk7,
+        chunk8,
+        chunk9,
+        chunk10,
+        chunk11,
+        chunk12,
+        chunk13,
+        chunk14,
+        chunk15,
+    ] = block.as_chunks::<4>().0
+    else {
+        unreachable!("a SHA-1 block has sixteen words");
+    };
+    let mut w = [
+        u32::from_be_bytes(*chunk0),
+        u32::from_be_bytes(*chunk1),
+        u32::from_be_bytes(*chunk2),
+        u32::from_be_bytes(*chunk3),
+        u32::from_be_bytes(*chunk4),
+        u32::from_be_bytes(*chunk5),
+        u32::from_be_bytes(*chunk6),
+        u32::from_be_bytes(*chunk7),
+        u32::from_be_bytes(*chunk8),
+        u32::from_be_bytes(*chunk9),
+        u32::from_be_bytes(*chunk10),
+        u32::from_be_bytes(*chunk11),
+        u32::from_be_bytes(*chunk12),
+        u32::from_be_bytes(*chunk13),
+        u32::from_be_bytes(*chunk14),
+        u32::from_be_bytes(*chunk15),
+    ];
     let mut a = state[0];
     let mut b = state[1];
     let mut c = state[2];
     let mut d = state[3];
     let mut e = state[4];
-    for (index, word) in words.iter().enumerate() {
-        let (f, k) = match index {
-            0..=19 => ((b & c) | ((!b) & d), 0x5a82_7999),
-            20..=39 => (b ^ c ^ d, 0x6ed9_eba1),
-            40..=59 => ((b & c) | (b & d) | (c & d), 0x8f1b_bcdc),
-            _ => (b ^ c ^ d, 0xca62_c1d6),
-        };
-        let next = a
-            .rotate_left(5)
-            .wrapping_add(f)
-            .wrapping_add(e)
-            .wrapping_add(k)
-            .wrapping_add(*word);
-        e = d;
-        d = c;
-        c = b.rotate_left(30);
-        b = a;
-        a = next;
+    macro_rules! round_step {
+        ($word:expr, $function:expr, $constant:expr) => {{
+            let next = a
+                .rotate_left(5)
+                .wrapping_add($function)
+                .wrapping_add(e)
+                .wrapping_add($constant)
+                .wrapping_add($word);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = next;
+        }};
     }
+    macro_rules! round_init {
+        ($t:expr, $function:expr, $constant:expr) => {{
+            round_step!(w[$t], $function, $constant);
+        }};
+    }
+    macro_rules! round_ext {
+        ($t:expr, $function:expr, $constant:expr) => {{
+            const T: usize = $t;
+            const SLOT: usize = T & 15;
+            let word =
+                (w[(T - 3) & 15] ^ w[(T - 8) & 15] ^ w[(T - 14) & 15] ^ w[SLOT]).rotate_left(1);
+            w[SLOT] = word;
+            round_step!(word, $function, $constant);
+        }};
+    }
+    macro_rules! round_last {
+        ($t:expr, $function:expr, $constant:expr) => {{
+            const T: usize = $t;
+            const SLOT: usize = T & 15;
+            let word =
+                (w[(T - 3) & 15] ^ w[(T - 8) & 15] ^ w[(T - 14) & 15] ^ w[SLOT]).rotate_left(1);
+            round_step!(word, $function, $constant);
+        }};
+    }
+    macro_rules! phase20_ext {
+        ($base:literal, $function:expr, $constant:expr) => {
+            round_ext!($base, $function, $constant);
+            round_ext!($base + 1, $function, $constant);
+            round_ext!($base + 2, $function, $constant);
+            round_ext!($base + 3, $function, $constant);
+            round_ext!($base + 4, $function, $constant);
+            round_ext!($base + 5, $function, $constant);
+            round_ext!($base + 6, $function, $constant);
+            round_ext!($base + 7, $function, $constant);
+            round_ext!($base + 8, $function, $constant);
+            round_ext!($base + 9, $function, $constant);
+            round_ext!($base + 10, $function, $constant);
+            round_ext!($base + 11, $function, $constant);
+            round_ext!($base + 12, $function, $constant);
+            round_ext!($base + 13, $function, $constant);
+            round_ext!($base + 14, $function, $constant);
+            round_ext!($base + 15, $function, $constant);
+            round_ext!($base + 16, $function, $constant);
+            round_ext!($base + 17, $function, $constant);
+            round_ext!($base + 18, $function, $constant);
+            round_ext!($base + 19, $function, $constant);
+        };
+    }
+    round_init!(0, (b & c) | ((!b) & d), 0x5a82_7999);
+    round_init!(1, (b & c) | ((!b) & d), 0x5a82_7999);
+    round_init!(2, (b & c) | ((!b) & d), 0x5a82_7999);
+    round_init!(3, (b & c) | ((!b) & d), 0x5a82_7999);
+    round_init!(4, (b & c) | ((!b) & d), 0x5a82_7999);
+    round_init!(5, (b & c) | ((!b) & d), 0x5a82_7999);
+    round_init!(6, (b & c) | ((!b) & d), 0x5a82_7999);
+    round_init!(7, (b & c) | ((!b) & d), 0x5a82_7999);
+    round_init!(8, (b & c) | ((!b) & d), 0x5a82_7999);
+    round_init!(9, (b & c) | ((!b) & d), 0x5a82_7999);
+    round_init!(10, (b & c) | ((!b) & d), 0x5a82_7999);
+    round_init!(11, (b & c) | ((!b) & d), 0x5a82_7999);
+    round_init!(12, (b & c) | ((!b) & d), 0x5a82_7999);
+    round_init!(13, (b & c) | ((!b) & d), 0x5a82_7999);
+    round_init!(14, (b & c) | ((!b) & d), 0x5a82_7999);
+    round_init!(15, (b & c) | ((!b) & d), 0x5a82_7999);
+    round_ext!(16, (b & c) | ((!b) & d), 0x5a82_7999);
+    round_ext!(17, (b & c) | ((!b) & d), 0x5a82_7999);
+    round_ext!(18, (b & c) | ((!b) & d), 0x5a82_7999);
+    round_ext!(19, (b & c) | ((!b) & d), 0x5a82_7999);
+    phase20_ext!(20, b ^ c ^ d, 0x6ed9_eba1);
+    phase20_ext!(40, (b & c) | (b & d) | (c & d), 0x8f1b_bcdc);
+    round_ext!(60, b ^ c ^ d, 0xca62_c1d6);
+    round_ext!(61, b ^ c ^ d, 0xca62_c1d6);
+    round_ext!(62, b ^ c ^ d, 0xca62_c1d6);
+    round_ext!(63, b ^ c ^ d, 0xca62_c1d6);
+    round_ext!(64, b ^ c ^ d, 0xca62_c1d6);
+    round_ext!(65, b ^ c ^ d, 0xca62_c1d6);
+    round_ext!(66, b ^ c ^ d, 0xca62_c1d6);
+    round_ext!(67, b ^ c ^ d, 0xca62_c1d6);
+    round_ext!(68, b ^ c ^ d, 0xca62_c1d6);
+    round_ext!(69, b ^ c ^ d, 0xca62_c1d6);
+    round_ext!(70, b ^ c ^ d, 0xca62_c1d6);
+    round_ext!(71, b ^ c ^ d, 0xca62_c1d6);
+    round_ext!(72, b ^ c ^ d, 0xca62_c1d6);
+    round_ext!(73, b ^ c ^ d, 0xca62_c1d6);
+    round_ext!(74, b ^ c ^ d, 0xca62_c1d6);
+    round_ext!(75, b ^ c ^ d, 0xca62_c1d6);
+    round_ext!(76, b ^ c ^ d, 0xca62_c1d6);
+    round_last!(77, b ^ c ^ d, 0xca62_c1d6);
+    round_last!(78, b ^ c ^ d, 0xca62_c1d6);
+    round_last!(79, b ^ c ^ d, 0xca62_c1d6);
     state[0] = state[0].wrapping_add(a);
     state[1] = state[1].wrapping_add(b);
     state[2] = state[2].wrapping_add(c);
