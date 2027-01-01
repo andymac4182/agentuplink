@@ -4,6 +4,8 @@ import asyncio
 import contextlib
 import ctypes
 import importlib.util
+import io
+import json
 from pathlib import Path
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
@@ -128,6 +130,37 @@ Stack          9  6  4  2  0  0  0  4
                          dict(instructions=23, switches=4, threads=3, mach_calls=7, unix_calls=5))
         with self.assertRaises(RuntimeError):
             profile.delta(after, before)
+
+    def test_warmup_rechecks_only_a_transient_queue(self):
+        ready = dict(streams=32, device_sessions=1, device_sockets=2, queue_bytes=0, replay_bytes=0)
+        queued = {**ready, "queue_bytes": 461}
+        cases = (
+            ("ready", [ready], False, False),
+            ("drained", [queued, ready], True, False),
+            ("persistent", [queued, queued], True, True),
+            ("replay present", [{**queued, "replay_bytes": 1}], False, True),
+            ("wrong socket count", [{**queued, "device_sockets": 3}], False, True),
+        )
+        for name, samples, retries, fails in cases:
+            with self.subTest(name=name):
+                gauges = [{"tunnel_relay_" + k: v for k, v in sample.items()} for sample in samples]
+                error_log = io.StringIO()
+                with (patch.object(profile.echo.soak, "scrape_metrics", side_effect=gauges) as scrape,
+                      patch.object(asyncio, "sleep", AsyncMock()) as sleep,
+                      contextlib.redirect_stderr(error_log)):
+                    if fails:
+                        with self.assertRaisesRegex(RuntimeError, "expected 32 settled streams"):
+                            asyncio.run(profile.settled_after_warmup(Mock(), 32))
+                    else:
+                        asyncio.run(profile.settled_after_warmup(Mock(), 32))
+                self.assertEqual(scrape.call_count, len(samples))
+                self.assertEqual([c.args[0] for c in sleep.await_args_list],
+                                 [.45, .05] if retries else [.45])
+                if retries:
+                    self.assertEqual(json.loads(error_log.getvalue()),
+                                     {"streams": 32, "warmup_queue_retry_bytes": 461})
+                else:
+                    self.assertEqual(error_log.getvalue(), "")
 
     def test_reject_unsettled_work(self):
         metrics = dict(streams=8, device_sessions=1, device_sockets=2, queue_bytes=0, replay_bytes=0)

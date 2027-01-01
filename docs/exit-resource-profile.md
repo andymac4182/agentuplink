@@ -5090,7 +5090,6 @@ select at 1,135 bytes. Close, Pong and task cleanup suspend with
 largest variant in place. Both layouts and workspace formatting
 passed. The 19 focused task-closure tests passed, including local
 stream closure and authorization expiry with a parked write.
-Authenticated release measurements are pending.
 
 Generate the compiler logs with the same command before and after
 applying the patch, then run the
@@ -5101,6 +5100,34 @@ RUSTC_BOOTSTRAP=tunnel_relay_engine CARGO_PROFILE_DEV_DEBUG=0 \
   cargo rustc --locked --offline -p tunnel-relay-engine --lib -- -Zprint-type-sizes
 python3 -IB docs/experiments/summarize-consumer-task-layout.py control.log candidate.log
 ```
+
+#### Matched relay cancellation comparison
+
+The [16 release arms](evidence/mesh/local-consumer-close-future/paired.csv)
+verified 393,216 exchanges on the physical arm64 Mac. Both arms
+used a pinned exit and fixture. The relay varied from `2e0aef37d`
+to the cancellation-future patch. The
+[host record](evidence/mesh/local-consumer-close-future/host.txt)
+includes the counter preflight and binary digests.
+
+| Workload | Instructions/exchange | Switches/exchange | Open heap KiB | Touched stack KiB | Exchanges/s | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 × 16 KiB | 644,990 → 643,791 | 0.775 → 0.769 | 2,100.3 → 2,080.4 | 240 → 240 | 17,128 → 17,379 | 2.163 → 2.180 |
+| 64 × 1 KiB | 179,063 → 179,498 | 0.946 → 0.971 | 2,614.6 → 2,585.5 | 240 → 240 | 28,952 → 28,251 | 2.083 → 2.175 |
+
+Combined open heap fell by about 20 and 29 KiB. The small-message
+heap was lower in all four pairs. Small-message instructions rose
+in all four pairs, median switches rose 2.6% and median p99 rose
+4.4%. The runtime patch remains experimental.
+
+The [warm-up receipt](evidence/mesh/local-consumer-close-future/rechecks.jsonl)
+shows one recheck. In the fourth large-message candidate arm the
+first sample showed 922 queued bytes, zero replay and the exact
+expected topology. The single recheck confirmed zero queue and
+replay with the same topology before the run started collecting
+counters. Both arms used the same readiness check. This verifies
+the bounded recheck on a live transient. The earlier diagnostic
+and interrupted comparisons remain recorded separately.
 
 ### Checking the fivefold goal
 
@@ -5122,6 +5149,15 @@ The directories each contain `tunnel-relay`, `tunnel-exit-node` and
 `tunnel-mcp-fixture`. The runner alternates build and workload order,
 uses one configured worker per server, and captures the ready, open
 and drained memory measurements.
+
+After eight warm-up rounds, the runner waits 450 ms before checking
+that the topology matches and both queue and replay bytes are zero.
+If only the queue is nonzero, it logs the first queue size and allows
+one recheck after 50 ms. A topology or replay mismatch fails
+immediately. The recheck must meet the same zero-byte condition
+before timing and counters start. Post-run checks are strict and
+take no retry. The workload, exchange count and fivefold thresholds
+are unchanged.
 
 ```sh
 python3 -IB scripts/auth_resource_pair.py /path/to/clean /path/to/candidate \

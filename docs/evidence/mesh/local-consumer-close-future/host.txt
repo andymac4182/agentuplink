@@ -1,0 +1,22 @@
+Physical arm64 macOS 27.0, MBX reservation of two CPUs.
+Control source: 2e0aef37da7ee74adb7cbe999849a42c696078b5
+Candidate: same source plus experiments/local-consumer-close-future.patch.
+Runner: same bounded-warmup patch applied to both arms, no status listener.
+Fri Jan  1 07:34:24 UTC 2027
+arm64
+27.0
+17:34  up 58 days,  2:26, 1 user, load averages: 3.59 3.09 2.73
+OpenSSL 3.6.4 25 Aug 2026 (Library: OpenSSL 3.6.4 25 Aug 2026)
+Redis server v=8.10.3 sha=00000000:1 malloc=libc bits=64 build=8322dd68b29d6d09
+Fri Jan  1 07:38:11 UTC 2027
+17:38  up 58 days,  2:30, 1 user, load averages: 2.24 2.54 2.57
+{"instructions": 224007723, "mach_calls": 0, "switches": 1, "threads": 1, "unix_calls": 2}
+
+Control SHA-256
+9ed68528a188c67f1ed0ef6a0d8497b2ffb8e3633e9b817f3927c1524f332098 tunnel-exit-node
+fd4c3ee2704121ccb900972907389f2bf13e5680bec2f71733308e5a6421d81e tunnel-mcp-fixture
+9209b92f0f969329404117dc6b990e02ce4ec7825024e881cd3f666553971693 tunnel-relay
+Candidate SHA-256
+9ed68528a188c67f1ed0ef6a0d8497b2ffb8e3633e9b817f3927c1524f332098 tunnel-exit-node
+fd4c3ee2704121ccb900972907389f2bf13e5680bec2f71733308e5a6421d81e tunnel-mcp-fixture
+9d58ed45c4f07d128e669ef79f1d08b4a7b8dc327b71fd1f70ae578dea94ad14 tunnel-relay

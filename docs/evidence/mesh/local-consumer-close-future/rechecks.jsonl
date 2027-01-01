@@ -1,0 +1,16 @@
+{"pair": 1, "streams": 64, "bytes_per_exchange": 1024, "build": "base", "warmup_recheck_queued_bytes": []}
+{"pair": 1, "streams": 64, "bytes_per_exchange": 1024, "build": "candidate", "warmup_recheck_queued_bytes": []}
+{"pair": 1, "streams": 32, "bytes_per_exchange": 16384, "build": "base", "warmup_recheck_queued_bytes": []}
+{"pair": 1, "streams": 32, "bytes_per_exchange": 16384, "build": "candidate", "warmup_recheck_queued_bytes": []}
+{"pair": 2, "streams": 32, "bytes_per_exchange": 16384, "build": "candidate", "warmup_recheck_queued_bytes": []}
+{"pair": 2, "streams": 32, "bytes_per_exchange": 16384, "build": "base", "warmup_recheck_queued_bytes": []}
+{"pair": 2, "streams": 64, "bytes_per_exchange": 1024, "build": "candidate", "warmup_recheck_queued_bytes": []}
+{"pair": 2, "streams": 64, "bytes_per_exchange": 1024, "build": "base", "warmup_recheck_queued_bytes": []}
+{"pair": 3, "streams": 64, "bytes_per_exchange": 1024, "build": "base", "warmup_recheck_queued_bytes": []}
+{"pair": 3, "streams": 64, "bytes_per_exchange": 1024, "build": "candidate", "warmup_recheck_queued_bytes": []}
+{"pair": 3, "streams": 32, "bytes_per_exchange": 16384, "build": "base", "warmup_recheck_queued_bytes": []}
+{"pair": 3, "streams": 32, "bytes_per_exchange": 16384, "build": "candidate", "warmup_recheck_queued_bytes": []}
+{"pair": 4, "streams": 32, "bytes_per_exchange": 16384, "build": "candidate", "warmup_recheck_queued_bytes": [922.0]}
+{"pair": 4, "streams": 32, "bytes_per_exchange": 16384, "build": "base", "warmup_recheck_queued_bytes": []}
+{"pair": 4, "streams": 64, "bytes_per_exchange": 1024, "build": "candidate", "warmup_recheck_queued_bytes": []}
+{"pair": 4, "streams": 64, "bytes_per_exchange": 1024, "build": "base", "warmup_recheck_queued_bytes": []}

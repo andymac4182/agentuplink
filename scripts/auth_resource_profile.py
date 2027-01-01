@@ -68,12 +68,27 @@ def memory(process, *, per_thread=False):
     return entry
 
 
-def settled(stack, streams):
+def settled(stack, streams, *, retry_transient_queue=False):
     metrics = echo.soak.scrape_metrics(stack.metrics_port)
     keys = ("streams", "device_sessions", "device_sockets", "queue_bytes", "replay_bytes")
     actual = {k: metrics["tunnel_relay_" + k] for k in keys}
-    if tuple(actual.values()) != (streams, 1, 2, 0, 0):
-        raise RuntimeError(f"expected {streams} settled streams, observed {actual}")
+    topology = (streams, 1, 2)
+    observed = tuple(actual.values())
+    if observed == (*topology, 0, 0):
+        return True
+    if (retry_transient_queue and observed[:3] == topology
+            and actual["queue_bytes"] > 0 and actual["replay_bytes"] == 0):
+        print(json.dumps({"streams": streams, "warmup_queue_retry_bytes": actual["queue_bytes"]}),
+              file=sys.stderr)
+        return False
+    raise RuntimeError(f"expected {streams} settled streams, observed {actual}")
+
+
+async def settled_after_warmup(stack, streams):
+    await asyncio.sleep(.45)
+    if not settled(stack, streams, retry_transient_queue=True):
+        await asyncio.sleep(.05)
+        settled(stack, streams)
 
 
 def libproc():
@@ -140,8 +155,7 @@ async def run(stack, args, *, measure_counters=True):
 
         for seq in range(8):
             await batch(seq)
-        await asyncio.sleep(.45)
-        settled(stack, args.streams)
+        await settled_after_warmup(stack, args.streams)
         samples = []
         checked = 0
         if measure_counters:
