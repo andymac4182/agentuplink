@@ -1,0 +1,38 @@
+diff --git a/crates/tunnel-exit-core/src/m2_runtime/streams.rs b/crates/tunnel-exit-core/src/m2_runtime/streams.rs
+index 4dc491c39..750ff2207 100644
+--- a/crates/tunnel-exit-core/src/m2_runtime/streams.rs
++++ b/crates/tunnel-exit-core/src/m2_runtime/streams.rs
+@@ -1156,24 +1156,25 @@ impl M2Actor {
+                 && stream.canary_len() > 0
+                 && let BufferedInput::Data(payload) = item
+             {
+-                // Under pressure do not expand an entire batch for a
+-                // stream with only a tiny credit grant. The smallest
+-                // indivisible expansion is a single record's canary.
+-                let progress_limit = self
+-                    .echo_progress_room()
+-                    .min(stream.echo_data_room().max(stream.canary_len()));
+-                let (growth, prefix) = stream.echo_growth(payload, progress_limit);
++                // Try the ordinary reserve before projecting how much
++                // progress a partially admitted batch could make.
++                let (growth, _) = stream.echo_growth(payload, usize::MAX);
+                 if growth > 0
+                     && self
+                         .ensure_retained_capacity_leaving(growth, self.echo_growth_reserve())
+                         .is_err()
+                 {
++                    let data_room = stream.echo_data_room();
++                    let progress_limit = self
++                        .echo_progress_room()
++                        .min(data_room.max(stream.canary_len()));
+                     if self.can_start_echo_progress()
+                         && self.data_budget.current() == 0
+-                        && stream.echo_data_room() > 0
++                        && data_room > 0
+                         && progress_limit >= stream.canary_len()
+                     {
+                         // Split only between complete records.
++                        let (_, prefix) = stream.echo_growth(payload, progress_limit);
+                         debug_assert!(growth <= progress_limit || prefix > 0);
+                         take = Some(prefix);
+                     } else {

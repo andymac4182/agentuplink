@@ -4928,6 +4928,37 @@ through MBX. Pair the control and candidate exits with the same
 relay and fixture under a two-CPU reservation using the
 [bounded readiness variant](experiments/auth-resource-bounded-warmup.patch).
 
+### Defer the exit's partial-progress projection
+
+The [isolated exit patch](experiments/defer-exit-echo-progress.patch)
+first tests whether the canary expansion fits the ordinary reserve.
+It calculates per-stream response room and the exact complete-record
+prefix only if the ordinary reserve refuses growth and progress can
+start. Replay reserve, admission bounds and payload parsing use their
+existing checks. Workspace formatting and all 23 C240 queue-boundary
+tests passed.
+
+The [matched samples](evidence/mesh/exit-echo-pressure/paired.csv)
+used one pinned relay and fixture in both arms, varying only the
+exit from `2e0aef37d`. Four alternating pairs per workload verified
+393,216 exchanges with one configured worker per server. The
+[host record](evidence/mesh/exit-echo-pressure/host.txt) pins the
+physical arm64 run and both sets of binary hashes. Both arms used
+the bounded readiness variant, with
+[zero rechecks](evidence/mesh/exit-echo-pressure/rechecks.jsonl).
+
+| Workload | Instructions/exchange | Switches/exchange | Open heap KiB | Touched stack KiB | Exchanges/s | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 × 16 KiB | 643,245 → 645,074 | 0.763 → 0.782 | 2,097.4 → 2,099.9 | 240 → 240 | 17,323 → 17,142 | 1.992 → 2.023 |
+| 64 × 1 KiB | 179,272 → 179,032 | 0.943 → 0.941 | 2,622.8 → 2,611.8 | 240 → 240 | 28,979 → 29,115 | 2.166 → 2.133 |
+
+Large-message instructions and switches rose. The 1 KiB instruction
+median fell 0.13% with two lower pairs. The exit keeps the existing
+preflight order. Reproduce by applying the patch on a detached
+`2e0aef37d` checkout, building the exit through locked MBX and using
+the authenticated pair runner with the same relay and fixture in
+both arms.
+
 ### Live allocation sites on the published release
 
 Two separate fixtures used the pinned `2e0aef37d` release on the
