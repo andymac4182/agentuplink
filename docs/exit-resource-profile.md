@@ -5644,6 +5644,34 @@ shows median instruction changes below 0.15% in either direction and
 unchanged touched stack. The cleanup removes copies of script inputs.
 The measured resource targets remain open.
 
+### Borrow the exit configuration through session setup
+
+The supervisor passes its pinned profile by reference through the private
+connection setup and keeps the fresh provider-backed credential snapshot
+owned by its attempt. Both public connect options still take an owned
+profile. Formatting, strict exit-node Clippy and six socketless supervisor
+tests passed on the same exit source.
+
+Only the exit changed in the [16 matched samples](evidence/mesh/borrowed-exit-config/paired.csv).
+The older control's exit build graph excludes the catalog implementation
+and fixture tests changed between the two source revisions. All 393,216
+exchanges verified with identical relay and fixture binaries. The
+[receipt](evidence/mesh/borrowed-exit-config/receipt.json) records the build
+and binary pins and positive instruction-counter check.
+
+| Workload | Combined open heap bytes | Instructions/exchange | Switches/exchange | Touched stack KiB | Exchanges/s | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 × 16 KiB | 2,051,008 → 2,039,712 | 642,129 → 643,968 | 0.750 → 0.791 | 240 → 240 | 17,494 → 16,538 | 1.849 → 2.089 |
+| 64 × 1 KiB | 2,582,448 → 2,571,520 | 178,555 → 178,887 | 0.953 → 0.955 | 240 → 240 | 28,902 → 29,175 | 2.122 → 2.083 |
+
+Combined open heap decreased in all eight pairs. Median exit ready heap
+fell by 13,120 bytes on both workloads. Large-message throughput decreased
+in all four pairs. The larger two throughput losses, about 11% each,
+occurred when the candidate ran first. Repeat that profile with the pinned
+binaries to determine whether the difference persists. The
+[paired checker](evidence/mesh/borrowed-exit-config/summary.txt) shows the
+resource comparisons. The fivefold goal remains open.
+
 ### Checking the fivefold goal
 
 Before building or reserving a runner for the full comparison, verify

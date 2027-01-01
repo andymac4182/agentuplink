@@ -1,0 +1,49 @@
+{
+  "binary_sha256": {
+    "base": {
+      "tunnel-exit-node": "05c786e1e6c60a66991ee47141b4ec7df6c1a98caecf85d3caa8c32ac6474986",
+      "tunnel-mcp-fixture": "fd4c3ee2704121ccb900972907389f2bf13e5680bec2f71733308e5a6421d81e",
+      "tunnel-relay": "6b503331daab836ce7ec84b9e436f5a92862aab29da61bbf5e5f378535b6169d"
+    },
+    "candidate": {
+      "tunnel-exit-node": "30a961431ccaa582506b18a835a88194eba1b91c298ab9e3e5d98def42ddc468",
+      "tunnel-mcp-fixture": "fd4c3ee2704121ccb900972907389f2bf13e5680bec2f71733308e5a6421d81e",
+      "tunnel-relay": "6b503331daab836ce7ec84b9e436f5a92862aab29da61bbf5e5f378535b6169d"
+    }
+  },
+  "candidate_exit_revision": "73aa8a632bf5a34da525bb59a1881337c1399dfc",
+  "completed_at": "2027-01-01T15:41:01Z",
+  "control_exit_revision": "9e832629c6ed0429b9426536e6bbebf1f1a13ebe",
+  "environment": {
+    "architecture": "arm64",
+    "macos": "27.0",
+    "mbx_reserved_cpus": 2,
+    "one_minute_load_end": 2.34,
+    "one_minute_load_start": 1.82,
+    "openssl": "3.6.4",
+    "python": "3.13.15",
+    "redis": "8.10.3",
+    "separate_child_retired_instruction_counter_advanced": true,
+    "tokio_workers_per_server": 1,
+    "websockets": "16.1.1"
+  },
+  "namespace_cleanup_confirmations": 16,
+  "pairs_per_profile": 4,
+  "profiles": [
+    [
+      32,
+      16384,
+      512
+    ],
+    [
+      64,
+      1024,
+      512
+    ]
+  ],
+  "samples_sha256": "707d1058972045b9b4a449221604fa0d72febd615b15a73d5817a60f2369c2da",
+  "schema_version": 1,
+  "shared_relay_revision": "c53c96cb2183d80b09d9c86ebc475746eb1314d3",
+  "started_at": "2027-01-01T15:37:14Z",
+  "verified_exchanges": 393216
+}
