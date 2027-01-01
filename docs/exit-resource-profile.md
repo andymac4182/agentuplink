@@ -7191,5 +7191,17 @@ workload. Median p99 moved from 81.05 to 2.15 ms and from 2.05 to
 published main branch has also advanced through the TCP context
 and Redis changes, and needs a separate ordinary release score.
 
+Recompute the retained score from the repository root.
+
+```sh
+python3 -IB scripts/compare_auth_resources.py \
+  docs/evidence/mesh/combined-resource-experiment/fivefold-paired.csv \
+  base candidate --pairs 4 --workers 1 --case 32 16384 512 \
+  --case 64 1024 512 --require-ratio 5
+```
+
+The checker returns status 1 for the retained hybrid result because
+the measurements fall short of the fivefold requirement.
+
 [Paired samples](evidence/mesh/combined-resource-experiment/fivefold-paired.csv)
 [Host and binary pins](evidence/mesh/combined-resource-experiment/fivefold-host.txt)
