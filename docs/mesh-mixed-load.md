@@ -9,6 +9,12 @@ The host held eight MBX scheduler slots throughout calibration, holdout
 and the control. An earlier attempt stopped when a concurrent build
 started, before it produced any calibration rows.
 
+The holdout offered eight concurrent bulk operations per bulk workload
+(`--bulk-k 8`) and used two Tokio runtime threads per process
+(`--workers 2`). In the archived report, `bulk_segments` records the
+offered bulk concurrency for peer measurements and `bulk_workers`
+records the runtime thread count.
+
 Four counterbalanced pairs per carrier and profile provided 112 validated
 calibration windows and 112 fresh holdout windows. The
 [reviewed policy](evidence/mesh-mixed/same-binary-2c4eee0a9.limits.json)
