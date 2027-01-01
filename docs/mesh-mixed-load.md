@@ -209,6 +209,30 @@ on top of the pinned [prefetch experiment](experiments/bounded-bulk-prefetch.pat
 This handoff change is an experiment.
 
 
+### Unpaused H2 exchange phases
+
+The [24-window phase probe](evidence/mesh-mixed/h2-unpaused-phases.json)
+repeated the plain bulk workloads with prefetch off. The same binary
+ran both admission settings with phase instrumentation on and off.
+Each entry below is the median of three per-window means in
+microseconds. Phase means include verified operations that finished
+during drain. Throughput still counts only in-window completions.
+
+| Profile and arm | Submit to open | Open through head and finished upload | Response drain and verification |
+| --- | ---: | ---: | ---: |
+| H2 upload, shared | 4.61 | 173.75 | 232.43 |
+| H2 upload, isolated | 67.94 | 162.01 | 212.67 |
+| H2 download, shared | 4.77 | 177.45 | 223.89 |
+| H2 download, isolated | 65.16 | 164.50 | 208.67 |
+
+The isolated arm had shorter post-open spans in both profiles and a
+longer submit-to-open interval. Its measured bulk peak stayed at seven
+active class slots against eight shared slots. The open interval
+includes admission and transport setup. These spans do not split the
+time spent waiting for a reserved slot from the cost of granting it.
+The probe leaves the full frozen holdout verdict open.
+
+
 ## Eight-stream holdout
 
 The split pool missed **1 of 32 latency limits** and

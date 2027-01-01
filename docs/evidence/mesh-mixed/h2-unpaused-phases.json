@@ -1,0 +1,202 @@
+{
+  "binary_sha256": "0422a98241c0abb08c2ede88e3954cd8585cd39830febedcc22196cf8655fe79",
+  "completed_at": "2027-01-01T04:36:58Z",
+  "measurements": [
+    {
+      "arms": {
+        "isolated": {
+          "bytes_per_second": 600309760.0,
+          "mean_submit_to_open_us": 65.83227266401049,
+          "verified_operations_in_window": 73280
+        },
+        "isolated-diagnostic": {
+          "bytes_per_second": 589373440.0,
+          "mean_head_upload_finish_us": 162.00687978263588,
+          "mean_response_drain_verify_us": 212.6724669992912,
+          "mean_submit_to_open_us": 67.94021205509152,
+          "verified_operations_in_window": 71945
+        },
+        "shared": {
+          "bytes_per_second": 596934656.0,
+          "mean_submit_to_open_us": 4.974857113452988,
+          "verified_operations_in_window": 72868
+        },
+        "shared-diagnostic": {
+          "bytes_per_second": 634593280.0,
+          "mean_head_upload_finish_us": 173.7526510139016,
+          "mean_response_drain_verify_us": 232.74737347204834,
+          "mean_submit_to_open_us": 4.572894672982846,
+          "verified_operations_in_window": 77465
+        }
+      },
+      "mode": "h2",
+      "profile": "bulk-up",
+      "repeat": 1
+    },
+    {
+      "arms": {
+        "isolated": {
+          "bytes_per_second": 594345984.0,
+          "mean_submit_to_open_us": 65.08936506339582,
+          "verified_operations_in_window": 72552
+        },
+        "isolated-diagnostic": {
+          "bytes_per_second": 597123072.0,
+          "mean_head_upload_finish_us": 163.90367736182938,
+          "mean_response_drain_verify_us": 207.6188298056215,
+          "mean_submit_to_open_us": 64.89504001426631,
+          "verified_operations_in_window": 72891
+        },
+        "shared": {
+          "bytes_per_second": 645545984.0,
+          "mean_submit_to_open_us": 4.724209719578734,
+          "verified_operations_in_window": 78802
+        },
+        "shared-diagnostic": {
+          "bytes_per_second": 645234688.0,
+          "mean_head_upload_finish_us": 176.7707122962474,
+          "mean_response_drain_verify_us": 222.54905710150814,
+          "mean_submit_to_open_us": 4.749667140608338,
+          "verified_operations_in_window": 78764
+        }
+      },
+      "mode": "h2",
+      "profile": "bulk-down",
+      "repeat": 1
+    },
+    {
+      "arms": {
+        "isolated": {
+          "bytes_per_second": 580583424.0,
+          "mean_submit_to_open_us": 69.1146154486456,
+          "verified_operations_in_window": 70872
+        },
+        "isolated-diagnostic": {
+          "bytes_per_second": 599490560.0,
+          "mean_head_upload_finish_us": 159.0931101000164,
+          "mean_response_drain_verify_us": 209.53129551292562,
+          "mean_submit_to_open_us": 66.53456339837132,
+          "verified_operations_in_window": 73180
+        },
+        "shared": {
+          "bytes_per_second": 626458624.0,
+          "mean_submit_to_open_us": 4.816938885983264,
+          "verified_operations_in_window": 76472
+        },
+        "shared-diagnostic": {
+          "bytes_per_second": 635682816.0,
+          "mean_head_upload_finish_us": 173.31807918202202,
+          "mean_response_drain_verify_us": 232.43440761023632,
+          "mean_submit_to_open_us": 4.631238602685359,
+          "verified_operations_in_window": 77598
+        }
+      },
+      "mode": "h2",
+      "profile": "bulk-up",
+      "repeat": 2
+    },
+    {
+      "arms": {
+        "isolated": {
+          "bytes_per_second": 593182720.0,
+          "mean_submit_to_open_us": 65.30804247562762,
+          "verified_operations_in_window": 72410
+        },
+        "isolated-diagnostic": {
+          "bytes_per_second": 593240064.0,
+          "mean_head_upload_finish_us": 164.5962346151191,
+          "mean_response_drain_verify_us": 209.11379039005868,
+          "mean_submit_to_open_us": 65.51275221263376,
+          "verified_operations_in_window": 72417
+        },
+        "shared": {
+          "bytes_per_second": 647446528.0,
+          "mean_submit_to_open_us": 4.7337649604008,
+          "verified_operations_in_window": 79034
+        },
+        "shared-diagnostic": {
+          "bytes_per_second": 621125632.0,
+          "mean_head_upload_finish_us": 184.67460115523085,
+          "mean_response_drain_verify_us": 229.74421539252793,
+          "mean_submit_to_open_us": 5.2080951219190545,
+          "verified_operations_in_window": 75821
+        }
+      },
+      "mode": "h2",
+      "profile": "bulk-down",
+      "repeat": 2
+    },
+    {
+      "arms": {
+        "isolated": {
+          "bytes_per_second": 582762496.0,
+          "mean_submit_to_open_us": 68.6725460039918,
+          "verified_operations_in_window": 71138
+        },
+        "isolated-diagnostic": {
+          "bytes_per_second": 585736192.0,
+          "mean_head_upload_finish_us": 162.74969171712652,
+          "mean_response_drain_verify_us": 214.26713410899328,
+          "mean_submit_to_open_us": 68.4217040232698,
+          "verified_operations_in_window": 71501
+        },
+        "shared": {
+          "bytes_per_second": 640106496.0,
+          "mean_submit_to_open_us": 4.619856166662402,
+          "verified_operations_in_window": 78138
+        },
+        "shared-diagnostic": {
+          "bytes_per_second": 637181952.0,
+          "mean_head_upload_finish_us": 173.8682233349188,
+          "mean_response_drain_verify_us": 230.95439161063905,
+          "mean_submit_to_open_us": 4.608613081541092,
+          "verified_operations_in_window": 77781
+        }
+      },
+      "mode": "h2",
+      "profile": "bulk-up",
+      "repeat": 3
+    },
+    {
+      "arms": {
+        "isolated": {
+          "bytes_per_second": 597811200.0,
+          "mean_submit_to_open_us": 64.51013111272488,
+          "verified_operations_in_window": 72975
+        },
+        "isolated-diagnostic": {
+          "bytes_per_second": 594493440.0,
+          "mean_head_upload_finish_us": 164.49832810217973,
+          "mean_response_drain_verify_us": 208.67375992725067,
+          "mean_submit_to_open_us": 65.15777140455785,
+          "verified_operations_in_window": 72570
+        },
+        "shared": {
+          "bytes_per_second": 643768320.0,
+          "mean_submit_to_open_us": 4.675896453882661,
+          "verified_operations_in_window": 78585
+        },
+        "shared-diagnostic": {
+          "bytes_per_second": 642015232.0,
+          "mean_head_upload_finish_us": 177.44702569565828,
+          "mean_response_drain_verify_us": 223.89109085341738,
+          "mean_submit_to_open_us": 4.773681904591791,
+          "verified_operations_in_window": 78371
+        }
+      },
+      "mode": "h2",
+      "profile": "bulk-down",
+      "repeat": 3
+    }
+  ],
+  "purpose": "diagnostic unpaused H2 post-open phases; no change to frozen acceptance",
+  "runner_revision": "fa0f8c03937096ad8698bea709f6f173fcec6218",
+  "schema_version": 1,
+  "source_revision": "6d5fdd80d4dffd80819e1e1d7d55cf28ccb49a79",
+  "started_at": "2027-01-01T04:35:19Z",
+  "trial_log_sha256": "09ed1f1810ef4f11e4fed5ce3fae4a97a60355109f528c2b3b05e44af5b7ba0e",
+  "verified_in_window_operations": {
+    "bulk": 1797430
+  },
+  "windows": 24
+}
