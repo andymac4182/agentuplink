@@ -1,0 +1,358 @@
+diff --git a/crates/mesh-transport/src/http2.rs b/crates/mesh-transport/src/http2.rs
+index 4bfb2141b..f86571f79 100644
+--- a/crates/mesh-transport/src/http2.rs
++++ b/crates/mesh-transport/src/http2.rs
+@@ -534 +534 @@ impl ClientSend {
+-        self.send_inner(chunk, deadline, None).await
++        self.send_inner(chunk, deadline, None, false).await
+@@ -547 +547,19 @@ impl ClientSend {
+-        self.send_inner(chunk, deadline, Some(budget)).await
++        self.send_inner(chunk, deadline, Some(budget), false).await
++    }
++
++    /// Benchmark-only positive control: send this budgeted final request
++    /// chunk with END_STREAM on its last nonempty DATA fragment.
++    #[doc(hidden)]
++    pub async fn send_final_budgeted_chunk_until(
++        &mut self,
++        chunk: Bytes,
++        deadline: Instant,
++        budget: &Arc<BodyBudget>,
++    ) -> Result<bool, Error> {
++        if chunk.is_empty() {
++            self.send_inner(chunk, deadline, Some(budget), false)
++                .await?;
++            return Ok(false);
++        }
++        self.send_inner(chunk, deadline, Some(budget), true).await?;
++        Ok(true)
+@@ -554,0 +573 @@ impl ClientSend {
++        end_stream_last: bool,
+@@ -578 +597 @@ impl ClientSend {
+-            false,
++            end_stream_last,
+@@ -580,0 +600,5 @@ impl ClientSend {
++        if end_stream_last && result.is_ok() {
++            // Keep the stream handle until the response side is done so an
++            // explicit later cancellation can still reset both directions.
++            write.send.ended = true;
++        }
+diff --git a/crates/tunnel-transport/examples/mesh_bench/carrier.rs b/crates/tunnel-transport/examples/mesh_bench/carrier.rs
+index 1d43d3e75..0c6c76569 100644
+--- a/crates/tunnel-transport/examples/mesh_bench/carrier.rs
++++ b/crates/tunnel-transport/examples/mesh_bench/carrier.rs
+@@ -445,0 +446,3 @@ impl Send {
++        if let Self::H3Client(stream) = self {
++            return Ok(timeout(OPERATION, stream.send_final_chunk(chunk)).await??);
++        }
+diff --git a/crates/tunnel-transport/examples/mesh_bench/load.rs b/crates/tunnel-transport/examples/mesh_bench/load.rs
+index d17fbe9f5..e40435026 100644
+--- a/crates/tunnel-transport/examples/mesh_bench/load.rs
++++ b/crates/tunnel-transport/examples/mesh_bench/load.rs
+@@ -290,0 +291 @@ struct Outcome {
++    h2_upload_final_data_completed: Option<u64>,
+@@ -349,0 +351,6 @@ struct PostOpenSample {
++#[derive(Clone, Copy, Default)]
++struct ExchangeOptions {
++    opened_at: Option<Instant>,
++    h2_upload_final_data: bool,
++}
++
+@@ -377,0 +385,4 @@ impl Outcome {
++        if let Some(completed) = other.h2_upload_final_data_completed {
++            let total = self.h2_upload_final_data_completed.get_or_insert(0);
++            *total = total.saturating_add(completed);
++        }
+@@ -491,0 +503,3 @@ impl Outcome {
++        if let Some(completed) = self.h2_upload_final_data_completed {
++            let _ = write!(text, ",\"h2_upload_final_data_completed\":{completed}");
++        }
+@@ -858 +872 @@ async fn call<const VERIFY_PAYLOAD: bool>(
+-        None,
++        ExchangeOptions::default(),
+@@ -861 +875 @@ async fn call<const VERIFY_PAYLOAD: bool>(
+-    .map(|(bytes, _)| bytes)
++    .map(|(bytes, _, _)| bytes)
+@@ -873,3 +887,3 @@ async fn exchange_body<const VERIFY_PAYLOAD: bool>(
+-    opened_at: Option<Instant>,
+-) -> Result<(u64, Option<PostOpenSample>), Error> {
+-    let mut sample = opened_at.map(|_| PostOpenSample::default());
++    options: ExchangeOptions,
++) -> Result<(u64, Option<PostOpenSample>, bool), Error> {
++    let mut sample = options.opened_at.map(|_| PostOpenSample::default());
+@@ -880,5 +894,23 @@ async fn exchange_body<const VERIFY_PAYLOAD: bool>(
+-    let mut left = input;
+-    while left > 0 {
+-        let part = left.min(bodies.record.len());
+-        exchange.send.send(bodies.record.slice(..part)).await?;
+-        left -= part;
++    let mut upload_final_data_completed = false;
++    if options.h2_upload_final_data {
++        let mut left = input;
++        while left > 0 {
++            let part = left.min(bodies.record.len());
++            let chunk = bodies.record.slice(..part);
++            if left == part {
++                upload_final_data_completed = exchange.send.send_final_chunk(chunk).await?;
++            } else {
++                exchange.send.send(chunk).await?;
++            }
++            left -= part;
++        }
++    } else {
++        let mut left = input;
++        while left > 0 {
++            let part = left.min(bodies.record.len());
++            exchange.send.send(bodies.record.slice(..part)).await?;
++            left -= part;
++        }
++    }
++    if !upload_final_data_completed {
++        exchange.send.finish().await?;
+@@ -886 +917,0 @@ async fn exchange_body<const VERIFY_PAYLOAD: bool>(
+-    exchange.send.finish().await?;
+@@ -890 +921 @@ async fn exchange_body<const VERIFY_PAYLOAD: bool>(
+-    if let (Some(opened_at), Some(sample)) = (opened_at, sample.as_mut()) {
++    if let (Some(opened_at), Some(sample)) = (options.opened_at, sample.as_mut()) {
+@@ -894 +925 @@ async fn exchange_body<const VERIFY_PAYLOAD: bool>(
+-        let pause_started = opened_at.map(|_| Instant::now());
++        let pause_started = options.opened_at.map(|_| Instant::now());
+@@ -900 +931 @@ async fn exchange_body<const VERIFY_PAYLOAD: bool>(
+-    let drain_started = opened_at.map(|_| Instant::now());
++    let drain_started = options.opened_at.map(|_| Instant::now());
+@@ -912 +943 @@ async fn exchange_body<const VERIFY_PAYLOAD: bool>(
+-    Ok((bytes, sample))
++    Ok((bytes, sample, upload_final_data_completed))
+@@ -1366,0 +1398 @@ pub(super) async fn run(
++                            peer_measure.is_some_and(|settings| settings.h2_upload_final_data),
+diff --git a/crates/tunnel-transport/examples/mesh_bench/load/measured.rs b/crates/tunnel-transport/examples/mesh_bench/load/measured.rs
+index e970e2217..5e3c0b1b1 100644
+--- a/crates/tunnel-transport/examples/mesh_bench/load/measured.rs
++++ b/crates/tunnel-transport/examples/mesh_bench/load/measured.rs
+@@ -16,2 +16,2 @@ use super::{
+-    Bodies, CallRecorder, Client, Error, MAX_MEASURED_CALL_TIMEOUT, Outcome, PostOpenSample,
+-    ReplyMismatch, Window, admitted, exchange_body, number,
++    Bodies, CallRecorder, Client, Error, ExchangeOptions, MAX_MEASURED_CALL_TIMEOUT, Outcome,
++    PostOpenSample, ReplyMismatch, Window, admitted, exchange_body, number,
+@@ -31,0 +32 @@ pub(super) struct Measured {
++    h2_upload_final_data: bool,
+@@ -40,0 +42 @@ struct Attempt {
++    h2_upload_final_data_completed: bool,
+@@ -62,0 +65 @@ impl Measured {
++            h2_upload_final_data: false,
+@@ -75,0 +79 @@ impl Measured {
++        h2_upload_final_data: bool,
+@@ -80,0 +85,7 @@ impl Measured {
++        measured.h2_upload_final_data = h2_upload_final_data
++            && class == WorkClass::Bulk
++            && measured.input > 0
++            && measured.output == 0
++            && measured.wait
++            && pause.is_zero()
++            && route == "/call";
+@@ -105,0 +117 @@ impl Measured {
++                        h2_upload_final_data_completed: false,
+@@ -127 +139,4 @@ impl Measured {
+-                opened_at,
++                ExchangeOptions {
++                    opened_at,
++                    h2_upload_final_data: self.h2_upload_final_data,
++                },
+@@ -134,2 +149,7 @@ impl Measured {
+-        let (result, outcome, post_open) = match response {
+-            Ok(Ok((bytes, phases))) => (Ok(bytes), OperationOutcome::Verified, phases),
++        let (result, outcome, post_open, h2_upload_final_data_completed) = match response {
++            Ok(Ok((bytes, phases, upload_final_data_completed))) => (
++                Ok(bytes),
++                OperationOutcome::Verified,
++                phases,
++                upload_final_data_completed,
++            ),
+@@ -137 +157 @@ impl Measured {
+-                (Err(error), OperationOutcome::CorruptResponse, None)
++                (Err(error), OperationOutcome::CorruptResponse, None, false)
+@@ -148 +168 @@ impl Measured {
+-                (Err(error), outcome, None)
++                (Err(error), outcome, None, false)
+@@ -153,0 +174 @@ impl Measured {
++                false,
+@@ -161,0 +183 @@ impl Measured {
++            h2_upload_final_data_completed,
+@@ -169,0 +192,3 @@ impl Measured {
++        if self.h2_upload_final_data {
++            outcome.h2_upload_final_data_completed = Some(0);
++        }
+@@ -187,0 +213,6 @@ impl Measured {
++            if id.is_some()
++                && attempt.h2_upload_final_data_completed
++                && let Some(total) = &mut outcome.h2_upload_final_data_completed
++            {
++                *total = total.saturating_add(1);
++            }
+@@ -275 +306 @@ mod tests {
+-        load::{call_measurement, finish_call_measurement, parse},
++        load::{call_measurement, call_path, finish_call_measurement, parse},
+@@ -277,0 +309,24 @@ mod tests {
++    #[test]
++    fn measured_bulk_phase_enables_terminal_data_only_for_uploads() {
++        for (dir, enabled, expected) in [
++            ("up", true, true),
++            ("up", false, false),
++            ("down", true, false),
++        ] {
++            let mut values = parse(&format!("dir={dir},k=8,bytes=32768,pause-ms=0"));
++            let route = call_path("http2", "bulk", &values).unwrap();
++            let pause = admitted::bulk_config(&mut values).unwrap();
++            let measured = Measured::peer(
++                WorkClass::Bulk,
++                route,
++                &values,
++                pause,
++                false,
++                enabled,
++                Arc::new(CallRecorder::new()),
++            )
++            .unwrap();
++            assert_eq!(measured.h2_upload_final_data, expected);
++        }
++    }
++
+diff --git a/crates/tunnel-transport/examples/mesh_bench/peer_measure.rs b/crates/tunnel-transport/examples/mesh_bench/peer_measure.rs
+index 19c2382fa..ff0583b0f 100644
+--- a/crates/tunnel-transport/examples/mesh_bench/peer_measure.rs
++++ b/crates/tunnel-transport/examples/mesh_bench/peer_measure.rs
+@@ -29,0 +30 @@ pub(super) struct Settings {
++    pub(super) h2_upload_final_data: bool,
+@@ -36,0 +38,5 @@ impl Settings {
++        let h2_upload_final_data = match options.0.get("h2-upload-final-data").map(String::as_str) {
++            None | Some("0") => false,
++            Some("1") => true,
++            Some(_) => return Err("--h2-upload-final-data must be 0 or 1".into()),
++        };
+@@ -37,0 +44,3 @@ impl Settings {
++            None | Some("0") if h2_upload_final_data => {
++                return Err("--h2-upload-final-data requires --peer-measure 1".into());
++            }
+@@ -46 +55,2 @@ impl Settings {
+-        if !matches!(options.text("mode", "h3").as_str(), "http2" | "h3") {
++        let mode = options.text("mode", "h3");
++        if !matches!(mode.as_str(), "http2" | "h3") {
+@@ -48,0 +59,6 @@ impl Settings {
++        if h2_upload_final_data && mode != "http2" {
++            return Err("--h2-upload-final-data requires --mode http2".into());
++        }
++        if h2_upload_final_data && options.number("h2-final-data", 0) != 0 {
++            return Err("--h2-upload-final-data requires --h2-final-data 0".into());
++        }
+@@ -90 +106,6 @@ impl Settings {
+-        validate_phase(isolation, phases, minimum_bytes)?;
++        let has_bulk_upload = validate_phase(isolation, phases, minimum_bytes)?;
++        if h2_upload_final_data && !has_bulk_upload {
++            return Err(
++                "--h2-upload-final-data requires a measured dir=up, pause-ms=0 bulk load".into(),
++            );
++        }
+@@ -102,0 +124 @@ impl Settings {
++            h2_upload_final_data,
+@@ -132 +154 @@ fn bounded_positive(options: &Options, key: &str, maximum: u64) -> Result<u64, E
+-fn validate_phase(isolation: bool, phases: &[String], body_limit: u64) -> Result<(), Error> {
++fn validate_phase(isolation: bool, phases: &[String], body_limit: u64) -> Result<bool, Error> {
+@@ -138,0 +161 @@ fn validate_phase(isolation: bool, phases: &[String], body_limit: u64) -> Result
++    let mut has_bulk_upload = false;
+@@ -264,0 +288 @@ fn validate_phase(isolation: bool, phases: &[String], body_limit: u64) -> Result
++            has_bulk_upload |= upload;
+@@ -279 +303 @@ fn validate_phase(isolation: bool, phases: &[String], body_limit: u64) -> Result
+-    Ok(())
++    Ok(has_bulk_upload)
+diff --git a/crates/tunnel-transport/examples/mesh_bench/peer_measure/tests.rs b/crates/tunnel-transport/examples/mesh_bench/peer_measure/tests.rs
+index ad676d386..b46bc30ee 100644
+--- a/crates/tunnel-transport/examples/mesh_bench/peer_measure/tests.rs
++++ b/crates/tunnel-transport/examples/mesh_bench/peer_measure/tests.rs
+@@ -136,0 +137,41 @@ fn a_mixed_pair_cannot_change_workload_labels_or_hide_overflow() {
++
++#[test]
++fn h2_upload_final_data_requires_an_unpaused_native_h2_upload_and_no_server_control() {
++    let (mut options, call, bulk) = trial(true, "http2");
++    options.0.insert("h2-upload-final-data".into(), "1".into());
++    let upload = bulk
++        .replace("dir=down", "dir=up")
++        .replace("pause-ms=8", "pause-ms=0");
++    let settings = Settings::from_options(&options, &[upload.clone()])
++        .unwrap()
++        .unwrap();
++    assert!(settings.h2_upload_final_data);
++
++    for (mut altered, phases) in [
++        (options.clone(), vec![call]),
++        (options.clone(), vec![bulk]),
++        (
++            options.clone(),
++            vec![upload.replace("pause-ms=0", "pause-ms=1")],
++        ),
++    ] {
++        assert!(Settings::from_options(&altered, &phases).is_err());
++        altered.0.insert("h2-final-data".into(), "1".into());
++        assert!(Settings::from_options(&altered, &[upload.clone()]).is_err());
++    }
++
++    let (mut h3_options, _, h3_bulk) = trial(true, "h3");
++    h3_options
++        .0
++        .insert("h2-upload-final-data".into(), "1".into());
++    let h3_upload = h3_bulk
++        .replace("dir=down", "dir=up")
++        .replace("pause-ms=8", "pause-ms=0");
++    assert!(Settings::from_options(&h3_options, &[h3_upload]).is_err());
++
++    let mut no_peer_measure = Options::default();
++    no_peer_measure
++        .0
++        .insert("h2-upload-final-data".into(), "1".into());
++    assert!(Settings::from_options(&no_peer_measure, &[]).is_err());
++}
+diff --git a/crates/tunnel-transport/src/peer/streams.rs b/crates/tunnel-transport/src/peer/streams.rs
+index d9a57447b..d330be4fd 100644
+--- a/crates/tunnel-transport/src/peer/streams.rs
++++ b/crates/tunnel-transport/src/peer/streams.rs
+@@ -509,0 +510,19 @@ impl PeerClientSend {
++    /// Benchmark-only positive control for a known-final request fragment.
++    /// Returns true only when native H2 put END_STREAM on nonempty DATA.
++    #[doc(hidden)]
++    pub async fn send_final_chunk(&mut self, chunk: Bytes) -> Result<bool, PeerTransportError> {
++        let result = self
++            .inner
++            .send_final_chunk_until(
++                &self.budget,
++                Instant::now() + self.state.idle_timeout(),
++                chunk,
++            )
++            .await;
++        let (sent, result) = match result {
++            Ok(sent) => (sent, Ok(())),
++            Err(error) => (false, Err(error)),
++        };
++        self.observe_result(result).map(|()| sent)
++    }
++
+diff --git a/crates/tunnel-transport/src/peer/wire.rs b/crates/tunnel-transport/src/peer/wire.rs
+index 8b929e7af..69d7d1ee8 100644
+--- a/crates/tunnel-transport/src/peer/wire.rs
++++ b/crates/tunnel-transport/src/peer/wire.rs
+@@ -221,0 +222,17 @@ impl ClientTx {
++    pub(super) async fn send_final_chunk_until(
++        &mut self,
++        budget: &Arc<BodyBudget>,
++        deadline: Instant,
++        chunk: Bytes,
++    ) -> Result<bool, PeerTransportError> {
++        if let Self::H2(body) = self {
++            body.send_final_budgeted_chunk_until(chunk, deadline, budget)
++                .await
++                .map_err(map_shared_h2_error)
++        } else {
++            self.send_chunk_until(budget, deadline, chunk)
++                .await
++                .map(|()| false)
++        }
++    }
++

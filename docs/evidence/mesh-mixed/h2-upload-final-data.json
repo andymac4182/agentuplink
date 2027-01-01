@@ -1,0 +1,124 @@
+{
+  "base_revision": "94acd5048489f8b1bd1229839a741724bd4ef338",
+  "binary_sha256": "e83f0a2775b8e187489530c6ea5f7ad6bcef6ec3e3a5a4bfc5041681c240cfbe",
+  "configuration": {
+    "bulk_prefetch": false,
+    "connection_count": 1,
+    "duration_seconds": 4,
+    "isolated_bulk_slots": 7,
+    "isolated_rpc_slots": 1,
+    "offered_bulk_workers": 8,
+    "payload_bytes": 32768,
+    "runtime_workers_per_process": 2,
+    "server_final_data": false
+  },
+  "ended_at": "2027-01-01T18:48:22Z",
+  "excluded_attempt": {
+    "completed_windows": 1,
+    "terminal_reason": "incorrect route gate left the enabled arm inactive"
+  },
+  "exit_status": 0,
+  "frozen_policy_sha256": "77c66769c99bb97a83f8ccce9646ea39f0835c025c18251b4176d856aa4fc1e0",
+  "loopback_runner": {
+    "revision": "4affc756dcc0972c9580b18ffded3b88fce1f24b",
+    "sha256": {
+      "mesh-bench.py": "cbca31963db114e037e09550bc14dd68894239abe3853ee3006b8588cb469c71",
+      "mesh-loopback.py": "75774ee782397fe3fae7ee87927c62ad4880e710479decfc43c78b122daa3fff"
+    }
+  },
+  "patch_sha256": "84986fa2fd01d5129e721bd0a2d4e667420136856318fa23e71b0809fcfc3bd6",
+  "results": [
+    {
+      "floor": 0.95,
+      "profile": "bulk-up",
+      "rates": {
+        "final_request_data": {
+          "isolated": 616620032.0,
+          "shared": 676257792.0
+        },
+        "separate_fin": {
+          "isolated": 599629824.0,
+          "shared": 655007744.0
+        }
+      },
+      "ratios": {
+        "final_request_data": 0.911812091918935,
+        "separate_fin": 0.9154545568242931
+      },
+      "repeat": 1
+    },
+    {
+      "floor": 0.95,
+      "profile": "bulk-up",
+      "rates": {
+        "final_request_data": {
+          "isolated": 631119872.0,
+          "shared": 675192832.0
+        },
+        "separate_fin": {
+          "isolated": 617062400.0,
+          "shared": 661626880.0
+        }
+      },
+      "ratios": {
+        "final_request_data": 0.9347253733878502,
+        "separate_fin": 0.9326440908809509
+      },
+      "repeat": 2
+    },
+    {
+      "floor": 0.95,
+      "profile": "bulk-up",
+      "rates": {
+        "final_request_data": {
+          "isolated": 630071296.0,
+          "shared": 677445632.0
+        },
+        "separate_fin": {
+          "isolated": 616194048.0,
+          "shared": 661061632.0
+        }
+      },
+      "ratios": {
+        "final_request_data": 0.9300691690045467,
+        "separate_fin": 0.9321279865172994
+      },
+      "repeat": 3
+    },
+    {
+      "floor": 0.95,
+      "profile": "bulk-up",
+      "rates": {
+        "final_request_data": {
+          "isolated": 631980032.0,
+          "shared": 663158784.0
+        },
+        "separate_fin": {
+          "isolated": 593027072.0,
+          "shared": 660389888.0
+        }
+      },
+      "ratios": {
+        "final_request_data": 0.9529844846328689,
+        "separate_fin": 0.8979953854169251
+      },
+      "repeat": 4
+    }
+  ],
+  "scope": "H2 request FIN on final nonempty bulk upload DATA",
+  "source_revision": "7ef695a9cdfd885b5f9f9f3fca1d154e1c561e13",
+  "started_at": "2027-01-01T18:47:15Z",
+  "startup_bind_retries": 0,
+  "trials_sha256": "56780fa65a9c54908973317eece9a3a1d24426fa6188c50db116ea2b80a44c1a",
+  "verification": [
+    "format",
+    "strict example Clippy",
+    "22 socketless example tests",
+    "release build",
+    "patch reapplies byte for byte",
+    "all 16 recorded windows drained"
+  ],
+  "verified_completions": 1253155,
+  "verified_during_drain": 128,
+  "verified_final_data": 635055
+}

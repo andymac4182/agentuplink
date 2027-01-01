@@ -459,6 +459,36 @@ conditions. The instrumentation shifted the ratios slightly, so its
 estimates apply to the instrumented pairs. The uninstrumented arm
 cleared one of eight floors. The frozen gate stays open.
 
+### End the final request DATA write on native H2
+
+The [upload experiment](experiments/h2-upload-final-data.patch) asks the
+native peer sender to put `END_STREAM` on the final nonempty request DATA
+fragment. The measurement waits for the same early response head and
+uses the existing send queue, byte budget, timeout and cancellation
+path. The server still verifies the complete request. Set
+`--h2-upload-final-data 1` for the unpaused native H2 bulk upload and
+leave the server final-DATA option off. Apply with
+`git apply --unidiff-zero` at `94acd5048`.
+
+The [16 matched windows](evidence/mesh-mixed/h2-upload-final-data.json)
+verified 1,253,155 in-window uploads and 128 drain completions. The
+terminal-DATA counter matched all 635,055 verified submissions in the
+enabled arm, including drain. The first attempt was excluded after
+the benchmark's route check left the enabled arm inactive. The
+rerun checked the corrected route with a focused regression and
+kept the original workload and floor.
+
+| Client request ending | Median shared MB/s | Median isolated MB/s | Median isolated/shared | Pairs at or above 95% |
+| --- | ---: | ---: | ---: | ---: |
+| Separate FIN | 660.7 | 607.9 | 92.38% | 0 of 4 |
+| Final request DATA | 675.7 | 630.6 | 93.24% | 1 of 4 |
+
+Both admission arms gained throughput in all four matched
+comparisons. Median throughput rose 2.3% shared and 3.7% isolated.
+The isolated/shared ratio still fell below the floor in three of
+four pairs. The feature remains experimental and the frozen gate
+stays open.
+
 ## Eight-stream holdout
 
 The split pool missed **1 of 32 latency limits** and
