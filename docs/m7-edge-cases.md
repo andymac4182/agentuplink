@@ -731,6 +731,18 @@ authority nor repeat a possibly committed mutation. Exercise grants,
 device tickets and ownership against multiple TLS primaries. These are
 new checks outside the original mapped gate.
 
+### Redis consolidation local runs
+
+The Redis consolidation landed at `cf04696b0`. These local test
+revisions preserve the exact inputs used to verify the migration.
+
+- `6a5552721` passed 440 focused transport, catalog and public-store tests.
+- `8095df7c1` passed workspace formatting, strict Clippy, 7,234 workspace
+  tests with 479 ignored, and all three live TLS Redis Cluster cases.
+- `63620499f` passed the oversized-key cleanup regression and all 92 integrated
+  M7 gates. The C11 diagnostic scan passed all eight runs, and OG-02 correlated
+  all ten fault rows.
+
 ## Completion history
 
 Append events chronologically with their verification/change time, stable case
