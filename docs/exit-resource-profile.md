@@ -4890,6 +4890,44 @@ record length already present in a complete single-record DATA
 input to answer the canary growth preflight. Replay, capacity
 and partial-record processing still use their existing paths.
 
+### Complete-record echo growth preflight
+
+The [exit patch](experiments/exit-echo-growth.patch) reads a
+contiguous four-byte record header in the common case where DATA
+contains exactly one record and no prefix is retained. It checks
+the same body and response batch limits, returning the canary width
+as growth and the full input length only when that growth fits the
+current progress limit. The existing loop handles fragmented,
+coalesced and malformed records. All 24 C240 queue boundary tests
+passed, including complete and partial records around the progress
+limit. Workspace formatting passed.
+
+The [matched samples](exit-echo-growth-samples.csv) use one pinned
+relay and fixture in both arms. Only the exit changes from
+`2e0aef37d`. Four alternating pairs at every workload verified
+393,216 exchanges with one worker per server. The
+[host record](exit-echo-growth-host.txt) pins the positive counter
+preflight, source and binary hashes for 06:47:53–06:51:39 UTC on
+the physical arm64 Mac. Both arms used the same bounded readiness
+variant. The [16 arm receipts](exit-echo-growth-rechecks.jsonl)
+record zero rechecks.
+
+| Workload | Instructions/exchange | Switches/exchange | Open heap KiB | Touched stack KiB | Exchanges/s | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 × 16 KiB | 643,754 → 644,558 | 0.758 → 0.770 | 2,102.2 → 2,098.0 | 240 → 240 | 17,426 → 17,241 | 1.955 → 2.222 |
+| 64 × 1 KiB | 178,738 → 178,859 | 0.940 → 0.949 | 2,622.4 → 2,625.4 | 240 → 240 | 28,749 → 28,850 | 2.112 → 2.110 |
+
+The shortcut increased both instruction medians and both switch
+medians. The large-message p99 rose about 13.7%. The exit keeps
+its published growth preflight. The standard clean-baseline
+fivefold result is still zero of eight criteria.
+
+To reproduce, apply the exit patch at `2e0aef37d` and build
+`cargo build --locked --release -p tunnel-exit-node --bin tunnel-exit-node`
+through MBX. Pair the control and candidate exits with the same
+relay and fixture under a two-CPU reservation using the
+[bounded readiness variant](experiments/auth-resource-bounded-warmup.patch).
+
 ### Checking the fivefold goal
 
 Before building or reserving a runner for the full comparison, verify

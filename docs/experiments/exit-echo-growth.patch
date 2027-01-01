@@ -1,0 +1,51 @@
+diff --git a/crates/tunnel-exit-core/src/m2_runtime/mod.rs b/crates/tunnel-exit-core/src/m2_runtime/mod.rs
+index b7f8336a7..750777962 100644
+--- a/crates/tunnel-exit-core/src/m2_runtime/mod.rs
++++ b/crates/tunnel-exit-core/src/m2_runtime/mod.rs
+@@ -2058,6 +2058,22 @@ impl M2Stream {
+             return (width, payload.len());
+         }
+         let prefix = &self.record_buffer;
++        if prefix.is_empty()
++            && let Some(header) = payload.first_chunk::<M2_RECORD_HEADER_BYTES>()
++        {
++            let body = u32::from_be_bytes(*header) as usize;
++            if body <= M2_MAX_RECORD_BYTES
++                && body == payload.len() - M2_RECORD_HEADER_BYTES
++                && payload.len() + width <= M2_MAX_RESPONSE_BATCH_BYTES
++            {
++                let progress_end = if width <= progress_limit {
++                    payload.len()
++                } else {
++                    0
++                };
++                return (width, progress_end);
++            }
++        }
+         let length = prefix.len() + payload.len();
+         let mut cursor = 0;
+         let mut growth = 0;
+diff --git a/crates/tunnel-exit-core/src/m2_runtime/tests/c240_queue_boundary.rs b/crates/tunnel-exit-core/src/m2_runtime/tests/c240_queue_boundary.rs
+index 0bebb6e5b..05396e490 100644
+--- a/crates/tunnel-exit-core/src/m2_runtime/tests/c240_queue_boundary.rs
++++ b/crates/tunnel-exit-core/src/m2_runtime/tests/c240_queue_boundary.rs
+@@ -1465,6 +1465,19 @@ async fn c240_full_queue_canary_batch_expands_only_a_complete_record_prefix() {
+     assert_eq!(fixture.actor.aggregate_retained_bytes(), 0);
+ }
+
++#[test]
++fn c240_single_complete_record_growth_respects_the_progress_limit() {
++    let mut stream = test_stream();
++    stream.device_canary = Some("xy".into());
++    for body in [b"".as_slice(), b"small".as_slice()] {
++        let input = record(body);
++        assert_eq!(stream.echo_growth(&input, 2), (2, input.len()));
++        assert_eq!(stream.echo_growth(&input, 1), (2, 0));
++        let partial = &input[..input.len() - 1];
++        assert_eq!(stream.echo_growth(partial, 1), (0, partial.len()));
++    }
++}
++
+ #[test]
+ fn c240_canary_growth_matches_reassembly_across_every_record_split() {
+     let mut stream = test_stream();
