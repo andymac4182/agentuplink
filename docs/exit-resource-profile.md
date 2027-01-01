@@ -5987,3 +5987,27 @@ from the worktree root. Build the relay and exit together through
 MBX with `cargo build --locked --offline --release -p tunnel-relay -p tunnel-exit-node`.
 Pair the rebuilt relay with the pinned stock exit and MCP fixture, then
 run the existing four-pair authenticated profiler.
+
+### Release idle consumer TLS receive storage
+
+The [patch](experiments/idle-consumer-tls-read.patch) applies to
+`fb2fc37fb`. It uses the existing buffered Rustls path on the direct
+consumer listener. A 100 ms activity period keeps a read buffer
+available across short gaps. After one complete period without a
+successful read, the adapter can release the allocation if Rustls
+has no partial TLS record or handshake fragment. The timer is removed
+after trimming and the next read uses Rustls's normal allocation path.
+The timer belongs to the connection and no other connection can
+reuse its storage.
+
+Workspace formatting and strict focused transport Clippy passed. A
+paused-clock test used real TLS 1.3 over a Tokio duplex pair to
+confirm that recent activity retains the receive buffer, an idle
+connection can release it and read again, and an incomplete record
+survives the idle period and completes with the expected plaintext.
+
+The matched release comparison is pending. In the current production
+measurements, combined authenticated-ready heap is about 1.33 MB at
+both workloads. The 5× open-heap limits are 1.21 MB and 1.23 MB.
+Reclaiming per-stream storage alone cannot reach either limit while
+the ready footprint stays at its current level.

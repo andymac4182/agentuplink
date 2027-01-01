@@ -1,0 +1,319 @@
+diff --git a/crates/tunnel-transport/src/quiet_tls.rs b/crates/tunnel-transport/src/quiet_tls.rs
+index ae5190149..8809474b3 100644
+--- a/crates/tunnel-transport/src/quiet_tls.rs
++++ b/crates/tunnel-transport/src/quiet_tls.rs
+@@ -843,4 +843,4 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> AsyncWrite for QuietTlsStream<IO> {
+
+ #[cfg(test)]
+ #[path = "quiet_tls_tests.rs"]
+-mod tests;
++pub(crate) mod tests;
+diff --git a/crates/tunnel-transport/src/quiet_tls_tests.rs b/crates/tunnel-transport/src/quiet_tls_tests.rs
+index cd993a4ee..c9df93bed 100644
+--- a/crates/tunnel-transport/src/quiet_tls_tests.rs
++++ b/crates/tunnel-transport/src/quiet_tls_tests.rs
+@@ -22,7 +22,7 @@ use super::{MAX_UNFINISHED, QuietTlsStream};
+
+ const SOON: Duration = Duration::from_secs(5);
+
+-fn configs() -> (Arc<ServerConfig>, Arc<ClientConfig>) {
++pub(crate) fn configs() -> (Arc<ServerConfig>, Arc<ClientConfig>) {
+     static CONFIGS: OnceLock<(Arc<ServerConfig>, Arc<ClientConfig>)> = OnceLock::new();
+     CONFIGS
+         .get_or_init(|| {
+@@ -54,7 +54,7 @@ fn configs() -> (Arc<ServerConfig>, Arc<ClientConfig>) {
+         .clone()
+ }
+
+-fn name() -> ServerName<'static> {
++pub(crate) fn name() -> ServerName<'static> {
+     ServerName::try_from("relay.test").expect("name")
+ }
+
+diff --git a/crates/tunnel-transport/src/server.rs b/crates/tunnel-transport/src/server.rs
+index 43694eb46..48bb5748a 100644
+--- a/crates/tunnel-transport/src/server.rs
++++ b/crates/tunnel-transport/src/server.rs
+@@ -30,6 +30,9 @@ use tunnel_tcp_start::{StartStream, TcpStart};
+
+ use crate::quiet_tls::{TlsAcceptor, TlsStream};
+
++mod idle_tls;
++use idle_tls::IdleReadTls;
++
+ #[cfg(any(target_os = "macos", all(unix, test)))]
+ mod loopback;
+
+@@ -1459,7 +1462,7 @@ async fn serve_connection(
+         }
+         let credit = credit.connection(tls.get_ref().1.alpn_protocol());
+         return serve_authenticated_io(
+-            tls,
++            IdleReadTls::new(tls, identity.is_none()),
+             router,
+             HttpPeer::Direct(identity, credit),
+             cancel,
+@@ -1594,7 +1597,7 @@ async fn serve_connection(
+             }
+             let credit = credit.connection(tls_stream.get_ref().1.alpn_protocol());
+             serve_authenticated_io(
+-                tls_stream,
++                IdleReadTls::new(tls_stream, listener == "consumer" && identity.is_none()),
+                 router,
+                 HttpPeer::Direct(identity, credit),
+                 cancel,
+diff --git a/crates/tunnel-transport/src/server/idle_tls.rs b/crates/tunnel-transport/src/server/idle_tls.rs
+new file mode 100644
+index 000000000..8041aefd2
+--- /dev/null
++++ b/crates/tunnel-transport/src/server/idle_tls.rs
+@@ -0,0 +1,203 @@
++//! Release receive storage on idle consumer TLS sockets.
++
++use std::{
++    future::Future,
++    io,
++    pin::Pin,
++    task::{Context, Poll},
++    time::Duration,
++};
++
++use tokio::{
++    io::{AsyncRead, AsyncWrite, ReadBuf},
++    time::{self, Sleep},
++};
++
++use crate::quiet_tls::TlsStream;
++
++// A brief gap between requests should reuse the existing receive buffer.
++// Sample activity in periods of this length without resetting a timer on
++// every read. A socket with no new data is trimmed within two periods.
++const READ_IDLE_PERIOD: Duration = Duration::from_millis(100);
++
++pub(super) struct IdleReadTls<IO> {
++    stream: TlsStream<IO>,
++    consumer: bool,
++    timer: Option<Pin<Box<Sleep>>>,
++    received_since_arm: bool,
++}
++
++impl<IO> IdleReadTls<IO> {
++    pub(super) fn new(stream: TlsStream<IO>, consumer: bool) -> Self {
++        Self {
++            stream,
++            consumer,
++            timer: None,
++            received_since_arm: false,
++        }
++    }
++}
++
++impl<IO: AsyncRead + AsyncWrite + Unpin> AsyncRead for IdleReadTls<IO> {
++    fn poll_read(
++        self: Pin<&mut Self>,
++        cx: &mut Context<'_>,
++        buf: &mut ReadBuf<'_>,
++    ) -> Poll<io::Result<()>> {
++        let this = self.get_mut();
++        let read = Pin::new(&mut this.stream).poll_read(cx, buf);
++        if !this.consumer {
++            return read;
++        }
++        let TlsStream::Usual(stream) = &mut this.stream else {
++            return read;
++        };
++        if read.is_ready() {
++            this.received_since_arm = this.timer.is_some();
++            return read;
++        }
++
++        let session = stream.get_mut().1;
++        if !session.has_idle_read_buffer() {
++            this.timer = None;
++            this.received_since_arm = false;
++            return read;
++        }
++        let timer = this
++            .timer
++            .get_or_insert_with(|| Box::pin(time::sleep(READ_IDLE_PERIOD)));
++        if timer.as_mut().poll(cx).is_ready() {
++            if this.received_since_arm {
++                this.received_since_arm = false;
++                timer
++                    .as_mut()
++                    .reset(time::Instant::now() + READ_IDLE_PERIOD);
++                // Reset can follow a completed sleep. Register this task
++                // again so the next expiration wakes it.
++                let _ = timer.as_mut().poll(cx);
++            } else {
++                session.release_idle_read_buffer();
++                this.timer = None;
++            }
++        }
++        read
++    }
++}
++
++impl<IO: AsyncRead + AsyncWrite + Unpin> AsyncWrite for IdleReadTls<IO> {
++    fn poll_write(
++        self: Pin<&mut Self>,
++        cx: &mut Context<'_>,
++        bytes: &[u8],
++    ) -> Poll<io::Result<usize>> {
++        Pin::new(&mut self.get_mut().stream).poll_write(cx, bytes)
++    }
++
++    fn poll_write_vectored(
++        self: Pin<&mut Self>,
++        cx: &mut Context<'_>,
++        pieces: &[io::IoSlice<'_>],
++    ) -> Poll<io::Result<usize>> {
++        Pin::new(&mut self.get_mut().stream).poll_write_vectored(cx, pieces)
++    }
++
++    fn is_write_vectored(&self) -> bool {
++        self.stream.is_write_vectored()
++    }
++
++    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
++        Pin::new(&mut self.get_mut().stream).poll_flush(cx)
++    }
++
++    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
++        Pin::new(&mut self.get_mut().stream).poll_shutdown(cx)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use std::future::poll_fn;
++
++    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
++
++    use super::*;
++    use crate::quiet_tls::tests::{configs, name};
++
++    async fn poll_pending<IO: AsyncRead + AsyncWrite + Unpin>(stream: &mut IdleReadTls<IO>) {
++        poll_fn(|cx| {
++            let mut one_byte = [0];
++            let mut buffer = ReadBuf::new(&mut one_byte);
++            assert!(
++                Pin::new(&mut *stream)
++                    .poll_read(cx, &mut buffer)
++                    .is_pending()
++            );
++            Poll::Ready(())
++        })
++        .await;
++    }
++
++    fn has_empty_storage<IO>(stream: &mut IdleReadTls<IO>) -> bool {
++        let TlsStream::Usual(stream) = &mut stream.stream else {
++            panic!("expected buffered TLS");
++        };
++        stream.get_mut().1.has_idle_read_buffer()
++    }
++
++    #[tokio::test(start_paused = true)]
++    async fn idle_read_releases_storage_and_tls_resumes() {
++        let (server, client) = configs();
++        let acceptor = tokio_rustls::TlsAcceptor::from(server);
++        let connector = tokio_rustls::TlsConnector::from(client);
++        let (near, far) = tokio::io::duplex(65536);
++        let (server, client) = tokio::join!(acceptor.accept(near), connector.connect(name(), far));
++        let mut server = IdleReadTls::new(TlsStream::Usual(server.expect("server TLS")), true);
++        let mut client = client.expect("client TLS");
++
++        poll_pending(&mut server).await;
++        assert!(has_empty_storage(&mut server));
++        time::advance(READ_IDLE_PERIOD / 2).await;
++        client.write_all(b"a").await.expect("first write");
++        let mut byte = [0];
++        server.read_exact(&mut byte).await.expect("first read");
++        assert_eq!(&byte, b"a");
++        time::advance(READ_IDLE_PERIOD / 2 + Duration::from_millis(1)).await;
++        poll_pending(&mut server).await;
++        assert!(
++            has_empty_storage(&mut server),
++            "recent activity retains storage"
++        );
++
++        time::advance(READ_IDLE_PERIOD + Duration::from_millis(1)).await;
++        poll_pending(&mut server).await;
++        assert!(!has_empty_storage(&mut server), "idle storage released");
++        assert!(server.timer.is_none());
++
++        client.write_all(b"b").await.expect("resumed write");
++        server.read_exact(&mut byte).await.expect("resumed read");
++        assert_eq!(&byte, b"b");
++
++        // Feed only the record prefix, wait longer than the idle period,
++        // then complete the same record. Its buffered prefix must survive.
++        let (mut wire, mut session) = client.into_inner();
++        std::io::Write::write_all(&mut session.writer(), b"c").expect("queue plaintext");
++        let mut encrypted = Vec::new();
++        session.write_tls(&mut encrypted).expect("seal record");
++        wire.write_all(&encrypted[..3]).await.expect("prefix");
++        poll_pending(&mut server).await;
++        assert!(
++            server.timer.is_none(),
++            "incomplete record cannot be trimmed"
++        );
++        time::sleep(2 * READ_IDLE_PERIOD).await;
++        poll_pending(&mut server).await;
++        wire.write_all(&encrypted[3..])
++            .await
++            .expect("remaining record");
++        server
++            .read_exact(&mut byte)
++            .await
++            .expect("completed record");
++        assert_eq!(&byte, b"c");
++    }
++}
+diff --git a/vendor/rustls/src/conn.rs b/vendor/rustls/src/conn.rs
+index 8cc377723..13c1cfc76 100644
+--- a/vendor/rustls/src/conn.rs
++++ b/vendor/rustls/src/conn.rs
+@@ -812,6 +812,21 @@ impl<Data> ConnectionCommon<Data> {
+         res
+     }
+
++    /// Returns whether the connection retains empty TLS receive storage.
++    pub fn has_idle_read_buffer(&self) -> bool {
++        !self.is_handshaking()
++            && !self.core.hs_deframer.is_active()
++            && self.deframer_buffer.has_empty_storage()
++    }
++
++    /// Releases empty TLS receive storage, if any. Buffered records and
++    /// handshake fragments remain available for subsequent processing.
++    pub fn release_idle_read_buffer(&mut self) {
++        if self.has_idle_read_buffer() {
++            self.deframer_buffer.release_empty_storage();
++        }
++    }
++
+     /// Writes TLS messages to `wr`.
+     ///
+     /// On success, this function returns `Ok(n)` where `n` is a number of bytes written to `wr`
+diff --git a/vendor/rustls/src/msgs/deframer/buffers.rs b/vendor/rustls/src/msgs/deframer/buffers.rs
+index 7b6c9be83..24fd542c5 100644
+--- a/vendor/rustls/src/msgs/deframer/buffers.rs
++++ b/vendor/rustls/src/msgs/deframer/buffers.rs
+@@ -200,6 +200,15 @@ impl DeframerVecBuffer {
+
+ #[cfg(feature = "std")]
+ impl DeframerVecBuffer {
++    pub(crate) fn has_empty_storage(&self) -> bool {
++        self.used == 0 && self.buf.capacity() != 0
++    }
++
++    pub(crate) fn release_empty_storage(&mut self) {
++        debug_assert_eq!(self.used, 0);
++        self.buf = Vec::new();
++    }
++
+     /// Read some bytes from `rd`, and add them to the buffer.
+     pub(crate) fn read(
+         &mut self,
