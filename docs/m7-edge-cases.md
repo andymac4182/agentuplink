@@ -42,6 +42,10 @@ Delay authenticated probes beyond two seconds. A fixed group with a longer
 discovery allowance must open once when the pool recovers in time. Its
 owner selection uses the rest of that same allowance. Keep the ordinary
 deadline for mounts without an explicit discovery policy.
+Withdraw a landing relay with zero exits while its upgraded tunnel carries
+a POST to another owner. Reject new upgrades while allowing the existing
+response to finish. The landing wait shares the exit leave window, including
+when a persistent peer stays idle.
 These additional cases do not change the historical matrix results.
 
 ## Completion timing

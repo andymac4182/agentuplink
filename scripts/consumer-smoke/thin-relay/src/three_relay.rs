@@ -867,6 +867,11 @@ pub(super) async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
         None,
         nonce.as_bytes(),
     );
+    // Poll withdrawal on the landing relay while a POST is outstanding
+    // on a different owner. Cancel the withdrawal after delivery because
+    // this fixture also uses the landing relay as the next active owner.
+    #[cfg(feature = "peer-tunnel-smoke")]
+    let mut withdrawal = Box::pin(ingress_c.drain_peer_tunnels(Duration::from_secs(5)));
     let drain = async {
         timeout(DEADLINE, origin_state.started.notified())
             .await
@@ -876,6 +881,13 @@ pub(super) async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
             while relay_a.running.readiness().is_ready() {
                 tokio::task::yield_now().await;
             }
+            #[cfg(feature = "peer-tunnel-smoke")]
+            assert!(
+                timeout(Duration::from_millis(100), &mut withdrawal)
+                    .await
+                    .is_err(),
+                "landing relay retired an upgraded stream during a remote POST"
+            );
             origin_state.release.notify_one();
         };
         let (report, ()) =
@@ -883,6 +895,8 @@ pub(super) async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
         report.expect("drain started")
     };
     let ((status, body), report) = tokio::join!(pending, drain);
+    #[cfg(feature = "peer-tunnel-smoke")]
+    drop(withdrawal);
     assert_eq!(status, StatusCode::CREATED);
     assert_eq!(&body[..], nonce.as_bytes());
     assert!(report.all_gone);

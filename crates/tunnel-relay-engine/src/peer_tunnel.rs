@@ -33,7 +33,7 @@ pub const PEER_TUNNEL_PROTOCOL: &str = "agentuplink-peer.v1";
 
 const MAX_TARGET_ID_BYTES: usize = 128;
 const MAX_MESSAGE_BYTES: usize = 64 * 1024;
-const MAX_CONNECTIONS: usize = 64;
+const MAX_CONNECTIONS: u32 = 64;
 const SETUP_TIMEOUT: Duration = Duration::from_secs(5);
 
 type ResolveFuture = Pin<Box<dyn Future<Output = Result<SocketAddr, StatusCode>> + Send>>;
@@ -79,17 +79,36 @@ struct PeerTunnelState {
     connections: Arc<Semaphore>,
 }
 
+/// An upgraded socket outlives the HTTP connection that admitted it.
+/// Keep the bounded pool visible to the owner of this ingress generation.
+#[derive(Clone)]
+pub(crate) struct Tunnels(Arc<Semaphore>);
+
+impl Tunnels {
+    pub(crate) async fn withdraw(&self, window: Duration) {
+        // Queue one request for the whole pool. Fairness reserves returned
+        // slots, so no new upgrade can overtake withdrawal. Close the pool
+        // even on timeout, before releasing the reservation. A timeout is
+        // normal for idle persistent links, not proof of a lost response.
+        let held = tokio::time::timeout(window, self.0.acquire_many(MAX_CONNECTIONS)).await;
+        self.0.close();
+        drop(held);
+    }
+}
+
 /// Make the standalone router used by [`crate::EmbeddedIngress`].
-pub(crate) fn router(options: PeerTunnelOptions, cancel: CancellationToken) -> Router {
+pub(crate) fn router(options: PeerTunnelOptions, cancel: CancellationToken) -> (Router, Tunnels) {
     let state = Arc::new(PeerTunnelState {
         authorize: options.authorize,
         resolve: options.resolve,
         cancel,
-        connections: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
+        connections: Arc::new(Semaphore::new(MAX_CONNECTIONS as usize)),
     });
-    Router::new()
+    let tunnels = Tunnels(Arc::clone(&state.connections));
+    let router = Router::new()
         .route(PEER_TUNNEL_PATH, get(handle_tunnel))
-        .with_state(state)
+        .with_state(state);
+    (router, tunnels)
 }
 
 async fn handle_tunnel(
@@ -298,7 +317,7 @@ mod tests {
     async fn authorization_runs_before_resolution_or_websocket_upgrade() {
         let resolutions = Arc::new(AtomicUsize::new(0));
         let observed = Arc::clone(&resolutions);
-        let router = router(
+        let (router, _) = router(
             PeerTunnelOptions::new(
                 |_| Err(StatusCode::UNAUTHORIZED),
                 move |_| {
@@ -350,7 +369,7 @@ mod tests {
         let route_listener = TcpListener::bind("127.0.0.1:0").await.expect("route bind");
         let route_address = route_listener.local_addr().expect("route address");
         let cancel = CancellationToken::new();
-        let router = router(
+        let (router, tunnels) = router(
             PeerTunnelOptions::new(
                 |_| Ok(()),
                 move |node_id| async move {
@@ -385,6 +404,13 @@ mod tests {
         );
         let (mut websocket, response) = connect_async(request).await.expect("tunnel upgrade");
         assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
+        // The HTTP upgrade has returned and the landing relay has no
+        // local exit. Its durable lease must still protect opaque traffic
+        // until the owner behind the private socket finishes.
+        let withdraw = tunnels.withdraw(Duration::from_secs(5));
+        tokio::pin!(withdraw);
+        assert!(futures_util::poll!(&mut withdraw).is_pending());
+        assert!(tunnels.0.try_acquire().is_err());
         websocket
             .send(Message::Binary(bytes::Bytes::from_static(REQUEST)))
             .await
@@ -407,6 +433,25 @@ mod tests {
             .await
             .expect("idle tunnel ignored cancellation")
             .expect("peer task");
+        timeout(Duration::from_secs(1), &mut withdraw)
+            .await
+            .expect("released tunnel");
+        assert!(tunnels.0.is_closed());
         server.await.expect("route server task");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_tunnels_never_extend_the_lease_beyond_the_leave_window() {
+        let pool = Tunnels(Arc::new(Semaphore::new(MAX_CONNECTIONS as usize)));
+        let _live = pool.0.try_acquire().expect("lease");
+        let leave = Duration::from_secs(7);
+        let start = Instant::now();
+        pool.withdraw(leave).await;
+        assert_eq!(start.elapsed(), leave);
+        assert!(pool.0.is_closed());
+        let empty = Tunnels(Arc::new(Semaphore::new(MAX_CONNECTIONS as usize)));
+        empty.withdraw(leave).await;
+        assert_eq!(start.elapsed(), leave);
+        assert!(empty.0.is_closed());
     }
 }

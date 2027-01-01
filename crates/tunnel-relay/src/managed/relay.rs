@@ -68,15 +68,19 @@ impl Engine for Generation {
         requests: watch::Sender<()>,
     ) -> Result<(), &'static str> {
         // A forwarding ingress can own zero exits. Retiring its peer client
-        // then would cut an admitted response on another relay. Run both
+        // then would cut an admitted response on another relay. Run the
         // waits concurrently so slow clients cannot extend the leave budget.
         let started = Instant::now();
-        let (mut report, delivered) = drain_with_requests(
-            drain(&self.relay.running, limits, observer),
-            requests,
-            limits.leave,
-        )
-        .await;
+        // The landing node may have no local exits and no outstanding
+        // HTTP requests while carrying a different owner's response.
+        let ((mut report, delivered), ()) = tokio::join!(
+            drain_with_requests(
+                drain(&self.relay.running, limits, observer),
+                requests,
+                limits.leave,
+            ),
+            self.ingress.drain_peer_tunnels(limits.leave),
+        );
         report.elapsed = started.elapsed();
         observer.event(Event::Drained {
             report,

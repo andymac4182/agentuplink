@@ -335,7 +335,8 @@ impl Gate {
 // The accept loop clones the route and its lease in a single watch borrow.
 // Withdrawal removes the last source of leases. Connections already accepted
 // retain theirs until serve_io returns, including the downstream response body.
-// Upgraded sessions are instead covered by the actor's exit drain.
+// The actor drains upgraded device sessions. Peer tunnels have their own
+// leases because one landing node can carry another relay's streams.
 #[derive(Clone)]
 struct Published<R> {
     route: R,

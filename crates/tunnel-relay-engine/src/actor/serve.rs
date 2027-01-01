@@ -220,7 +220,7 @@ pub struct RunningRelay {
 #[derive(Clone)]
 pub struct EmbeddedIngress {
     pub(super) router: Router,
-    pub(super) peer_tunnel_enabled: bool,
+    pub(super) peer_tunnels: Option<crate::peer_tunnel::Tunnels>,
     /// The configured path prefix; empty when the relay is mounted at the
     /// root.
     pub(super) path_prefix: Arc<str>,
@@ -303,11 +303,10 @@ impl EmbeddedIngress {
     /// fixed number of simultaneous tunnels.
     #[must_use]
     pub fn with_peer_tunnel(mut self, options: crate::peer_tunnel::PeerTunnelOptions) -> Self {
-        if !self.peer_tunnel_enabled {
-            self.router = self
-                .router
-                .merge(crate::peer_tunnel::router(options, self.cancel.clone()));
-            self.peer_tunnel_enabled = true;
+        if self.peer_tunnels.is_none() {
+            let (router, tunnels) = crate::peer_tunnel::router(options, self.cancel.clone());
+            self.router = self.router.merge(router);
+            self.peer_tunnels = Some(tunnels);
         }
         self
     }
@@ -315,7 +314,17 @@ impl EmbeddedIngress {
     /// Return whether the dedicated peer tunnel route was enabled.
     #[must_use]
     pub const fn has_peer_tunnel(&self) -> bool {
-        self.peer_tunnel_enabled
+        self.peer_tunnels.is_some()
+    }
+
+    /// Permanently withdraw this generation's landing route. After closing
+    /// new admissions, wait up to `window` for upgraded streams, including
+    /// those carrying another relay's requests. Run concurrently with exit
+    /// drain, then shut down the relay to cancel any remaining idle links.
+    pub async fn drain_peer_tunnels(&self, window: Duration) {
+        if let Some(tunnels) = &self.peer_tunnels {
+            tunnels.withdraw(window).await;
+        }
     }
 
     /// Require a fresh device key proof for `device_id` on this request.
@@ -1800,7 +1809,7 @@ impl Relay {
                 });
                 let ingress = EmbeddedIngress {
                     router,
-                    peer_tunnel_enabled: false,
+                    peer_tunnels: None,
                     path_prefix: Arc::from(embedded.path_prefix.as_deref().unwrap_or_default()),
                     cancel: cancel.clone(),
                     connections: Arc::new(tokio::sync::Semaphore::new(embedded.max_connections)),
@@ -1860,7 +1869,7 @@ mod embedded_ingress_policy_tests {
     fn ingress() -> EmbeddedIngress {
         EmbeddedIngress {
             router: Router::new().route("/test", get(|| async { "reached" })),
-            peer_tunnel_enabled: false,
+            peer_tunnels: None,
             path_prefix: Arc::from(""),
             cancel: CancellationToken::new(),
             connections: Arc::new(tokio::sync::Semaphore::new(2)),
