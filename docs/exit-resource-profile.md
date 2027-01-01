@@ -5898,6 +5898,9 @@ the same pinned MCP fixture. All 16 arms completed and verified
 pins the binaries and the positive hardware-counter preflight.
 The measured source matched `ccb4c6b21` on the Rust crates, vendored
 dependencies, workspace manifest and lockfile at publication.
+The [hosted CI run](https://github.com/andymac4182/agentuplink/actions/runs/53158353109)
+passed all 24 jobs on `73aa8a632`. That revision differs from the
+measured `fb2fc37fb` only in documentation.
 
 | Workload | Instructions/exchange | Switches/exchange | Open heap KiB | Touched stack KiB | Exchanges/s | p99 ms |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
