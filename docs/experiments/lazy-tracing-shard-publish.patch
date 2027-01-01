@@ -1,0 +1,84 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index ea25adb1c..2b403ee29 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -3402,6 +3402,7 @@ name = "sharded-slab"
+ version = "0.1.7"
+ dependencies = [
+  "lazy_static",
++ "once_cell",
+ ]
+
+ [[package]]
+diff --git a/vendor/sharded-slab/Cargo.toml b/vendor/sharded-slab/Cargo.toml
+index 0a2a97258..7e04c29c2 100644
+--- a/vendor/sharded-slab/Cargo.toml
++++ b/vendor/sharded-slab/Cargo.toml
+@@ -49,6 +49,11 @@ harness = false
+ [dependencies.lazy_static]
+ version = "1"
+
++[dependencies.once_cell]
++version = "1.21.4"
++default-features = false
++features = ["alloc"]
++
+ [dev-dependencies.criterion]
+ version = "0.3"
+
+diff --git a/vendor/sharded-slab/src/shard.rs b/vendor/sharded-slab/src/shard.rs
+index 5911cf4bb..0a642dded 100644
+--- a/vendor/sharded-slab/src/shard.rs
++++ b/vendor/sharded-slab/src/shard.rs
+@@ -13,7 +13,8 @@ use crate::{
+     Pack,
+ };
+
+-use std::{fmt, ops::RangeInclusive, ptr, sync::OnceLock};
++use once_cell::race::OnceBox;
++use std::{fmt, ops::RangeInclusive, ptr};
+
+ // ┌─────────────┐      ┌────────┐
+ // │ page 1      │      │        │
+@@ -52,7 +53,7 @@ pub(crate) struct Shard<T, C: cfg::Config> {
+
+ const SHARDS_PER_BLOCK: usize = 64;
+
+-type ShardBlock<T, C> = OnceLock<Box<[Ptr<T, C>]>>;
++type ShardBlock<T, C> = OnceBox<Box<[Ptr<T, C>]>>;
+
+ pub(crate) struct Array<T, C: cfg::Config> {
+     blocks: Box<[ShardBlock<T, C>]>,
+@@ -279,7 +280,7 @@ where
+     pub(crate) fn new() -> Self {
+         Self {
+             blocks: (0..C::MAX_SHARDS.div_ceil(SHARDS_PER_BLOCK))
+-                .map(|_| OnceLock::new())
++                .map(|_| OnceBox::new())
+                 .collect(),
+             max: AtomicUsize::new(0),
+         }
+@@ -304,9 +305,11 @@ where
+         let block = idx / SHARDS_PER_BLOCK;
+         let slots = self.blocks[block].get_or_init(|| {
+             let remaining = C::MAX_SHARDS - block * SHARDS_PER_BLOCK;
+-            (0..remaining.min(SHARDS_PER_BLOCK))
+-                .map(|_| Ptr::null())
+-                .collect()
++            Box::new(
++                (0..remaining.min(SHARDS_PER_BLOCK))
++                    .map(|_| Ptr::null())
++                    .collect(),
++            )
+         });
+         &slots[idx % SHARDS_PER_BLOCK]
+     }
+@@ -364,7 +367,7 @@ impl<T, C: cfg::Config> Drop for Array<T, C> {
+         for shard in self
+             .blocks
+             .iter()
+-            .filter_map(OnceLock::get)
++            .filter_map(OnceBox::get)
+             .flat_map(|slots| slots.iter())
+         {
+             // XXX(eliza): this could be `with_mut` if we wanted to impl a wrapper for std atomics to change `get_mut` to `with_mut`...

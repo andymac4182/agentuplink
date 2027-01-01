@@ -6083,3 +6083,13 @@ To reproduce, start at detached `fb2fc37fb`. Verify the published
 Extract `.cargo_vcs_info.json`, `Cargo.toml`, `LICENSE` and `src/`
 under `vendor/sharded-slab`, then apply the patch. Build the relay
 through MBX with `cargo build --release --locked --offline -p tunnel-relay`.
+
+The [publication follow-up](experiments/lazy-tracing-shard-publish.patch)
+uses the already-locked `once_cell::race::OnceBox` 1.21.4. A concurrent
+initializer can construct its own empty group and publish it with a
+compare-and-exchange. All callers receive the installed group, and an
+unused candidate group is dropped. This preserves the lookup and
+allocation bounds and removes the wait for a peer thread to finish
+initializing a group. The standalone suite passed the same 60 tests.
+Apply the follow-up after the sparse shard patch for the matched relay
+release build.
