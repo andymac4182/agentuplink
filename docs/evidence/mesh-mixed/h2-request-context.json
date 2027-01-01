@@ -1,0 +1,2337 @@
+{
+  "binary_sha256": "bc40e17e4c5e6e91a2486e3407523c2a261955ae1574723d6ea8622ee6c2b87b",
+  "control_binary_sha256": "bc40e17e4c5e6e91a2486e3407523c2a261955ae1574723d6ea8622ee6c2b87b",
+  "control_revision": "3df9e1287754544658a13f60d35a652ee0426c9f",
+  "drain_verified": 256,
+  "focused_checks": {
+    "format": "passed",
+    "native_drain_and_byte_charge_tests_passed": 2,
+    "socketless_tests_passed": 25,
+    "strict_clippy": "passed",
+    "tcp_integration_tests_passed": 3
+  },
+  "frozen_policy_sha256": "77c66769c99bb97a83f8ccce9646ea39f0835c025c18251b4176d856aa4fc1e0",
+  "in_window_verified": 2478234,
+  "loopback_runner": {
+    "revision": "ed4d098795c2f137997e460c8ed91b9014abe0c4",
+    "sha256": "b4db5ee389180e8866df1737ccf071d5bfdd8b8e0c409d1363190b074ee56061"
+  },
+  "phase_and_dispatch_instrumentation": "enabled in all windows",
+  "results": [
+    {
+      "floor": 0.95,
+      "profile": "bulk-up",
+      "rates": {
+        "connection_context": {
+          "isolated": 613269504.0,
+          "shared": 653189120.0
+        },
+        "control": {
+          "isolated": 612474880.0,
+          "shared": 651837440.0
+        }
+      },
+      "ratios": {
+        "connection_context": 0.938885056750486,
+        "control": 0.9396129194420008
+      },
+      "repeat": 1
+    },
+    {
+      "floor": 0.95,
+      "profile": "bulk-down",
+      "rates": {
+        "connection_context": {
+          "isolated": 592551936.0,
+          "shared": 667811840.0
+        },
+        "control": {
+          "isolated": 598663168.0,
+          "shared": 662839296.0
+        }
+      },
+      "ratios": {
+        "connection_context": 0.8873037291462218,
+        "control": 0.9031799587210955
+      },
+      "repeat": 1
+    },
+    {
+      "floor": 0.95,
+      "profile": "bulk-down",
+      "rates": {
+        "connection_context": {
+          "isolated": 619495424.0,
+          "shared": 664559616.0
+        },
+        "control": {
+          "isolated": 613359616.0,
+          "shared": 662290432.0
+        }
+      },
+      "ratios": {
+        "connection_context": 0.9321893914179702,
+        "control": 0.92611879375603
+      },
+      "repeat": 2
+    },
+    {
+      "floor": 0.95,
+      "profile": "bulk-up",
+      "rates": {
+        "connection_context": {
+          "isolated": 606183424.0,
+          "shared": 645349376.0
+        },
+        "control": {
+          "isolated": 609255424.0,
+          "shared": 642637824.0
+        }
+      },
+      "ratios": {
+        "connection_context": 0.9393104673893726,
+        "control": 0.948054100220531
+      },
+      "repeat": 2
+    },
+    {
+      "floor": 0.95,
+      "profile": "bulk-up",
+      "rates": {
+        "connection_context": {
+          "isolated": 618635264.0,
+          "shared": 652394496.0
+        },
+        "control": {
+          "isolated": 608182272.0,
+          "shared": 654983168.0
+        }
+      },
+      "ratios": {
+        "connection_context": 0.9482533463924258,
+        "control": 0.9285464141881582
+      },
+      "repeat": 3
+    },
+    {
+      "floor": 0.95,
+      "profile": "bulk-down",
+      "rates": {
+        "connection_context": {
+          "isolated": 620896256.0,
+          "shared": 669171712.0
+        },
+        "control": {
+          "isolated": 619487232.0,
+          "shared": 661340160.0
+        }
+      },
+      "ratios": {
+        "connection_context": 0.9278578948657052,
+        "control": 0.9367149758454106
+      },
+      "repeat": 3
+    },
+    {
+      "floor": 0.95,
+      "profile": "bulk-down",
+      "rates": {
+        "connection_context": {
+          "isolated": 613720064.0,
+          "shared": 666599424.0
+        },
+        "control": {
+          "isolated": 611024896.0,
+          "shared": 645562368.0
+        }
+      },
+      "ratios": {
+        "connection_context": 0.9206729587573121,
+        "control": 0.9465001776559565
+      },
+      "repeat": 4
+    },
+    {
+      "floor": 0.95,
+      "profile": "bulk-up",
+      "rates": {
+        "connection_context": {
+          "isolated": 613351424.0,
+          "shared": 660316160.0
+        },
+        "control": {
+          "isolated": 611549184.0,
+          "shared": 658710528.0
+        }
+      },
+      "ratios": {
+        "connection_context": 0.9288753799392098,
+        "control": 0.9284035369175092
+      },
+      "repeat": 4
+    }
+  ],
+  "runtime_end_utc": "2027-01-01T21:35:28Z",
+  "runtime_exit_code": 0,
+  "runtime_start_utc": "2027-01-01T21:33:13Z",
+  "scope": "Native H2 TCP connection request context with unchanged requests",
+  "settings": {
+    "bulk_bytes": 32768,
+    "bulk_slots": 7,
+    "connection_receive_window": 8388608,
+    "connections": 1,
+    "duration_s": 4,
+    "minimum_samples": 100,
+    "offered_bulk_workers": 8,
+    "queue_slots": 64,
+    "rpc_slots": 1,
+    "runtime_workers_per_process": 2,
+    "seed": 741,
+    "streams": 8,
+    "toolchain": "rustc-1.100.1",
+    "transport": "authenticated native HTTP/2",
+    "warm_ms": 0
+  },
+  "source_patch_sha256": "7411b4f1ab14f1f0e43e02924026b27ea25af154e513b998c49a1cc6f49fe5d7",
+  "source_revision": "ed4d098795c2f137997e460c8ed91b9014abe0c4",
+  "summary": {
+    "bulk-down": {
+      "first_poll": {
+        "connection_context": {
+          "isolated": {
+            "max_observed_first_poll_ns": 134708,
+            "median_window_first_poll_mean_ns": 8562.873052379302,
+            "sampled_handlers": 4665,
+            "scheduled_handlers": 298697
+          },
+          "shared": {
+            "max_observed_first_poll_ns": 112083,
+            "median_window_first_poll_mean_ns": 9832.634827745409,
+            "sampled_handlers": 5087,
+            "scheduled_handlers": 325733
+          }
+        },
+        "control": {
+          "isolated": {
+            "max_observed_first_poll_ns": 118292,
+            "median_window_first_poll_mean_ns": 9206.050855237136,
+            "sampled_handlers": 4657,
+            "scheduled_handlers": 298193
+          },
+          "shared": {
+            "max_observed_first_poll_ns": 118458,
+            "median_window_first_poll_mean_ns": 10652.729482370687,
+            "sampled_handlers": 5019,
+            "scheduled_handlers": 321325
+          }
+        }
+      },
+      "median_context_throughput_change_fraction": {
+        "isolated": 0.0033426988323527196,
+        "shared": 0.009671913508562557
+      },
+      "median_throughput_ratio": {
+        "connection_context": 0.9242654268115087,
+        "control": 0.9314168848007203
+      },
+      "throughput_floors_passed": {
+        "connection_context": 0,
+        "control": 0
+      }
+    },
+    "bulk-up": {
+      "first_poll": {
+        "connection_context": {
+          "isolated": {
+            "max_observed_first_poll_ns": 107375,
+            "median_window_first_poll_mean_ns": 11046.971739934175,
+            "sampled_handlers": 4675,
+            "scheduled_handlers": 299280
+          },
+          "shared": {
+            "max_observed_first_poll_ns": 136083,
+            "median_window_first_poll_mean_ns": 11345.406118364132,
+            "sampled_handlers": 4979,
+            "scheduled_handlers": 318788
+          }
+        },
+        "control": {
+          "isolated": {
+            "max_observed_first_poll_ns": 114375,
+            "median_window_first_poll_mean_ns": 11346.907769214502,
+            "sampled_handlers": 4656,
+            "scheduled_handlers": 298062
+          },
+          "shared": {
+            "max_observed_first_poll_ns": 146667,
+            "median_window_first_poll_mean_ns": 12544.552807633863,
+            "sampled_handlers": 4973,
+            "scheduled_handlers": 318412
+          }
+        }
+      },
+      "median_context_throughput_change_fraction": {
+        "isolated": 0.002122202981619803,
+        "shared": 0.0022555919664786206
+      },
+      "median_throughput_ratio": {
+        "connection_context": 0.9390977620699292,
+        "control": 0.9340796668150795
+      },
+      "throughput_floors_passed": {
+        "connection_context": 0,
+        "control": 0
+      }
+    }
+  },
+  "windows": [
+    {
+      "bytes_per_second": 651837440.0,
+      "client_phases": {
+        "configured_pause_per_operation_ns": 0,
+        "head_upload_finish_total_ns": 13454493867,
+        "reader_pause_actual_total_ns": 0,
+        "reader_pause_oversleep_total_ns": 0,
+        "response_drain_verify_total_ns": 18037573466,
+        "successful_started_in_window": 79578
+      },
+      "connection_context": false,
+      "drain_verified": 8,
+      "elapsed_ns": 4000000000,
+      "in_window_verified": 79570,
+      "isolated": false,
+      "profile": "bulk-up",
+      "repeat": 1,
+      "server_phases": {
+        "admitted_call_handlers": 79578,
+        "completed_call_handlers": 79578,
+        "h2_dispatch": {
+          "first_poll": {
+            "count": 1243,
+            "max_ns": 110334,
+            "sum_ns": 16120975
+          },
+          "sampled_handlers": 1243,
+          "scheduled_handlers": 79578
+        },
+        "phases": {
+          "handler_entry_to_head_accepted_ns": {
+            "count": 1243,
+            "max_ns": 24333,
+            "sum_ns": 1408905
+          },
+          "head_accepted_to_request_eof_ns": {
+            "count": 1243,
+            "max_ns": 444584,
+            "sum_ns": 284790661
+          },
+          "request_byte_verification_ns": {
+            "count": 1243,
+            "max_ns": 44167,
+            "sum_ns": 20330426
+          },
+          "request_eof_to_first_response_data_accepted_ns": {
+            "count": 0,
+            "max_ns": 0,
+            "sum_ns": 0
+          },
+          "request_eof_to_response_finish_accepted_ns": {
+            "count": 1243,
+            "max_ns": 47791,
+            "sum_ns": 1369223
+          }
+        },
+        "report": "mesh_bench_h2_server_phases",
+        "sample_stride": 64,
+        "sampled_call_handlers": 1243,
+        "sampled_completed_call_handlers": 1243,
+        "send_acceptance_semantics": "local H2 sender acceptance, not wire flush",
+        "transport": "authenticated native HTTP/2"
+      }
+    },
+    {
+      "bytes_per_second": 613269504.0,
+      "client_phases": {
+        "configured_pause_per_operation_ns": 0,
+        "head_upload_finish_total_ns": 11779931780,
+        "reader_pause_actual_total_ns": 0,
+        "reader_pause_oversleep_total_ns": 0,
+        "response_drain_verify_total_ns": 15501732818,
+        "successful_started_in_window": 74870
+      },
+      "connection_context": true,
+      "drain_verified": 8,
+      "elapsed_ns": 4000000000,
+      "in_window_verified": 74862,
+      "isolated": true,
+      "profile": "bulk-up",
+      "repeat": 1,
+      "server_phases": {
+        "admitted_call_handlers": 74870,
+        "completed_call_handlers": 74870,
+        "h2_dispatch": {
+          "first_poll": {
+            "count": 1169,
+            "max_ns": 95500,
+            "sum_ns": 12988579
+          },
+          "sampled_handlers": 1169,
+          "scheduled_handlers": 74870
+        },
+        "phases": {
+          "handler_entry_to_head_accepted_ns": {
+            "count": 1169,
+            "max_ns": 59666,
+            "sum_ns": 1332115
+          },
+          "head_accepted_to_request_eof_ns": {
+            "count": 1169,
+            "max_ns": 409375,
+            "sum_ns": 245391854
+          },
+          "request_byte_verification_ns": {
+            "count": 1169,
+            "max_ns": 38709,
+            "sum_ns": 19121148
+          },
+          "request_eof_to_first_response_data_accepted_ns": {
+            "count": 0,
+            "max_ns": 0,
+            "sum_ns": 0
+          },
+          "request_eof_to_response_finish_accepted_ns": {
+            "count": 1169,
+            "max_ns": 43916,
+            "sum_ns": 1220782
+          }
+        },
+        "report": "mesh_bench_h2_server_phases",
+        "sample_stride": 64,
+        "sampled_call_handlers": 1169,
+        "sampled_completed_call_handlers": 1169,
+        "send_acceptance_semantics": "local H2 sender acceptance, not wire flush",
+        "transport": "authenticated native HTTP/2"
+      }
+    },
+    {
+      "bytes_per_second": 612474880.0,
+      "client_phases": {
+        "configured_pause_per_operation_ns": 0,
+        "head_upload_finish_total_ns": 11822738925,
+        "reader_pause_actual_total_ns": 0,
+        "reader_pause_oversleep_total_ns": 0,
+        "response_drain_verify_total_ns": 15460617619,
+        "successful_started_in_window": 74773
+      },
+      "connection_context": false,
+      "drain_verified": 8,
+      "elapsed_ns": 4000000000,
+      "in_window_verified": 74765,
+      "isolated": true,
+      "profile": "bulk-up",
+      "repeat": 1,
+      "server_phases": {
+        "admitted_call_handlers": 74773,
+        "completed_call_handlers": 74773,
+        "h2_dispatch": {
+          "first_poll": {
+            "count": 1168,
+            "max_ns": 80917,
+            "sum_ns": 13124864
+          },
+          "sampled_handlers": 1168,
+          "scheduled_handlers": 74773
+        },
+        "phases": {
+          "handler_entry_to_head_accepted_ns": {
+            "count": 1168,
+            "max_ns": 22250,
+            "sum_ns": 1207905
+          },
+          "head_accepted_to_request_eof_ns": {
+            "count": 1168,
+            "max_ns": 383583,
+            "sum_ns": 243957252
+          },
+          "request_byte_verification_ns": {
+            "count": 1168,
+            "max_ns": 36626,
+            "sum_ns": 19157798
+          },
+          "request_eof_to_first_response_data_accepted_ns": {
+            "count": 0,
+            "max_ns": 0,
+            "sum_ns": 0
+          },
+          "request_eof_to_response_finish_accepted_ns": {
+            "count": 1168,
+            "max_ns": 50458,
+            "sum_ns": 1119867
+          }
+        },
+        "report": "mesh_bench_h2_server_phases",
+        "sample_stride": 64,
+        "sampled_call_handlers": 1168,
+        "sampled_completed_call_handlers": 1168,
+        "send_acceptance_semantics": "local H2 sender acceptance, not wire flush",
+        "transport": "authenticated native HTTP/2"
+      }
+    },
+    {
+      "bytes_per_second": 653189120.0,
+      "client_phases": {
+        "configured_pause_per_operation_ns": 0,
+        "head_upload_finish_total_ns": 13412236305,
+        "reader_pause_actual_total_ns": 0,
+        "reader_pause_oversleep_total_ns": 0,
+        "response_drain_verify_total_ns": 18062880179,
+        "successful_started_in_window": 79743
+      },
+      "connection_context": true,
+      "drain_verified": 8,
+      "elapsed_ns": 4000000000,
+      "in_window_verified": 79735,
+      "isolated": false,
+      "profile": "bulk-up",
+      "repeat": 1,
+      "server_phases": {
+        "admitted_call_handlers": 79743,
+        "completed_call_handlers": 79743,
+        "h2_dispatch": {
+          "first_poll": {
+            "count": 1245,
+            "max_ns": 112458,
+            "sum_ns": 13985804
+          },
+          "sampled_handlers": 1245,
+          "scheduled_handlers": 79743
+        },
+        "phases": {
+          "handler_entry_to_head_accepted_ns": {
+            "count": 1245,
+            "max_ns": 27083,
+            "sum_ns": 1404451
+          },
+          "head_accepted_to_request_eof_ns": {
+            "count": 1245,
+            "max_ns": 702166,
+            "sum_ns": 283246028
+          },
+          "request_byte_verification_ns": {
+            "count": 1245,
+            "max_ns": 99750,
+            "sum_ns": 20479211
+          },
+          "request_eof_to_first_response_data_accepted_ns": {
+            "count": 0,
+            "max_ns": 0,
+            "sum_ns": 0
+          },
+          "request_eof_to_response_finish_accepted_ns": {
+            "count": 1245,
+            "max_ns": 47333,
+            "sum_ns": 1294990
+          }
+        },
+        "report": "mesh_bench_h2_server_phases",
+        "sample_stride": 64,
+        "sampled_call_handlers": 1245,
+        "sampled_completed_call_handlers": 1245,
+        "send_acceptance_semantics": "local H2 sender acceptance, not wire flush",
+        "transport": "authenticated native HTTP/2"
+      }
+    },
+    {
+      "bytes_per_second": 662839296.0,
+      "client_phases": {
+        "configured_pause_per_operation_ns": 0,
+        "head_upload_finish_total_ns": 13961965008,
+        "reader_pause_actual_total_ns": 0,
+        "reader_pause_oversleep_total_ns": 0,
+        "response_drain_verify_total_ns": 17500523677,
+        "successful_started_in_window": 80921
+      },
+      "connection_context": false,
+      "drain_verified": 8,
+      "elapsed_ns": 4000000000,
+      "in_window_verified": 80913,
+      "isolated": false,
+      "profile": "bulk-down",
+      "repeat": 1,
+      "server_phases": {
+        "admitted_call_handlers": 80921,
+        "completed_call_handlers": 80921,
+        "h2_dispatch": {
+          "first_poll": {
+            "count": 1264,
+            "max_ns": 118458,
+            "sum_ns": 13584622
+          },
+          "sampled_handlers": 1264,
+          "scheduled_handlers": 80921
+        },
+        "phases": {
+          "handler_entry_to_head_accepted_ns": {
+            "count": 1264,
+            "max_ns": 47833,
+            "sum_ns": 1796288
+          },
+          "head_accepted_to_request_eof_ns": {
+            "count": 1264,
+            "max_ns": 368250,
+            "sum_ns": 207480542
+          },
+          "request_byte_verification_ns": {
+            "count": 1264,
+            "max_ns": 8709,
+            "sum_ns": 788480
+          },
+          "request_eof_to_first_response_data_accepted_ns": {
+            "count": 1264,
+            "max_ns": 44917,
+            "sum_ns": 2226794
+          },
+          "request_eof_to_response_finish_accepted_ns": {
+            "count": 1264,
+            "max_ns": 45917,
+            "sum_ns": 2779617
+          }
+        },
+        "report": "mesh_bench_h2_server_phases",
+        "sample_stride": 64,
+        "sampled_call_handlers": 1264,
+        "sampled_completed_call_handlers": 1264,
+        "send_acceptance_semantics": "local H2 sender acceptance, not wire flush",
+        "transport": "authenticated native HTTP/2"
+      }
+    },
+    {
+      "bytes_per_second": 592551936.0,
+      "client_phases": {
+        "configured_pause_per_operation_ns": 0,
+        "head_upload_finish_total_ns": 12050995394,
+        "reader_pause_actual_total_ns": 0,
+        "reader_pause_oversleep_total_ns": 0,
+        "response_drain_verify_total_ns": 15203230851,
+        "successful_started_in_window": 72341
+      },
+      "connection_context": true,
+      "drain_verified": 8,
+      "elapsed_ns": 4000000000,
+      "in_window_verified": 72333,
+      "isolated": true,
+      "profile": "bulk-down",
+      "repeat": 1,
+      "server_phases": {
+        "admitted_call_handlers": 72341,
+        "completed_call_handlers": 72341,
+        "h2_dispatch": {
+          "first_poll": {
+            "count": 1130,
+            "max_ns": 134708,
+            "sum_ns": 11118795
+          },
+          "sampled_handlers": 1130,
+          "scheduled_handlers": 72341
+        },
+        "phases": {
+          "handler_entry_to_head_accepted_ns": {
+            "count": 1130,
+            "max_ns": 53875,
+            "sum_ns": 1439171
+          },
+          "head_accepted_to_request_eof_ns": {
+            "count": 1130,
+            "max_ns": 960500,
+            "sum_ns": 178521992
+          },
+          "request_byte_verification_ns": {
+            "count": 1130,
+            "max_ns": 15167,
+            "sum_ns": 722042
+          },
+          "request_eof_to_first_response_data_accepted_ns": {
+            "count": 1130,
+            "max_ns": 47584,
+            "sum_ns": 1917836
+          },
+          "request_eof_to_response_finish_accepted_ns": {
+            "count": 1130,
+            "max_ns": 47875,
+            "sum_ns": 2560414
+          }
+        },
+        "report": "mesh_bench_h2_server_phases",
+        "sample_stride": 64,
+        "sampled_call_handlers": 1130,
+        "sampled_completed_call_handlers": 1130,
+        "send_acceptance_semantics": "local H2 sender acceptance, not wire flush",
+        "transport": "authenticated native HTTP/2"
+      }
+    },
+    {
+      "bytes_per_second": 598663168.0,
+      "client_phases": {
+        "configured_pause_per_operation_ns": 0,
+        "head_upload_finish_total_ns": 12044721272,
+        "reader_pause_actual_total_ns": 0,
+        "reader_pause_oversleep_total_ns": 0,
+        "response_drain_verify_total_ns": 15154347577,
+        "successful_started_in_window": 73087
+      },
+      "connection_context": false,
+      "drain_verified": 8,
+      "elapsed_ns": 4000000000,
+      "in_window_verified": 73079,
+      "isolated": true,
+      "profile": "bulk-down",
+      "repeat": 1,
+      "server_phases": {
+        "admitted_call_handlers": 73087,
+        "completed_call_handlers": 73087,
+        "h2_dispatch": {
+          "first_poll": {
+            "count": 1141,
+            "max_ns": 81625,
+            "sum_ns": 10726630
+          },
+          "sampled_handlers": 1141,
+          "scheduled_handlers": 73087
+        },
+        "phases": {
+          "handler_entry_to_head_accepted_ns": {
+            "count": 1141,
+            "max_ns": 48541,
+            "sum_ns": 1631439
+          },
+          "head_accepted_to_request_eof_ns": {
+            "count": 1141,
+            "max_ns": 383875,
+            "sum_ns": 177786608
+          },
+          "request_byte_verification_ns": {
+            "count": 1141,
+            "max_ns": 8833,
+            "sum_ns": 705944
+          },
+          "request_eof_to_first_response_data_accepted_ns": {
+            "count": 1141,
+            "max_ns": 44875,
+            "sum_ns": 1910865
+          },
+          "request_eof_to_response_finish_accepted_ns": {
+            "count": 1141,
+            "max_ns": 45167,
+            "sum_ns": 2361682
+          }
+        },
+        "report": "mesh_bench_h2_server_phases",
+        "sample_stride": 64,
+        "sampled_call_handlers": 1141,
+        "sampled_completed_call_handlers": 1141,
+        "send_acceptance_semantics": "local H2 sender acceptance, not wire flush",
+        "transport": "authenticated native HTTP/2"
+      }
+    },
+    {
+      "bytes_per_second": 667811840.0,
+      "client_phases": {
+        "configured_pause_per_operation_ns": 0,
+        "head_upload_finish_total_ns": 13901889187,
+        "reader_pause_actual_total_ns": 0,
+        "reader_pause_oversleep_total_ns": 0,
+        "response_drain_verify_total_ns": 17556384961,
+        "successful_started_in_window": 81528
+      },
+      "connection_context": true,
+      "drain_verified": 8,
+      "elapsed_ns": 4000000000,
+      "in_window_verified": 81520,
+      "isolated": false,
+      "profile": "bulk-down",
+      "repeat": 1,
+      "server_phases": {
+        "admitted_call_handlers": 81528,
+        "completed_call_handlers": 81528,
+        "h2_dispatch": {
+          "first_poll": {
+            "count": 1273,
+            "max_ns": 99834,
+            "sum_ns": 12220334
+          },
+          "sampled_handlers": 1273,
+          "scheduled_handlers": 81528
+        },
+        "phases": {
+          "handler_entry_to_head_accepted_ns": {
+            "count": 1273,
+            "max_ns": 47833,
+            "sum_ns": 1481769
+          },
+          "head_accepted_to_request_eof_ns": {
+            "count": 1273,
+            "max_ns": 363041,
+            "sum_ns": 206926148
+          },
+          "request_byte_verification_ns": {
+            "count": 1273,
+            "max_ns": 2500,
+            "sum_ns": 773723
+          },
+          "request_eof_to_first_response_data_accepted_ns": {
+            "count": 1273,
+            "max_ns": 43333,
+            "sum_ns": 2080865
+          },
+          "request_eof_to_response_finish_accepted_ns": {
+            "count": 1273,
+            "max_ns": 46375,
+            "sum_ns": 2762515
+          }
+        },
+        "report": "mesh_bench_h2_server_phases",
+        "sample_stride": 64,
+        "sampled_call_handlers": 1273,
+        "sampled_completed_call_handlers": 1273,
+        "send_acceptance_semantics": "local H2 sender acceptance, not wire flush",
+        "transport": "authenticated native HTTP/2"
+      }
+    },
+    {
+      "bytes_per_second": 619495424.0,
+      "client_phases": {
+        "configured_pause_per_operation_ns": 0,
+        "head_upload_finish_total_ns": 11995783759,
+        "reader_pause_actual_total_ns": 0,
+        "reader_pause_oversleep_total_ns": 0,
+        "response_drain_verify_total_ns": 15238982328,
+        "successful_started_in_window": 75630
+      },
+      "connection_context": true,
+      "drain_verified": 8,
+      "elapsed_ns": 4000000000,
+      "in_window_verified": 75622,
+      "isolated": true,
+      "profile": "bulk-down",
+      "repeat": 2,
+      "server_phases": {
+        "admitted_call_handlers": 75630,
+        "completed_call_handlers": 75630,
+        "h2_dispatch": {
+          "first_poll": {
+            "count": 1181,
+            "max_ns": 108667,
+            "sum_ns": 9806502
+          },
+          "sampled_handlers": 1181,
+          "scheduled_handlers": 75630
+        },
+        "phases": {
+          "handler_entry_to_head_accepted_ns": {
+            "count": 1181,
+            "max_ns": 48542,
+            "sum_ns": 1454835
+          },
+          "head_accepted_to_request_eof_ns": {
+            "count": 1181,
+            "max_ns": 325959,
+            "sum_ns": 178805918
+          },
+          "request_byte_verification_ns": {
+            "count": 1181,
+            "max_ns": 11083,
+            "sum_ns": 741176
+          },
+          "request_eof_to_first_response_data_accepted_ns": {
+            "count": 1181,
+            "max_ns": 44500,
+            "sum_ns": 1792277
+          },
+          "request_eof_to_response_finish_accepted_ns": {
+            "count": 1181,
+            "max_ns": 52792,
+            "sum_ns": 2347903
+          }
+        },
+        "report": "mesh_bench_h2_server_phases",
+        "sample_stride": 64,
+        "sampled_call_handlers": 1181,
+        "sampled_completed_call_handlers": 1181,
+        "send_acceptance_semantics": "local H2 sender acceptance, not wire flush",
+        "transport": "authenticated native HTTP/2"
+      }
+    },
+    {
+      "bytes_per_second": 664559616.0,
+      "client_phases": {
+        "configured_pause_per_operation_ns": 0,
+        "head_upload_finish_total_ns": 13887383590,
+        "reader_pause_actual_total_ns": 0,
+        "reader_pause_oversleep_total_ns": 0,
+        "response_drain_verify_total_ns": 17566215247,
+        "successful_started_in_window": 81131
+      },
+      "connection_context": true,
+      "drain_verified": 8,
+      "elapsed_ns": 4000000000,
+      "in_window_verified": 81123,
+      "isolated": false,
+      "profile": "bulk-down",
+      "repeat": 2,
+      "server_phases": {
+        "admitted_call_handlers": 81131,
+        "completed_call_handlers": 81131,
+        "h2_dispatch": {
+          "first_poll": {
+            "count": 1267,
+            "max_ns": 101208,
+            "sum_ns": 11681804
+          },
+          "sampled_handlers": 1267,
+          "scheduled_handlers": 81131
+        },
+        "phases": {
+          "handler_entry_to_head_accepted_ns": {
+            "count": 1267,
+            "max_ns": 48125,
+            "sum_ns": 1721393
+          },
+          "head_accepted_to_request_eof_ns": {
+            "count": 1267,
+            "max_ns": 349542,
+            "sum_ns": 208437274
+          },
+          "request_byte_verification_ns": {
+            "count": 1267,
+            "max_ns": 11333,
+            "sum_ns": 797114
+          },
+          "request_eof_to_first_response_data_accepted_ns": {
+            "count": 1267,
+            "max_ns": 49042,
+            "sum_ns": 2116475
+          },
+          "request_eof_to_response_finish_accepted_ns": {
+            "count": 1267,
+            "max_ns": 49500,
+            "sum_ns": 2638058
+          }
+        },
+        "report": "mesh_bench_h2_server_phases",
+        "sample_stride": 64,
+        "sampled_call_handlers": 1267,
+        "sampled_completed_call_handlers": 1267,
+        "send_acceptance_semantics": "local H2 sender acceptance, not wire flush",
+        "transport": "authenticated native HTTP/2"
+      }
+    },
+    {
+      "bytes_per_second": 662290432.0,
+      "client_phases": {
+        "configured_pause_per_operation_ns": 0,
+        "head_upload_finish_total_ns": 13939605271,
+        "reader_pause_actual_total_ns": 0,
+        "reader_pause_oversleep_total_ns": 0,
+        "response_drain_verify_total_ns": 17519425820,
+        "successful_started_in_window": 80854
+      },
+      "connection_context": false,
+      "drain_verified": 8,
+      "elapsed_ns": 4000000000,
+      "in_window_verified": 80846,
+      "isolated": false,
+      "profile": "bulk-down",
+      "repeat": 2,
+      "server_phases": {
+        "admitted_call_handlers": 80854,
+        "completed_call_handlers": 80854,
+        "h2_dispatch": {
+          "first_poll": {
+            "count": 1263,
+            "max_ns": 87542,
+            "sum_ns": 13334920
+          },
+          "sampled_handlers": 1263,
+          "scheduled_handlers": 80854
+        },
+        "phases": {
+          "handler_entry_to_head_accepted_ns": {
+            "count": 1263,
+            "max_ns": 25875,
+            "sum_ns": 1609060
+          },
+          "head_accepted_to_request_eof_ns": {
+            "count": 1263,
+            "max_ns": 359458,
+            "sum_ns": 206556125
+          },
+          "request_byte_verification_ns": {
+            "count": 1263,
+            "max_ns": 11417,
+            "sum_ns": 806303
+          },
+          "request_eof_to_first_response_data_accepted_ns": {
+            "count": 1263,
+            "max_ns": 46084,
+            "sum_ns": 1974079
+          },
+          "request_eof_to_response_finish_accepted_ns": {
+            "count": 1263,
+            "max_ns": 46709,
+            "sum_ns": 2592116
+          }
+        },
+        "report": "mesh_bench_h2_server_phases",
+        "sample_stride": 64,
+        "sampled_call_handlers": 1263,
+        "sampled_completed_call_handlers": 1263,
+        "send_acceptance_semantics": "local H2 sender acceptance, not wire flush",
+        "transport": "authenticated native HTTP/2"
+      }
+    },
+    {
+      "bytes_per_second": 613359616.0,
+      "client_phases": {
+        "configured_pause_per_operation_ns": 0,
+        "head_upload_finish_total_ns": 12014769297,
+        "reader_pause_actual_total_ns": 0,
+        "reader_pause_oversleep_total_ns": 0,
+        "response_drain_verify_total_ns": 15193912368,
+        "successful_started_in_window": 74881
+      },
+      "connection_context": false,
+      "drain_verified": 8,
+      "elapsed_ns": 4000000000,
+      "in_window_verified": 74873,
+      "isolated": true,
+      "profile": "bulk-down",
+      "repeat": 2,
+      "server_phases": {
+        "admitted_call_handlers": 74881,
+        "completed_call_handlers": 74881,
+        "h2_dispatch": {
+          "first_poll": {
+            "count": 1170,
+            "max_ns": 86958,
+            "sum_ns": 10296637
+          },
+          "sampled_handlers": 1170,
+          "scheduled_handlers": 74881
+        },
+        "phases": {
+          "handler_entry_to_head_accepted_ns": {
+            "count": 1170,
+            "max_ns": 45500,
+            "sum_ns": 1536140
+          },
+          "head_accepted_to_request_eof_ns": {
+            "count": 1170,
+            "max_ns": 387958,
+            "sum_ns": 181329917
+          },
+          "request_byte_verification_ns": {
+            "count": 1170,
+            "max_ns": 9042,
+            "sum_ns": 735662
+          },
+          "request_eof_to_first_response_data_accepted_ns": {
+            "count": 1170,
+            "max_ns": 60750,
+            "sum_ns": 2084505
+          },
+          "request_eof_to_response_finish_accepted_ns": {
+            "count": 1170,
+            "max_ns": 61292,
+            "sum_ns": 2637917
+          }
+        },
+        "report": "mesh_bench_h2_server_phases",
+        "sample_stride": 64,
+        "sampled_call_handlers": 1170,
+        "sampled_completed_call_handlers": 1170,
+        "send_acceptance_semantics": "local H2 sender acceptance, not wire flush",
+        "transport": "authenticated native HTTP/2"
+      }
+    },
+    {
+      "bytes_per_second": 606183424.0,
+      "client_phases": {
+        "configured_pause_per_operation_ns": 0,
+        "head_upload_finish_total_ns": 11820015567,
+        "reader_pause_actual_total_ns": 0,
+        "reader_pause_oversleep_total_ns": 0,
+        "response_drain_verify_total_ns": 15461372658,
+        "successful_started_in_window": 74005
+      },
+      "connection_context": true,
+      "drain_verified": 8,
+      "elapsed_ns": 4000000000,
+      "in_window_verified": 73997,
+      "isolated": true,
+      "profile": "bulk-up",
+      "repeat": 2,
+      "server_phases": {
+        "admitted_call_handlers": 74005,
+        "completed_call_handlers": 74005,
+        "h2_dispatch": {
+          "first_poll": {
+            "count": 1156,
+            "max_ns": 91625,
+            "sum_ns": 12446026
+          },
+          "sampled_handlers": 1156,
+          "scheduled_handlers": 74005
+        },
+        "phases": {
+          "handler_entry_to_head_accepted_ns": {
+            "count": 1156,
+            "max_ns": 20666,
+            "sum_ns": 1246028
+          },
+          "head_accepted_to_request_eof_ns": {
+            "count": 1156,
+            "max_ns": 2332375,
+            "sum_ns": 245922457
+          },
+          "request_byte_verification_ns": {
+            "count": 1156,
+            "max_ns": 130667,
+            "sum_ns": 19267386
+          },
+          "request_eof_to_first_response_data_accepted_ns": {
+            "count": 0,
+            "max_ns": 0,
+            "sum_ns": 0
+          },
+          "request_eof_to_response_finish_accepted_ns": {
+            "count": 1156,
+            "max_ns": 57417,
+            "sum_ns": 1190002
+          }
+        },
+        "report": "mesh_bench_h2_server_phases",
+        "sample_stride": 64,
+        "sampled_call_handlers": 1156,
+        "sampled_completed_call_handlers": 1156,
+        "send_acceptance_semantics": "local H2 sender acceptance, not wire flush",
+        "transport": "authenticated native HTTP/2"
+      }
+    },
+    {
+      "bytes_per_second": 645349376.0,
+      "client_phases": {
+        "configured_pause_per_operation_ns": 0,
+        "head_upload_finish_total_ns": 13447290241,
+        "reader_pause_actual_total_ns": 0,
+        "reader_pause_oversleep_total_ns": 0,
+        "response_drain_verify_total_ns": 18033649847,
+        "successful_started_in_window": 78786
+      },
+      "connection_context": true,
+      "drain_verified": 8,
+      "elapsed_ns": 4000000000,
+      "in_window_verified": 78778,
+      "isolated": false,
+      "profile": "bulk-up",
+      "repeat": 2,
+      "server_phases": {
+        "admitted_call_handlers": 78786,
+        "completed_call_handlers": 78786,
+        "h2_dispatch": {
+          "first_poll": {
+            "count": 1231,
+            "max_ns": 122875,
+            "sum_ns": 14551648
+          },
+          "sampled_handlers": 1231,
+          "scheduled_handlers": 78786
+        },
+        "phases": {
+          "handler_entry_to_head_accepted_ns": {
+            "count": 1231,
+            "max_ns": 42291,
+            "sum_ns": 1481272
+          },
+          "head_accepted_to_request_eof_ns": {
+            "count": 1231,
+            "max_ns": 2800750,
+            "sum_ns": 283586945
+          },
+          "request_byte_verification_ns": {
+            "count": 1231,
+            "max_ns": 49041,
+            "sum_ns": 20200201
+          },
+          "request_eof_to_first_response_data_accepted_ns": {
+            "count": 0,
+            "max_ns": 0,
+            "sum_ns": 0
+          },
+          "request_eof_to_response_finish_accepted_ns": {
+            "count": 1231,
+            "max_ns": 39875,
+            "sum_ns": 1138925
+          }
+        },
+        "report": "mesh_bench_h2_server_phases",
+        "sample_stride": 64,
+        "sampled_call_handlers": 1231,
+        "sampled_completed_call_handlers": 1231,
+        "send_acceptance_semantics": "local H2 sender acceptance, not wire flush",
+        "transport": "authenticated native HTTP/2"
+      }
+    },
+    {
+      "bytes_per_second": 642637824.0,
+      "client_phases": {
+        "configured_pause_per_operation_ns": 0,
+        "head_upload_finish_total_ns": 13497493077,
+        "reader_pause_actual_total_ns": 0,
+        "reader_pause_oversleep_total_ns": 0,
+        "response_drain_verify_total_ns": 17986930482,
+        "successful_started_in_window": 78455
+      },
+      "connection_context": false,
+      "drain_verified": 8,
+      "elapsed_ns": 4000000000,
+      "in_window_verified": 78447,
+      "isolated": false,
+      "profile": "bulk-up",
+      "repeat": 2,
+      "server_phases": {
+        "admitted_call_handlers": 78455,
+        "completed_call_handlers": 78455,
+        "h2_dispatch": {
+          "first_poll": {
+            "count": 1225,
+            "max_ns": 99125,
+            "sum_ns": 15490631
+          },
+          "sampled_handlers": 1225,
+          "scheduled_handlers": 78455
+        },
+        "phases": {
+          "handler_entry_to_head_accepted_ns": {
+            "count": 1225,
+            "max_ns": 40542,
+            "sum_ns": 1492969
+          },
+          "head_accepted_to_request_eof_ns": {
+            "count": 1225,
+            "max_ns": 901333,
+            "sum_ns": 282166996
+          },
+          "request_byte_verification_ns": {
+            "count": 1225,
+            "max_ns": 62791,
+            "sum_ns": 20212593
+          },
+          "request_eof_to_first_response_data_accepted_ns": {
+            "count": 0,
+            "max_ns": 0,
+            "sum_ns": 0
+          },
+          "request_eof_to_response_finish_accepted_ns": {
+            "count": 1225,
+            "max_ns": 46750,
+            "sum_ns": 1427474
+          }
+        },
+        "report": "mesh_bench_h2_server_phases",
+        "sample_stride": 64,
+        "sampled_call_handlers": 1225,
+        "sampled_completed_call_handlers": 1225,
+        "send_acceptance_semantics": "local H2 sender acceptance, not wire flush",
+        "transport": "authenticated native HTTP/2"
+      }
+    },
+    {
+      "bytes_per_second": 609255424.0,
+      "client_phases": {
+        "configured_pause_per_operation_ns": 0,
+        "head_upload_finish_total_ns": 11830990315,
+        "reader_pause_actual_total_ns": 0,
+        "reader_pause_oversleep_total_ns": 0,
+        "response_drain_verify_total_ns": 15460921698,
+        "successful_started_in_window": 74380
+      },
+      "connection_context": false,
+      "drain_verified": 8,
+      "elapsed_ns": 4000000000,
+      "in_window_verified": 74372,
+      "isolated": true,
+      "profile": "bulk-up",
+      "repeat": 2,
+      "server_phases": {
+        "admitted_call_handlers": 74380,
+        "completed_call_handlers": 74380,
+        "h2_dispatch": {
+          "first_poll": {
+            "count": 1162,
+            "max_ns": 114375,
+            "sum_ns": 12168487
+          },
+          "sampled_handlers": 1162,
+          "scheduled_handlers": 74380
+        },
+        "phases": {
+          "handler_entry_to_head_accepted_ns": {
+            "count": 1162,
+            "max_ns": 37333,
+            "sum_ns": 1357556
+          },
+          "head_accepted_to_request_eof_ns": {
+            "count": 1162,
+            "max_ns": 798834,
+            "sum_ns": 242726010
+          },
+          "request_byte_verification_ns": {
+            "count": 1162,
+            "max_ns": 36083,
+            "sum_ns": 19054815
+          },
+          "request_eof_to_first_response_data_accepted_ns": {
+            "count": 0,
+            "max_ns": 0,
+            "sum_ns": 0
+          },
+          "request_eof_to_response_finish_accepted_ns": {
+            "count": 1162,
+            "max_ns": 40167,
+            "sum_ns": 1141191
+          }
+        },
+        "report": "mesh_bench_h2_server_phases",
+        "sample_stride": 64,
+        "sampled_call_handlers": 1162,
+        "sampled_completed_call_handlers": 1162,
+        "send_acceptance_semantics": "local H2 sender acceptance, not wire flush",
+        "transport": "authenticated native HTTP/2"
+      }
+    },
+    {
+      "bytes_per_second": 608182272.0,
+      "client_phases": {
+        "configured_pause_per_operation_ns": 0,
+        "head_upload_finish_total_ns": 11781462507,
+        "reader_pause_actual_total_ns": 0,
+        "reader_pause_oversleep_total_ns": 0,
+        "response_drain_verify_total_ns": 15501712714,
+        "successful_started_in_window": 74249
+      },
+      "connection_context": false,
+      "drain_verified": 8,
+      "elapsed_ns": 4000000000,
+      "in_window_verified": 74241,
+      "isolated": true,
+      "profile": "bulk-up",
+      "repeat": 3,
+      "server_phases": {
+        "admitted_call_handlers": 74249,
+        "completed_call_handlers": 74249,
+        "h2_dispatch": {
+          "first_poll": {
+            "count": 1160,
+            "max_ns": 85042,
+            "sum_ns": 13901144
+          },
+          "sampled_handlers": 1160,
+          "scheduled_handlers": 74249
+        },
+        "phases": {
+          "handler_entry_to_head_accepted_ns": {
+            "count": 1160,
+            "max_ns": 37167,
+            "sum_ns": 1360072
+          },
+          "head_accepted_to_request_eof_ns": {
+            "count": 1160,
+            "max_ns": 374708,
+            "sum_ns": 240726179
+          },
+          "request_byte_verification_ns": {
+            "count": 1160,
+            "max_ns": 38959,
+            "sum_ns": 18972475
+          },
+          "request_eof_to_first_response_data_accepted_ns": {
+            "count": 0,
+            "max_ns": 0,
+            "sum_ns": 0
+          },
+          "request_eof_to_response_finish_accepted_ns": {
+            "count": 1160,
+            "max_ns": 38625,
+            "sum_ns": 1156164
+          }
+        },
+        "report": "mesh_bench_h2_server_phases",
+        "sample_stride": 64,
+        "sampled_call_handlers": 1160,
+        "sampled_completed_call_handlers": 1160,
+        "send_acceptance_semantics": "local H2 sender acceptance, not wire flush",
+        "transport": "authenticated native HTTP/2"
+      }
+    },
+    {
+      "bytes_per_second": 654983168.0,
+      "client_phases": {
+        "configured_pause_per_operation_ns": 0,
+        "head_upload_finish_total_ns": 13435655576,
+        "reader_pause_actual_total_ns": 0,
+        "reader_pause_oversleep_total_ns": 0,
+        "response_drain_verify_total_ns": 18062497951,
+        "successful_started_in_window": 79962
+      },
+      "connection_context": false,
+      "drain_verified": 8,
+      "elapsed_ns": 4000000000,
+      "in_window_verified": 79954,
+      "isolated": false,
+      "profile": "bulk-up",
+      "repeat": 3,
+      "server_phases": {
+        "admitted_call_handlers": 79962,
+        "completed_call_handlers": 79962,
+        "h2_dispatch": {
+          "first_poll": {
+            "count": 1249,
+            "max_ns": 146667,
+            "sum_ns": 15542172
+          },
+          "sampled_handlers": 1249,
+          "scheduled_handlers": 79962
+        },
+        "phases": {
+          "handler_entry_to_head_accepted_ns": {
+            "count": 1249,
+            "max_ns": 25417,
+            "sum_ns": 1412227
+          },
+          "head_accepted_to_request_eof_ns": {
+            "count": 1249,
+            "max_ns": 408042,
+            "sum_ns": 282788770
+          },
+          "request_byte_verification_ns": {
+            "count": 1249,
+            "max_ns": 47833,
+            "sum_ns": 20509701
+          },
+          "request_eof_to_first_response_data_accepted_ns": {
+            "count": 0,
+            "max_ns": 0,
+            "sum_ns": 0
+          },
+          "request_eof_to_response_finish_accepted_ns": {
+            "count": 1249,
+            "max_ns": 57833,
+            "sum_ns": 1212720
+          }
+        },
+        "report": "mesh_bench_h2_server_phases",
+        "sample_stride": 64,
+        "sampled_call_handlers": 1249,
+        "sampled_completed_call_handlers": 1249,
+        "send_acceptance_semantics": "local H2 sender acceptance, not wire flush",
+        "transport": "authenticated native HTTP/2"
+      }
+    },
+    {
+      "bytes_per_second": 652394496.0,
+      "client_phases": {
+        "configured_pause_per_operation_ns": 0,
+        "head_upload_finish_total_ns": 13486891250,
+        "reader_pause_actual_total_ns": 0,
+        "reader_pause_oversleep_total_ns": 0,
+        "response_drain_verify_total_ns": 17996298150,
+        "successful_started_in_window": 79646
+      },
+      "connection_context": true,
+      "drain_verified": 8,
+      "elapsed_ns": 4000000000,
+      "in_window_verified": 79638,
+      "isolated": false,
+      "profile": "bulk-up",
+      "repeat": 3,
+      "server_phases": {
+        "admitted_call_handlers": 79646,
+        "completed_call_handlers": 79646,
+        "h2_dispatch": {
+          "first_poll": {
+            "count": 1244,
+            "max_ns": 114250,
+            "sum_ns": 14252800
+          },
+          "sampled_handlers": 1244,
+          "scheduled_handlers": 79646
+        },
+        "phases": {
+          "handler_entry_to_head_accepted_ns": {
+            "count": 1244,
+            "max_ns": 28000,
+            "sum_ns": 1479828
+          },
+          "head_accepted_to_request_eof_ns": {
+            "count": 1244,
+            "max_ns": 415916,
+            "sum_ns": 279293113
+          },
+          "request_byte_verification_ns": {
+            "count": 1244,
+            "max_ns": 36583,
+            "sum_ns": 20415783
+          },
+          "request_eof_to_first_response_data_accepted_ns": {
+            "count": 0,
+            "max_ns": 0,
+            "sum_ns": 0
+          },
+          "request_eof_to_response_finish_accepted_ns": {
+            "count": 1244,
+            "max_ns": 35166,
+            "sum_ns": 1127068
+          }
+        },
+        "report": "mesh_bench_h2_server_phases",
+        "sample_stride": 64,
+        "sampled_call_handlers": 1244,
+        "sampled_completed_call_handlers": 1244,
+        "send_acceptance_semantics": "local H2 sender acceptance, not wire flush",
+        "transport": "authenticated native HTTP/2"
+      }
+    },
+    {
+      "bytes_per_second": 618635264.0,
+      "client_phases": {
+        "configured_pause_per_operation_ns": 0,
+        "head_upload_finish_total_ns": 11836518817,
+        "reader_pause_actual_total_ns": 0,
+        "reader_pause_oversleep_total_ns": 0,
+        "response_drain_verify_total_ns": 15437404668,
+        "successful_started_in_window": 75525
+      },
+      "connection_context": true,
+      "drain_verified": 8,
+      "elapsed_ns": 4000000000,
+      "in_window_verified": 75517,
+      "isolated": true,
+      "profile": "bulk-up",
+      "repeat": 3,
+      "server_phases": {
+        "admitted_call_handlers": 75525,
+        "completed_call_handlers": 75525,
+        "h2_dispatch": {
+          "first_poll": {
+            "count": 1180,
+            "max_ns": 107375,
+            "sum_ns": 12960055
+          },
+          "sampled_handlers": 1180,
+          "scheduled_handlers": 75525
+        },
+        "phases": {
+          "handler_entry_to_head_accepted_ns": {
+            "count": 1180,
+            "max_ns": 44209,
+            "sum_ns": 1285991
+          },
+          "head_accepted_to_request_eof_ns": {
+            "count": 1180,
+            "max_ns": 389833,
+            "sum_ns": 242203950
+          },
+          "request_byte_verification_ns": {
+            "count": 1180,
+            "max_ns": 57251,
+            "sum_ns": 19450641
+          },
+          "request_eof_to_first_response_data_accepted_ns": {
+            "count": 0,
+            "max_ns": 0,
+            "sum_ns": 0
+          },
+          "request_eof_to_response_finish_accepted_ns": {
+            "count": 1180,
+            "max_ns": 26042,
+            "sum_ns": 1008129
+          }
+        },
+        "report": "mesh_bench_h2_server_phases",
+        "sample_stride": 64,
+        "sampled_call_handlers": 1180,
+        "sampled_completed_call_handlers": 1180,
+        "send_acceptance_semantics": "local H2 sender acceptance, not wire flush",
+        "transport": "authenticated native HTTP/2"
+      }
+    },
+    {
+      "bytes_per_second": 619487232.0,
+      "client_phases": {
+        "configured_pause_per_operation_ns": 0,
+        "head_upload_finish_total_ns": 12029055953,
+        "reader_pause_actual_total_ns": 0,
+        "reader_pause_oversleep_total_ns": 0,
+        "response_drain_verify_total_ns": 15215199738,
+        "successful_started_in_window": 75629
+      },
+      "connection_context": false,
+      "drain_verified": 8,
+      "elapsed_ns": 4000000000,
+      "in_window_verified": 75621,
+      "isolated": true,
+      "profile": "bulk-down",
+      "repeat": 3,
+      "server_phases": {
+        "admitted_call_handlers": 75629,
+        "completed_call_handlers": 75629,
+        "h2_dispatch": {
+          "first_poll": {
+            "count": 1181,
+            "max_ns": 86541,
+            "sum_ns": 10642019
+          },
+          "sampled_handlers": 1181,
+          "scheduled_handlers": 75629
+        },
+        "phases": {
+          "handler_entry_to_head_accepted_ns": {
+            "count": 1181,
+            "max_ns": 49958,
+            "sum_ns": 1540990
+          },
+          "head_accepted_to_request_eof_ns": {
+            "count": 1181,
+            "max_ns": 353667,
+            "sum_ns": 177149761
+          },
+          "request_byte_verification_ns": {
+            "count": 1181,
+            "max_ns": 8250,
+            "sum_ns": 734664
+          },
+          "request_eof_to_first_response_data_accepted_ns": {
+            "count": 1181,
+            "max_ns": 47291,
+            "sum_ns": 2189578
+          },
+          "request_eof_to_response_finish_accepted_ns": {
+            "count": 1181,
+            "max_ns": 47625,
+            "sum_ns": 2822146
+          }
+        },
+        "report": "mesh_bench_h2_server_phases",
+        "sample_stride": 64,
+        "sampled_call_handlers": 1181,
+        "sampled_completed_call_handlers": 1181,
+        "send_acceptance_semantics": "local H2 sender acceptance, not wire flush",
+        "transport": "authenticated native HTTP/2"
+      }
+    },
+    {
+      "bytes_per_second": 661340160.0,
+      "client_phases": {
+        "configured_pause_per_operation_ns": 0,
+        "head_upload_finish_total_ns": 13944918433,
+        "reader_pause_actual_total_ns": 0,
+        "reader_pause_oversleep_total_ns": 0,
+        "response_drain_verify_total_ns": 17518125832,
+        "successful_started_in_window": 80738
+      },
+      "connection_context": false,
+      "drain_verified": 8,
+      "elapsed_ns": 4000000000,
+      "in_window_verified": 80730,
+      "isolated": false,
+      "profile": "bulk-down",
+      "repeat": 3,
+      "server_phases": {
+        "admitted_call_handlers": 80738,
+        "completed_call_handlers": 80738,
+        "h2_dispatch": {
+          "first_poll": {
+            "count": 1261,
+            "max_ns": 89125,
+            "sum_ns": 12994415
+          },
+          "sampled_handlers": 1261,
+          "scheduled_handlers": 80738
+        },
+        "phases": {
+          "handler_entry_to_head_accepted_ns": {
+            "count": 1261,
+            "max_ns": 62667,
+            "sum_ns": 1614127
+          },
+          "head_accepted_to_request_eof_ns": {
+            "count": 1261,
+            "max_ns": 357166,
+            "sum_ns": 207921157
+          },
+          "request_byte_verification_ns": {
+            "count": 1261,
+            "max_ns": 12416,
+            "sum_ns": 818918
+          },
+          "request_eof_to_first_response_data_accepted_ns": {
+            "count": 1261,
+            "max_ns": 47083,
+            "sum_ns": 2060634
+          },
+          "request_eof_to_response_finish_accepted_ns": {
+            "count": 1261,
+            "max_ns": 47458,
+            "sum_ns": 2614596
+          }
+        },
+        "report": "mesh_bench_h2_server_phases",
+        "sample_stride": 64,
+        "sampled_call_handlers": 1261,
+        "sampled_completed_call_handlers": 1261,
+        "send_acceptance_semantics": "local H2 sender acceptance, not wire flush",
+        "transport": "authenticated native HTTP/2"
+      }
+    },
+    {
+      "bytes_per_second": 669171712.0,
+      "client_phases": {
+        "configured_pause_per_operation_ns": 0,
+        "head_upload_finish_total_ns": 13898033545,
+        "reader_pause_actual_total_ns": 0,
+        "reader_pause_oversleep_total_ns": 0,
+        "response_drain_verify_total_ns": 17561968365,
+        "successful_started_in_window": 81694
+      },
+      "connection_context": true,
+      "drain_verified": 8,
+      "elapsed_ns": 4000000000,
+      "in_window_verified": 81686,
+      "isolated": false,
+      "profile": "bulk-down",
+      "repeat": 3,
+      "server_phases": {
+        "admitted_call_handlers": 81694,
+        "completed_call_handlers": 81694,
+        "h2_dispatch": {
+          "first_poll": {
+            "count": 1276,
+            "max_ns": 112083,
+            "sum_ns": 12844629
+          },
+          "sampled_handlers": 1276,
+          "scheduled_handlers": 81694
+        },
+        "phases": {
+          "handler_entry_to_head_accepted_ns": {
+            "count": 1276,
+            "max_ns": 41833,
+            "sum_ns": 1576005
+          },
+          "head_accepted_to_request_eof_ns": {
+            "count": 1276,
+            "max_ns": 347333,
+            "sum_ns": 207626132
+          },
+          "request_byte_verification_ns": {
+            "count": 1276,
+            "max_ns": 27125,
+            "sum_ns": 837134
+          },
+          "request_eof_to_first_response_data_accepted_ns": {
+            "count": 1276,
+            "max_ns": 45542,
+            "sum_ns": 2223043
+          },
+          "request_eof_to_response_finish_accepted_ns": {
+            "count": 1276,
+            "max_ns": 45875,
+            "sum_ns": 2783174
+          }
+        },
+        "report": "mesh_bench_h2_server_phases",
+        "sample_stride": 64,
+        "sampled_call_handlers": 1276,
+        "sampled_completed_call_handlers": 1276,
+        "send_acceptance_semantics": "local H2 sender acceptance, not wire flush",
+        "transport": "authenticated native HTTP/2"
+      }
+    },
+    {
+      "bytes_per_second": 620896256.0,
+      "client_phases": {
+        "configured_pause_per_operation_ns": 0,
+        "head_upload_finish_total_ns": 12001640317,
+        "reader_pause_actual_total_ns": 0,
+        "reader_pause_oversleep_total_ns": 0,
+        "response_drain_verify_total_ns": 15248824568,
+        "successful_started_in_window": 75801
+      },
+      "connection_context": true,
+      "drain_verified": 8,
+      "elapsed_ns": 4000000000,
+      "in_window_verified": 75793,
+      "isolated": true,
+      "profile": "bulk-down",
+      "repeat": 3,
+      "server_phases": {
+        "admitted_call_handlers": 75801,
+        "completed_call_handlers": 75801,
+        "h2_dispatch": {
+          "first_poll": {
+            "count": 1184,
+            "max_ns": 82500,
+            "sum_ns": 10322878
+          },
+          "sampled_handlers": 1184,
+          "scheduled_handlers": 75801
+        },
+        "phases": {
+          "handler_entry_to_head_accepted_ns": {
+            "count": 1184,
+            "max_ns": 18667,
+            "sum_ns": 1235583
+          },
+          "head_accepted_to_request_eof_ns": {
+            "count": 1184,
+            "max_ns": 310708,
+            "sum_ns": 176704943
+          },
+          "request_byte_verification_ns": {
+            "count": 1184,
+            "max_ns": 9750,
+            "sum_ns": 730168
+          },
+          "request_eof_to_first_response_data_accepted_ns": {
+            "count": 1184,
+            "max_ns": 45959,
+            "sum_ns": 1933714
+          },
+          "request_eof_to_response_finish_accepted_ns": {
+            "count": 1184,
+            "max_ns": 46542,
+            "sum_ns": 2442842
+          }
+        },
+        "report": "mesh_bench_h2_server_phases",
+        "sample_stride": 64,
+        "sampled_call_handlers": 1184,
+        "sampled_completed_call_handlers": 1184,
+        "send_acceptance_semantics": "local H2 sender acceptance, not wire flush",
+        "transport": "authenticated native HTTP/2"
+      }
+    },
+    {
+      "bytes_per_second": 666599424.0,
+      "client_phases": {
+        "configured_pause_per_operation_ns": 0,
+        "head_upload_finish_total_ns": 13895116504,
+        "reader_pause_actual_total_ns": 0,
+        "reader_pause_oversleep_total_ns": 0,
+        "response_drain_verify_total_ns": 17563133081,
+        "successful_started_in_window": 81380
+      },
+      "connection_context": true,
+      "drain_verified": 8,
+      "elapsed_ns": 4000000000,
+      "in_window_verified": 81372,
+      "isolated": false,
+      "profile": "bulk-down",
+      "repeat": 4,
+      "server_phases": {
+        "admitted_call_handlers": 81380,
+        "completed_call_handlers": 81380,
+        "h2_dispatch": {
+          "first_poll": {
+            "count": 1271,
+            "max_ns": 95667,
+            "sum_ns": 12793423
+          },
+          "sampled_handlers": 1271,
+          "scheduled_handlers": 81380
+        },
+        "phases": {
+          "handler_entry_to_head_accepted_ns": {
+            "count": 1271,
+            "max_ns": 26750,
+            "sum_ns": 1491247
+          },
+          "head_accepted_to_request_eof_ns": {
+            "count": 1271,
+            "max_ns": 368584,
+            "sum_ns": 208221366
+          },
+          "request_byte_verification_ns": {
+            "count": 1271,
+            "max_ns": 10125,
+            "sum_ns": 794061
+          },
+          "request_eof_to_first_response_data_accepted_ns": {
+            "count": 1271,
+            "max_ns": 41083,
+            "sum_ns": 1914259
+          },
+          "request_eof_to_response_finish_accepted_ns": {
+            "count": 1271,
+            "max_ns": 41333,
+            "sum_ns": 2463547
+          }
+        },
+        "report": "mesh_bench_h2_server_phases",
+        "sample_stride": 64,
+        "sampled_call_handlers": 1271,
+        "sampled_completed_call_handlers": 1271,
+        "send_acceptance_semantics": "local H2 sender acceptance, not wire flush",
+        "transport": "authenticated native HTTP/2"
+      }
+    },
+    {
+      "bytes_per_second": 611024896.0,
+      "client_phases": {
+        "configured_pause_per_operation_ns": 0,
+        "head_upload_finish_total_ns": 12036556869,
+        "reader_pause_actual_total_ns": 0,
+        "reader_pause_oversleep_total_ns": 0,
+        "response_drain_verify_total_ns": 15209424036,
+        "successful_started_in_window": 74596
+      },
+      "connection_context": false,
+      "drain_verified": 8,
+      "elapsed_ns": 4000000000,
+      "in_window_verified": 74588,
+      "isolated": true,
+      "profile": "bulk-down",
+      "repeat": 4,
+      "server_phases": {
+        "admitted_call_handlers": 74596,
+        "completed_call_handlers": 74596,
+        "h2_dispatch": {
+          "first_poll": {
+            "count": 1165,
+            "max_ns": 118292,
+            "sum_ns": 11070479
+          },
+          "sampled_handlers": 1165,
+          "scheduled_handlers": 74596
+        },
+        "phases": {
+          "handler_entry_to_head_accepted_ns": {
+            "count": 1165,
+            "max_ns": 47459,
+            "sum_ns": 1557139
+          },
+          "head_accepted_to_request_eof_ns": {
+            "count": 1165,
+            "max_ns": 333917,
+            "sum_ns": 175639448
+          },
+          "request_byte_verification_ns": {
+            "count": 1165,
+            "max_ns": 15750,
+            "sum_ns": 730696
+          },
+          "request_eof_to_first_response_data_accepted_ns": {
+            "count": 1165,
+            "max_ns": 47250,
+            "sum_ns": 1817797
+          },
+          "request_eof_to_response_finish_accepted_ns": {
+            "count": 1165,
+            "max_ns": 47958,
+            "sum_ns": 2327635
+          }
+        },
+        "report": "mesh_bench_h2_server_phases",
+        "sample_stride": 64,
+        "sampled_call_handlers": 1165,
+        "sampled_completed_call_handlers": 1165,
+        "send_acceptance_semantics": "local H2 sender acceptance, not wire flush",
+        "transport": "authenticated native HTTP/2"
+      }
+    },
+    {
+      "bytes_per_second": 613720064.0,
+      "client_phases": {
+        "configured_pause_per_operation_ns": 0,
+        "head_upload_finish_total_ns": 12014738444,
+        "reader_pause_actual_total_ns": 0,
+        "reader_pause_oversleep_total_ns": 0,
+        "response_drain_verify_total_ns": 15229568118,
+        "successful_started_in_window": 74925
+      },
+      "connection_context": true,
+      "drain_verified": 8,
+      "elapsed_ns": 4000000000,
+      "in_window_verified": 74917,
+      "isolated": true,
+      "profile": "bulk-down",
+      "repeat": 4,
+      "server_phases": {
+        "admitted_call_handlers": 74925,
+        "completed_call_handlers": 74925,
+        "h2_dispatch": {
+          "first_poll": {
+            "count": 1170,
+            "max_ns": 88958,
+            "sum_ns": 9836306
+          },
+          "sampled_handlers": 1170,
+          "scheduled_handlers": 74925
+        },
+        "phases": {
+          "handler_entry_to_head_accepted_ns": {
+            "count": 1170,
+            "max_ns": 49459,
+            "sum_ns": 1464396
+          },
+          "head_accepted_to_request_eof_ns": {
+            "count": 1170,
+            "max_ns": 1261708,
+            "sum_ns": 181105136
+          },
+          "request_byte_verification_ns": {
+            "count": 1170,
+            "max_ns": 10166,
+            "sum_ns": 748460
+          },
+          "request_eof_to_first_response_data_accepted_ns": {
+            "count": 1170,
+            "max_ns": 47666,
+            "sum_ns": 1880597
+          },
+          "request_eof_to_response_finish_accepted_ns": {
+            "count": 1170,
+            "max_ns": 47958,
+            "sum_ns": 2294854
+          }
+        },
+        "report": "mesh_bench_h2_server_phases",
+        "sample_stride": 64,
+        "sampled_call_handlers": 1170,
+        "sampled_completed_call_handlers": 1170,
+        "send_acceptance_semantics": "local H2 sender acceptance, not wire flush",
+        "transport": "authenticated native HTTP/2"
+      }
+    },
+    {
+      "bytes_per_second": 645562368.0,
+      "client_phases": {
+        "configured_pause_per_operation_ns": 0,
+        "head_upload_finish_total_ns": 13970210933,
+        "reader_pause_actual_total_ns": 0,
+        "reader_pause_oversleep_total_ns": 0,
+        "response_drain_verify_total_ns": 17471210933,
+        "successful_started_in_window": 78812
+      },
+      "connection_context": false,
+      "drain_verified": 8,
+      "elapsed_ns": 4000000000,
+      "in_window_verified": 78804,
+      "isolated": false,
+      "profile": "bulk-down",
+      "repeat": 4,
+      "server_phases": {
+        "admitted_call_handlers": 78812,
+        "completed_call_handlers": 78812,
+        "h2_dispatch": {
+          "first_poll": {
+            "count": 1231,
+            "max_ns": 116292,
+            "sum_ns": 13429612
+          },
+          "sampled_handlers": 1231,
+          "scheduled_handlers": 78812
+        },
+        "phases": {
+          "handler_entry_to_head_accepted_ns": {
+            "count": 1231,
+            "max_ns": 50292,
+            "sum_ns": 1645129
+          },
+          "head_accepted_to_request_eof_ns": {
+            "count": 1231,
+            "max_ns": 610250,
+            "sum_ns": 203970663
+          },
+          "request_byte_verification_ns": {
+            "count": 1231,
+            "max_ns": 19917,
+            "sum_ns": 810591
+          },
+          "request_eof_to_first_response_data_accepted_ns": {
+            "count": 1231,
+            "max_ns": 38375,
+            "sum_ns": 1948279
+          },
+          "request_eof_to_response_finish_accepted_ns": {
+            "count": 1231,
+            "max_ns": 38750,
+            "sum_ns": 2516033
+          }
+        },
+        "report": "mesh_bench_h2_server_phases",
+        "sample_stride": 64,
+        "sampled_call_handlers": 1231,
+        "sampled_completed_call_handlers": 1231,
+        "send_acceptance_semantics": "local H2 sender acceptance, not wire flush",
+        "transport": "authenticated native HTTP/2"
+      }
+    },
+    {
+      "bytes_per_second": 660316160.0,
+      "client_phases": {
+        "configured_pause_per_operation_ns": 0,
+        "head_upload_finish_total_ns": 13363146487,
+        "reader_pause_actual_total_ns": 0,
+        "reader_pause_oversleep_total_ns": 0,
+        "response_drain_verify_total_ns": 18125919600,
+        "successful_started_in_window": 80613
+      },
+      "connection_context": true,
+      "drain_verified": 8,
+      "elapsed_ns": 4000000000,
+      "in_window_verified": 80605,
+      "isolated": false,
+      "profile": "bulk-up",
+      "repeat": 4,
+      "server_phases": {
+        "admitted_call_handlers": 80613,
+        "completed_call_handlers": 80613,
+        "h2_dispatch": {
+          "first_poll": {
+            "count": 1259,
+            "max_ns": 136083,
+            "sum_ns": 14122973
+          },
+          "sampled_handlers": 1259,
+          "scheduled_handlers": 80613
+        },
+        "phases": {
+          "handler_entry_to_head_accepted_ns": {
+            "count": 1259,
+            "max_ns": 53500,
+            "sum_ns": 1508345
+          },
+          "head_accepted_to_request_eof_ns": {
+            "count": 1259,
+            "max_ns": 412625,
+            "sum_ns": 284745250
+          },
+          "request_byte_verification_ns": {
+            "count": 1259,
+            "max_ns": 75084,
+            "sum_ns": 20704982
+          },
+          "request_eof_to_first_response_data_accepted_ns": {
+            "count": 0,
+            "max_ns": 0,
+            "sum_ns": 0
+          },
+          "request_eof_to_response_finish_accepted_ns": {
+            "count": 1259,
+            "max_ns": 45458,
+            "sum_ns": 1161632
+          }
+        },
+        "report": "mesh_bench_h2_server_phases",
+        "sample_stride": 64,
+        "sampled_call_handlers": 1259,
+        "sampled_completed_call_handlers": 1259,
+        "send_acceptance_semantics": "local H2 sender acceptance, not wire flush",
+        "transport": "authenticated native HTTP/2"
+      }
+    },
+    {
+      "bytes_per_second": 611549184.0,
+      "client_phases": {
+        "configured_pause_per_operation_ns": 0,
+        "head_upload_finish_total_ns": 11840473827,
+        "reader_pause_actual_total_ns": 0,
+        "reader_pause_oversleep_total_ns": 0,
+        "response_drain_verify_total_ns": 15456928878,
+        "successful_started_in_window": 74660
+      },
+      "connection_context": false,
+      "drain_verified": 8,
+      "elapsed_ns": 4000000000,
+      "in_window_verified": 74652,
+      "isolated": true,
+      "profile": "bulk-up",
+      "repeat": 4,
+      "server_phases": {
+        "admitted_call_handlers": 74660,
+        "completed_call_handlers": 74660,
+        "h2_dispatch": {
+          "first_poll": {
+            "count": 1166,
+            "max_ns": 105750,
+            "sum_ns": 13358599
+          },
+          "sampled_handlers": 1166,
+          "scheduled_handlers": 74660
+        },
+        "phases": {
+          "handler_entry_to_head_accepted_ns": {
+            "count": 1166,
+            "max_ns": 33042,
+            "sum_ns": 1427150
+          },
+          "head_accepted_to_request_eof_ns": {
+            "count": 1166,
+            "max_ns": 696958,
+            "sum_ns": 243762711
+          },
+          "request_byte_verification_ns": {
+            "count": 1166,
+            "max_ns": 50626,
+            "sum_ns": 19126305
+          },
+          "request_eof_to_first_response_data_accepted_ns": {
+            "count": 0,
+            "max_ns": 0,
+            "sum_ns": 0
+          },
+          "request_eof_to_response_finish_accepted_ns": {
+            "count": 1166,
+            "max_ns": 35625,
+            "sum_ns": 1117505
+          }
+        },
+        "report": "mesh_bench_h2_server_phases",
+        "sample_stride": 64,
+        "sampled_call_handlers": 1166,
+        "sampled_completed_call_handlers": 1166,
+        "send_acceptance_semantics": "local H2 sender acceptance, not wire flush",
+        "transport": "authenticated native HTTP/2"
+      }
+    },
+    {
+      "bytes_per_second": 613351424.0,
+      "client_phases": {
+        "configured_pause_per_operation_ns": 0,
+        "head_upload_finish_total_ns": 11808845587,
+        "reader_pause_actual_total_ns": 0,
+        "reader_pause_oversleep_total_ns": 0,
+        "response_drain_verify_total_ns": 15479478880,
+        "successful_started_in_window": 74880
+      },
+      "connection_context": true,
+      "drain_verified": 8,
+      "elapsed_ns": 4000000000,
+      "in_window_verified": 74872,
+      "isolated": true,
+      "profile": "bulk-up",
+      "repeat": 4,
+      "server_phases": {
+        "admitted_call_handlers": 74880,
+        "completed_call_handlers": 74880,
+        "h2_dispatch": {
+          "first_poll": {
+            "count": 1170,
+            "max_ns": 103792,
+            "sum_ns": 13109916
+          },
+          "sampled_handlers": 1170,
+          "scheduled_handlers": 74880
+        },
+        "phases": {
+          "handler_entry_to_head_accepted_ns": {
+            "count": 1170,
+            "max_ns": 33875,
+            "sum_ns": 1263927
+          },
+          "head_accepted_to_request_eof_ns": {
+            "count": 1170,
+            "max_ns": 775500,
+            "sum_ns": 243563788
+          },
+          "request_byte_verification_ns": {
+            "count": 1170,
+            "max_ns": 37874,
+            "sum_ns": 19121868
+          },
+          "request_eof_to_first_response_data_accepted_ns": {
+            "count": 0,
+            "max_ns": 0,
+            "sum_ns": 0
+          },
+          "request_eof_to_response_finish_accepted_ns": {
+            "count": 1170,
+            "max_ns": 32834,
+            "sum_ns": 1062790
+          }
+        },
+        "report": "mesh_bench_h2_server_phases",
+        "sample_stride": 64,
+        "sampled_call_handlers": 1170,
+        "sampled_completed_call_handlers": 1170,
+        "send_acceptance_semantics": "local H2 sender acceptance, not wire flush",
+        "transport": "authenticated native HTTP/2"
+      }
+    },
+    {
+      "bytes_per_second": 658710528.0,
+      "client_phases": {
+        "configured_pause_per_operation_ns": 0,
+        "head_upload_finish_total_ns": 13465496415,
+        "reader_pause_actual_total_ns": 0,
+        "reader_pause_oversleep_total_ns": 0,
+        "response_drain_verify_total_ns": 18028741367,
+        "successful_started_in_window": 80417
+      },
+      "connection_context": false,
+      "drain_verified": 8,
+      "elapsed_ns": 4000000000,
+      "in_window_verified": 80409,
+      "isolated": false,
+      "profile": "bulk-up",
+      "repeat": 4,
+      "server_phases": {
+        "admitted_call_handlers": 80417,
+        "completed_call_handlers": 80417,
+        "h2_dispatch": {
+          "first_poll": {
+            "count": 1256,
+            "max_ns": 112500,
+            "sum_ns": 15356873
+          },
+          "sampled_handlers": 1256,
+          "scheduled_handlers": 80417
+        },
+        "phases": {
+          "handler_entry_to_head_accepted_ns": {
+            "count": 1256,
+            "max_ns": 45667,
+            "sum_ns": 1613751
+          },
+          "head_accepted_to_request_eof_ns": {
+            "count": 1256,
+            "max_ns": 831958,
+            "sum_ns": 285184246
+          },
+          "request_byte_verification_ns": {
+            "count": 1256,
+            "max_ns": 45041,
+            "sum_ns": 20561779
+          },
+          "request_eof_to_first_response_data_accepted_ns": {
+            "count": 0,
+            "max_ns": 0,
+            "sum_ns": 0
+          },
+          "request_eof_to_response_finish_accepted_ns": {
+            "count": 1256,
+            "max_ns": 46958,
+            "sum_ns": 1087456
+          }
+        },
+        "report": "mesh_bench_h2_server_phases",
+        "sample_stride": 64,
+        "sampled_call_handlers": 1256,
+        "sampled_completed_call_handlers": 1256,
+        "send_acceptance_semantics": "local H2 sender acceptance, not wire flush",
+        "transport": "authenticated native HTTP/2"
+      }
+    }
+  ]
+}

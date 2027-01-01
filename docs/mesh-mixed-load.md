@@ -815,6 +815,34 @@ does not show a selective isolated-arm penalty. One of eight floors
 passed with the probe off and two with it on. These receipts leave
 the frozen holdout open.
 
+### Share the TCP peer request context
+
+The [context patch](experiments/h2-request-context.patch) applies
+after restoring the [request dispatch probe](experiments/h2-handler-dispatch.patch).
+A TCP connection owns one immutable context for policy, handler, peer pins,
+limits, diagnostics and byte accounting. Each request task clones one
+context handle. Cancellation, queued and active charges, the pending
+request and the admission permit stay with that request.
+
+The [32 matched windows](evidence/mesh-mixed/h2-request-context.json)
+used the same workloads, fixed slot and byte limits, and two runtime
+workers per process. Both releases enabled the same phase and dispatch
+probes. They verified 2,478,234 in-window operations and 256 in drain,
+with 38,711 sampled first polls. Formatting, focused strict Clippy,
+25 socketless example tests, three mutual-TLS and caller-tunnel tests,
+and two native drain and byte-accounting tests passed.
+
+| Profile | First poll in µs, shared and isolated (control → context) | Median rate change, shared / isolated | Median isolated/shared rate, control → context |
+| --- | ---: | ---: | ---: |
+| Bulk upload | 12.54 → 11.35 and 11.35 → 11.05 | +0.23% / +0.21% | 93.41% → 93.91% |
+| Bulk download | 10.65 → 9.83 and 9.21 → 8.56 | +0.97% / +0.33% | 93.14% → 92.43% |
+
+The poll column reports medians of the four per-window means.
+The rate-change column reports medians of the four matched changes.
+Neither release passed a 95% floor in these eight pairs. The change
+is staged for separate ownership qualification, and the isolation
+holdout stays open.
+
 ## Eight-stream holdout
 
 The split pool missed **1 of 32 latency limits** and

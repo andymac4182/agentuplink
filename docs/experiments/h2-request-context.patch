@@ -1,0 +1,230 @@
+diff --git a/crates/tunnel-transport/src/peer/tcp.rs b/crates/tunnel-transport/src/peer/tcp.rs
+index fba0c19817e271e76b990999a08f9bc6ad74d8db..3bd3eb582b4aff037eb6a4add768345325354404 100644
+--- a/crates/tunnel-transport/src/peer/tcp.rs
++++ b/crates/tunnel-transport/src/peer/tcp.rs
+@@ -26,7 +26,7 @@ use std::{
+     str::FromStr,
+     sync::{
+         Arc,
+-        atomic::{AtomicU64, Ordering},
++        atomic::{AtomicU64, AtomicUsize, Ordering},
+     },
+     task::{Context, Poll, ready},
+     time::Duration,
+@@ -36,7 +36,7 @@ use bytes::{Buf, Bytes};
+ use futures_util::{Sink, Stream};
+ use http::{Request, Response, StatusCode};
+ use mesh_transport::admission::{
+-    AdmissionReservation, AdmissionResource, GlobalAdmissionReservation,
++    AdmissionBudget, AdmissionReservation, AdmissionResource, GlobalAdmissionReservation,
+ };
+ use mesh_transport::http2::{self as shared_h2, ClientTls as SharedClientTls, PeerIdentity};
+ use mesh_transport::requests::RequestGuard;
+@@ -1454,7 +1454,18 @@ where
+         limits.silence.map(|silence| (silence, LastLook::default())),
+     );
+     tokio::pin!(vanished);
+-    let connection_bytes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
++    let connection_bytes = Arc::new(AtomicUsize::new(0));
++    let request_context = Arc::new(TcpPeerRequestContext {
++        identity,
++        pin_provider: pin_provider.clone(),
++        policy,
++        handler,
++        diagnostics: diagnostics.clone(),
++        planned: planned.clone(),
++        limits: limits.clone(),
++        connection_bytes,
++        peer_admission,
++    });
+     let stream_cancel = cancel.child_token();
+     let mut streams = JoinSet::new();
+     let mut failure = None;
+@@ -1502,7 +1513,10 @@ where
+                     continue;
+                 };
+                 let queued_work = if matches!(&place, super::server::Place::Wait(..)) {
+-                    match peer_admission.try_reserve(AdmissionResource::QueuedWork, 1) {
++                    match request_context
++                        .peer_admission
++                        .try_reserve(AdmissionResource::QueuedWork, 1)
++                    {
+                         Ok(reservation) => Some(reservation),
+                         Err(error) => {
+                             if let Some(diagnostics) = &diagnostics {
+@@ -1517,7 +1531,10 @@ where
+                     None
+                 };
+                 let stream_admission = if queued_work.is_none() {
+-                    match peer_admission.try_reserve(AdmissionResource::ActiveStreams, 1) {
++                    match request_context
++                        .peer_admission
++                        .try_reserve(AdmissionResource::ActiveStreams, 1)
++                    {
+                         Ok(reservation) => Some(reservation),
+                         Err(error) => {
+                             if let Some(diagnostics) = &diagnostics {
+@@ -1540,12 +1557,8 @@ where
+                         .map(|dispatch| (Arc::clone(dispatch), scheduled_at))
+                 });
+                 let serve = {
+-                    let (identity, pin_provider) = (identity.clone(), pin_provider.clone());
+-                    let (policy, handler) = (policy.clone(), handler.clone());
+-                    let (diagnostics, planned) = (diagnostics.clone(), planned.clone());
+-                    let (cancel, limits) = (stream_cancel.child_token(), limits.clone());
+-                    let connection_bytes = connection_bytes.clone();
+-                    let peer_admission = peer_admission.clone();
++                    let request_context = Arc::clone(&request_context);
++                    let cancel = stream_cancel.child_token();
+                     async move {
+                         if let Some((dispatch, scheduled_at)) = dispatch_sample {
+                             dispatch.record_first_poll(scheduled_at);
+@@ -1553,7 +1566,7 @@ where
+                         let mut pending = pending;
+                         let gone = std::future::poll_fn(|context| pending.poll_reset(context));
+                         let Some(permit) = place.take(&cancel, gone).await else {
+-                            if let Some(diagnostics) = &diagnostics {
++                            if let Some(diagnostics) = &request_context.diagnostics {
+                                 diagnostics.requests.record_refused();
+                             }
+                             pending.refuse_capacity();
+@@ -1562,12 +1575,13 @@ where
+                         drop(queued_work);
+                         let stream_admission = match stream_admission {
+                             Some(reservation) => reservation,
+-                            None => match peer_admission
++                            None => match request_context
++                                .peer_admission
+                                 .try_reserve(AdmissionResource::ActiveStreams, 1)
+                             {
+                                 Ok(reservation) => reservation,
+                                 Err(error) => {
+-                                    if let Some(diagnostics) = &diagnostics {
++                                    if let Some(diagnostics) = &request_context.diagnostics {
+                                         diagnostics.requests.record_refused();
+                                     }
+                                     tracing::debug!(%error, "refused TCP peer stream after queued admission");
+@@ -1578,15 +1592,8 @@ where
+                         };
+                         serve_pending_stream(
+                             pending,
+-                            identity,
+-                            pin_provider,
+-                            policy,
+-                            handler,
+-                            diagnostics,
++                            &request_context,
+                             cancel,
+-                            planned,
+-                            limits,
+-                            connection_bytes,
+                             stream_admission,
+                             permit,
+                         )
+@@ -1716,22 +1723,25 @@ where
+     failure.map_or(Ok(()), Err)
+ }
+ 
+-/// Admit and run one request, with the checks and the order an HTTP/3 one
+-/// gets.
+-/// Check caller identity policy before exposing an HTTP/2 request body, then
+-/// hand the admitted stream to the product handler.
+-#[allow(clippy::too_many_arguments)]
+-async fn serve_pending_stream<P, H>(
+-    pending: shared_h2::PendingRequest,
++struct TcpPeerRequestContext<P, H> {
+     identity: TlsIdentity,
+     pin_provider: SharedPeerPins,
+     policy: Arc<P>,
+     handler: Arc<H>,
+     diagnostics: Option<Arc<PeerServerConnectionDiagnostics>>,
+-    cancel: CancellationToken,
+     planned: PlannedDrainSignal,
+     limits: PeerTransportLimits,
+-    connection_bytes: Arc<std::sync::atomic::AtomicUsize>,
++    connection_bytes: Arc<AtomicUsize>,
++    peer_admission: AdmissionBudget,
++}
++
++/// Admit and run one request, with the checks and the order an HTTP/3 one
++/// gets. Check caller identity policy before exposing the HTTP/2 request body,
++/// then hand the admitted stream to the product handler.
++async fn serve_pending_stream<P, H>(
++    pending: shared_h2::PendingRequest,
++    context: &TcpPeerRequestContext<P, H>,
++    cancel: CancellationToken,
+     stream_admission: AdmissionReservation,
+     permit: tokio::sync::OwnedSemaphorePermit,
+ ) -> Result<(), PeerTransportError>
+@@ -1739,26 +1749,37 @@ where
+     P: PeerRequestPolicy,
+     H: PeerRequestHandler,
+ {
+-    let mut diagnostics_guard =
+-        RequestGuard::new(diagnostics.as_ref().map(|connection| &connection.requests));
++    let mut diagnostics_guard = RequestGuard::new(
++        context
++            .diagnostics
++            .as_ref()
++            .map(|connection| &connection.requests),
++    );
+     let result = async {
+-        if !pin_provider.snapshot().contains(identity.spki_sha256()) {
++        if !context
++            .pin_provider
++            .snapshot()
++            .contains(context.identity.spki_sha256())
++        {
+             pending.cancel();
+             cancel.cancel();
+             return Err(PeerTransportError::Authentication(
+                 "peer SPKI pin was revoked".to_owned(),
+             ));
+         }
+-        if planned.admission_closed() {
++        if context.planned.admission_closed() {
+             pending.refuse();
+             return Ok(());
+         }
+         diagnostics_guard.mark_active();
+-        if !policy.authorize(&identity, pending.request()) {
++        if !context
++            .policy
++            .authorize(&context.identity, pending.request())
++        {
+             pending.cancel();
+             return Err(PeerTransportError::PolicyRejected);
+         }
+-        if !planned.begin_admission() {
++        if !context.planned.begin_admission() {
+             pending.refuse();
+             return Ok(());
+         }
+@@ -1767,18 +1788,23 @@ where
+         let stream = PeerServerStream::new(
+             ServerTx::H2(send),
+             ServerRx::H2(Some(recv)),
+-            stream_budgets(&limits, connection_bytes, permit, stream_admission),
+-            limits.idle_timeout,
++            stream_budgets(
++                &context.limits,
++                context.connection_bytes.clone(),
++                permit,
++                stream_admission,
++            ),
++            context.limits.idle_timeout,
+         );
+         tokio::select! {
+             biased;
+             () = cancel.cancelled() => Ok(()),
+-            result = handler.handle(identity, request, stream) => result,
++            result = context.handler.handle(context.identity.clone(), request, stream) => result,
+         }
+     }
+     .await;
+     diagnostics_guard.finish(request_outcome(
+-        cancel.is_cancelled() || planned.is_draining(),
++        cancel.is_cancelled() || context.planned.is_draining(),
+         &result,
+     ));
+     result
