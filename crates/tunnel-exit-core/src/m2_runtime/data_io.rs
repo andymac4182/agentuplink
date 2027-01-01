@@ -654,15 +654,15 @@ impl M2Actor {
                     FrameKind::Ack | FrameKind::WindowUpdate => {}
                 }
             }
-        } else {
+        } else if drain_ready {
             // Hand off each ordered payload before dispatch. Dispatch can borrow
             // the actor again, so release the stream borrow between frames.
-            while drain_ready
-                && let Some(ready_frame) = self
-                    .streams
-                    .get_mut(&stream_id)
-                    .and_then(|stream| stream.sequence.take_next_ready(Direction::RelayToConnector))
-            {
+            while let Some(stream) = self.streams.get_mut(&stream_id) {
+                let Some(ready_frame) =
+                    stream.sequence.take_next_ready(Direction::RelayToConnector)
+                else {
+                    break;
+                };
                 let kind = ready_frame.kind;
                 // A gap-closing DATA frame can also deliver an earlier terminal.
                 if matches!(kind, FrameKind::Fin | FrameKind::Reset) {
@@ -680,7 +680,6 @@ impl M2Actor {
                 // waiting for an output slot. Keep the byte stream and FIN
                 // in order, including frames promoted across a receive gap.
                 if matches!(kind, FrameKind::Data | FrameKind::Fin)
-                    && let Some(stream) = self.streams.get_mut(&stream_id)
                     && stream.is_echo()
                     // A cancelled grant can remember confirmation, but
                     // its adapter will never drain another input slot.
