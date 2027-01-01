@@ -4157,6 +4157,62 @@ python3 -IB scripts/compare_auth_resources.py paired.csv base candidate \
   --pairs 4 --workers 1 --case 32 16384 512 --case 64 1024 512
 ```
 
+### Fresh clean-baseline comparison after Redis consolidation
+
+The [16 paired release trials](post-redis-clean-baseline-samples.csv)
+compare clean `1b1c6975b` with `76865805e`, which includes compact
+TLS receive buffers and Redis consolidation. Both arms use the
+same MCP fixture and one worker per server. Four alternating pairs
+at each workload verified 393,216 exchanges. The physical macOS
+arm64 [host record](post-redis-clean-baseline-host.txt) includes the
+counter preflight, source revisions and executable digests. The
+reported one-minute load moved from 5.20 to 4.21 during the
+two-CPU reservation.
+
+| Workload | Metric | Clean | Candidate | Reduction | Further cut for 5× |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 32 × 16 KiB | Retired instructions per exchange | 763,129 | 653,735 | 1.17× | 76.65% |
+| 32 × 16 KiB | Kernel switches per exchange | 1.562 | 1.069 | 1.46× | 70.77% |
+| 32 × 16 KiB | Open heap KiB | 5,892.0 | 2,225.2 | 2.65× | 47.04% |
+| 32 × 16 KiB | Touched stack KiB | 544 | 240 | 2.27× | 54.67% |
+| 64 × 1 KiB | Retired instructions per exchange | 211,386 | 177,786 | 1.19× | 76.22% |
+| 64 × 1 KiB | Kernel switches per exchange | 1.169 | 1.084 | 1.08× | 78.42% |
+| 64 × 1 KiB | Open heap KiB | 5,993.8 | 2,742.1 | 2.19× | 56.28% |
+| 64 × 1 KiB | Touched stack KiB | 544 | 240 | 2.27× | 54.67% |
+
+Seven metric rows were lower in every pair. Small-message switches
+were lower in three of four. The checker passed zero of eight
+fivefold criteria. Large-message median throughput rose from 2,260
+to 13,739 verified exchanges/s and p99 fell from 80.52 to 3.03 ms.
+Small-message throughput moved from 23,314 to 23,591 exchanges/s
+and p99 from 3.83 to 3.20 ms.
+
+The post-consolidation median heap before consumer streams open was
+about 1,409 KiB in both workloads. It exceeds the open heap limits of
+1,178.4 and 1,198.8 KiB, respectively. Reducing per-stream allocations
+alone cannot meet the open heap target.
+
+An instrumented follow-up reused the same candidate binaries and
+verified a further 1,536 exchanges in separate 16-round fixtures.
+Take ready and open snapshots with `MallocStackLogging=1` on the
+servers and `malloc_history PID -forkCorpse -noContent -allBySize`.
+Use one worker per server and the authenticated profiler's
+`--stack-details` flag. At 64 × 1 KiB, the relay's largest growing
+allocation sites were the WebSocket upgrade task (192 KiB), the
+Redis shared driver's poll (181 KiB net), server-side rustls
+deframer (114 KiB) and the HTTP/1 upgradeable connection (96 KiB).
+Four zeroed allocations from one shared driver poll site accounted
+for 192 KiB of its open live heap and were absent at ready and at
+32 × 16 KiB. The site's growth is consistent with the driver
+promoting its reusable read scratch on four connections. The
+instrumented fixtures are excluded from the paired measurements.
+
+Run the existing [fivefold checker](#checking-the-fivefold-goal)
+on the saved CSV. Check whether reclaiming promoted read scratch
+after the driver drains preserves RESP framing, pipelined replies
+and burst performance. Compare it with the same post-consolidation
+revision before considering a default change.
+
 ### Checking the fivefold goal
 
 Before building or reserving a runner for the full comparison, verify
