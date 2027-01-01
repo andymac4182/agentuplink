@@ -1,0 +1,25 @@
+Fri Jan  1 03:27:16 UTC 2027
+arm64
+27.0
+13:27  up 57 days, 22:19, 1 user, load averages: 2.72 3.68 4.04
+OpenSSL 3.6.4 25 Aug 2026 (Library: OpenSSL 3.6.4 25 Aug 2026)
+Redis server v=8.10.3 sha=00000000:1 malloc=libc bits=64 build=8322dd68b29d6d09
+Fri Jan  1 03:31:33 UTC 2027
+13:31  up 57 days, 22:23, 1 user, load averages: 4.42 3.57 3.84
+
+Counter preflight
+{"instructions": 228034231, "mach_calls": 0, "switches": 2, "threads": 1, "unix_calls": 2}
+
+Clean source 1b1c6975bbc033f16440bd6552bf8f170c7e2607
+Candidate source 2e0aef37da7ee74adb7cbe999849a42c696078b5
+One Tokio worker per server. Two-CPU MBX reservation.
+
+Baseline SHA256
+1bf35151c299b8f39f9734485a08a750b64aa283c725ec5674f1f5e44723dd81 tunnel-exit-node
+fd4c3ee2704121ccb900972907389f2bf13e5680bec2f71733308e5a6421d81e tunnel-mcp-fixture
+0f4bb8a592b6d0c205f12dfb93ba822e8af0ec8d703f52810f0bf9bc5fc801e7 tunnel-relay
+
+Candidate SHA256
+9ed68528a188c67f1ed0ef6a0d8497b2ffb8e3633e9b817f3927c1524f332098 tunnel-exit-node
+fd4c3ee2704121ccb900972907389f2bf13e5680bec2f71733308e5a6421d81e tunnel-mcp-fixture
+9209b92f0f969329404117dc6b990e02ce4ec7825024e881cd3f666553971693 tunnel-relay

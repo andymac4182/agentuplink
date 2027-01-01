@@ -4283,8 +4283,39 @@ accelerated rotation and fault cases, then three actual 300-second
 rotations with 114,865 verified records and zero replay. The
 Docker container and image inventories matched before and after
 the live suite. The measured driver change is integrated as
-`c4c1f5a55b`. A fresh clean-baseline measurement of the integrated
-release remains open.
+`c4c1f5a55b`.
+
+### Published scratch reclamation versus clean baseline
+
+The [16 physical Mac release trials](redis-scratch-clean-baseline-samples.csv)
+compare clean `1b1c6975b` with the published `2e0aef37d` release.
+Both arms use the same MCP fixture, one worker per server, and
+four alternating pairs of 512 rounds per workload. The
+[host record](redis-scratch-clean-baseline-host.txt) contains the
+counter preflight, source revisions and executable digests. The
+one-minute load moved from 2.72 to 4.42 during the two-CPU
+reservation. All 393,216 exchanges were verified.
+
+| Workload | Metric | Clean | Published | Reduction | Further cut for 5× |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 32 × 16 KiB | Retired instructions per exchange | 772,471 | 643,671 | 1.20× | 76.00% |
+| 32 × 16 KiB | Kernel switches per exchange | 1.685 | 0.761 | 2.21× | 55.72% |
+| 32 × 16 KiB | Open heap KiB | 5,886.8 | 2,095.5 | 2.81× | 43.81% |
+| 32 × 16 KiB | Touched stack KiB | 544 | 240 | 2.27× | 54.67% |
+| 64 × 1 KiB | Retired instructions per exchange | 213,078 | 179,386 | 1.19× | 76.24% |
+| 64 × 1 KiB | Kernel switches per exchange | 1.159 | 0.976 | 1.19× | 76.26% |
+| 64 × 1 KiB | Open heap KiB | 5,988.1 | 2,617.4 | 2.29× | 54.24% |
+| 64 × 1 KiB | Touched stack KiB | 544 | 240 | 2.27× | 54.67% |
+
+The published release was lower in all four pairs for each metric.
+The fivefold checker passed zero of eight criteria. Ready heap
+fell from about 2,027 KiB to 1,410 KiB in both workloads and still
+exceeds the open-heap targets of about 1,177 and 1,198 KiB. At
+32 streams, median throughput rose from 2,261 to 17,291 verified
+exchanges/s and p99 fell from 80.92 to 2.03 ms. At 64 streams,
+throughput rose from 25,755 to 28,359 exchanges/s and p99 moved
+from 2.13 to 2.12 ms. The [separate relay-only comparison](#release-promoted-redis-scratch-at-a-drained-pipeline)
+isolates the scratch change from the earlier production changes.
 
 ### Checking the fivefold goal
 
