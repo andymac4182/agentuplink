@@ -4740,6 +4740,35 @@ the exit through MBX with
 Use the published relay and MCP fixture for both arms of the
 paired resource runner.
 
+### Published control queue during warm-up
+
+Both attempts to compare the bounded exit TLS reuse candidate
+stopped at the published 32-stream control. After eight verified
+warm-up rounds and the 450 ms wait, the relay reported 32 streams,
+one device session, two device sockets, 1,383 queued bytes and
+zero replay bytes. The failed phases are recorded in the
+[comparison receipt](https://github.com/andymac4182/agentuplink/commit/eaea78871).
+
+A [warm-up diagnostic](experiments/auth-warmup-queues.py) repeats
+those eight rounds with the pinned `2e0aef37d` executables and the
+existing ready memory snapshot. It records the first open-stream
+gauge sample. If the queue is nonempty it takes further samples
+for up to two seconds, and optionally asks the same-user relay
+status socket for the per-session budget and channel depths.
+The diagnostic stops at the warm-up boundary. The matched
+resource runner still requires a settled queue.
+
+All [12 warm-ups](auth-warmup-queue-samples.jsonl) verified 3,072
+authenticated exchanges. Each first sample recorded zero queued
+and replay bytes. The run used the local status option with
+low-priority builds active. The intermittent baseline condition
+remains open.
+
+```sh
+TOKIO_WORKER_THREADS=1 python3 -IB docs/experiments/auth-warmup-queues.py \
+  scripts/auth_resource_profile.py PINNED_BINARIES --local-status --trials 12
+```
+
 ### Checking the fivefold goal
 
 Before building or reserving a runner for the full comparison, verify

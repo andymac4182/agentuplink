@@ -1,0 +1,12 @@
+{"trial": 1, "warmup_exchanges": 256, "gauges": [{"elapsed_ms": 0.91, "streams": 32.0, "device_sessions": 1.0, "device_sockets": 2.0, "queue_bytes": 0.0, "replay_bytes": 0.0}]}
+{"trial": 2, "warmup_exchanges": 256, "gauges": [{"elapsed_ms": 0.79, "streams": 32.0, "device_sessions": 1.0, "device_sockets": 2.0, "queue_bytes": 0.0, "replay_bytes": 0.0}]}
+{"trial": 3, "warmup_exchanges": 256, "gauges": [{"elapsed_ms": 0.85, "streams": 32.0, "device_sessions": 1.0, "device_sockets": 2.0, "queue_bytes": 0.0, "replay_bytes": 0.0}]}
+{"trial": 4, "warmup_exchanges": 256, "gauges": [{"elapsed_ms": 0.81, "streams": 32.0, "device_sessions": 1.0, "device_sockets": 2.0, "queue_bytes": 0.0, "replay_bytes": 0.0}]}
+{"trial": 5, "warmup_exchanges": 256, "gauges": [{"elapsed_ms": 0.79, "streams": 32.0, "device_sessions": 1.0, "device_sockets": 2.0, "queue_bytes": 0.0, "replay_bytes": 0.0}]}
+{"trial": 6, "warmup_exchanges": 256, "gauges": [{"elapsed_ms": 0.69, "streams": 32.0, "device_sessions": 1.0, "device_sockets": 2.0, "queue_bytes": 0.0, "replay_bytes": 0.0}]}
+{"trial": 7, "warmup_exchanges": 256, "gauges": [{"elapsed_ms": 0.81, "streams": 32.0, "device_sessions": 1.0, "device_sockets": 2.0, "queue_bytes": 0.0, "replay_bytes": 0.0}]}
+{"trial": 8, "warmup_exchanges": 256, "gauges": [{"elapsed_ms": 0.83, "streams": 32.0, "device_sessions": 1.0, "device_sockets": 2.0, "queue_bytes": 0.0, "replay_bytes": 0.0}]}
+{"trial": 9, "warmup_exchanges": 256, "gauges": [{"elapsed_ms": 0.83, "streams": 32.0, "device_sessions": 1.0, "device_sockets": 2.0, "queue_bytes": 0.0, "replay_bytes": 0.0}]}
+{"trial": 10, "warmup_exchanges": 256, "gauges": [{"elapsed_ms": 0.89, "streams": 32.0, "device_sessions": 1.0, "device_sockets": 2.0, "queue_bytes": 0.0, "replay_bytes": 0.0}]}
+{"trial": 11, "warmup_exchanges": 256, "gauges": [{"elapsed_ms": 0.87, "streams": 32.0, "device_sessions": 1.0, "device_sockets": 2.0, "queue_bytes": 0.0, "replay_bytes": 0.0}]}
+{"trial": 12, "warmup_exchanges": 256, "gauges": [{"elapsed_ms": 0.74, "streams": 32.0, "device_sessions": 1.0, "device_sockets": 2.0, "queue_bytes": 0.0, "replay_bytes": 0.0}]}
