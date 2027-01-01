@@ -282,6 +282,31 @@ class Sources(unittest.TestCase):
             with self.assertRaises(ValueError):
                 resolve(git + registry)
 
+    def test_tls_patch_follows_only_the_pinned_http2_candidate(self):
+        seed = {
+            "root": {}, "patches": {}, "packages": {"mesh-transport": {}},
+            "lock": b'[[package]]\nname="rustls"\nversion="0.23.49"\n',
+        }
+        select = GATE["gateway_snapshot"]
+        self.assertIs(select(seed, "http2"), seed)
+        seed["root"] = {"patch": {"crates-io": {"rustls": {"path": "vendor/rustls"}}}}
+        self.assertIs(select(seed, "cache"), seed)
+        pinned = select(seed, "http2")
+        self.assertEqual(pinned["patches"]["rustls"]["version"], "0.23.49")
+        self.assertEqual(seed["patches"], {})
+        with TemporaryDirectory() as work:
+            root = Path(work) / "consumer"
+            template = GATE["ROOT"] / "tests" / "mesh-gateway-http2"
+            GATE["materialize"](template, root, SOURCE, REVISION, pinned, "http2")
+            manifest = GATE["tomllib"].loads((root / "Cargo.toml").read_text())
+            self.assertEqual(manifest["patch"]["crates-io"]["rustls"], {"git": SOURCE, "rev": REVISION})
+        for lock in (seed["lock"] * 2, seed["lock"] + b'source="registry+example"\n'):
+            with self.assertRaises(ValueError):
+                select({**seed, "lock": lock}, "http2")
+        seed["root"]["patch"]["crates-io"]["rustls"]["path"] = "elsewhere"
+        with self.assertRaises(ValueError):
+            select(seed, "http2")
+
     def test_renamed_cache_dependencies_keep_source_imports(self):
         packages = GATE["GIT_PACKAGES"]["cache"]
         snapshot = {

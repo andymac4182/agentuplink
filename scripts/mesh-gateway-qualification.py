@@ -119,6 +119,21 @@ def prime_git_cache(root, env, source, revision, fixture, snapshot):
                             CARGO_NET_GIT_FETCH_WITH_CLI="true", GIT_ALLOW_PROTOCOL="file"))
 
 
+def gateway_snapshot(snapshot, fixture):
+    # Cargo ignores a dependency workspace's patches. Older releases used
+    # registry TLS, so decide from the pinned candidate, never the checkout.
+    patch = snapshot["root"].get("patch", {}).get("crates-io", {}).get("rustls")
+    if fixture != "http2" or patch is None:
+        return snapshot
+    if patch != {"path": "vendor/rustls"}:
+        raise ValueError("unexpected rustls patch source")
+    versions = [p["version"] for p in tomllib.loads(snapshot["lock"].decode())["package"]
+                if p["name"] == "rustls" and "source" not in p]
+    if len(versions) != 1:
+        raise ValueError("expected one locked vendored rustls version")
+    return {**snapshot, "patches": {**snapshot["patches"], "rustls": {"version": versions[0]}}}
+
+
 def materialize(template, root, source, revision, snapshot, fixture):
     text = (template / "Cargo.toml.in").read_text(encoding="utf-8")
     if "__AGENTUPLINK_GIT__" not in text or "__AGENTUPLINK_REV__" not in text:
@@ -129,6 +144,8 @@ def materialize(template, root, source, revision, snapshot, fixture):
     for alias, package in names.items():
         if alias != package:
             text = text.replace(f'{alias} = {{ git = ', f'{alias} = {{ package = {json.dumps(package)}, git = ')
+    if "rustls" in snapshot.get("patches", {}):
+        text += f'\n[patch.crates-io]\nrustls = {{ git = "{source}", rev = "{revision}" }}\n'
     manifest = tomllib.loads(text)
     if "workspace" not in manifest:
         text += "\n[workspace]\n"
@@ -179,11 +196,11 @@ def locked_sources(lock, root_name, source, revision, snapshot):
     return dict(sorted(resolved.items()))
 
 
-def verify_graph(fixture, tree, metadata, packages, *, aliases=None):
+def verify_graph(fixture, tree, metadata, packages, *, aliases=None, patched_tls=False):
     aliases = aliases or {}
     raw = {line.split()[0] for line in tree.splitlines() if line.strip()}
     names = {aliases.get(name, name) for name in raw}
-    expected = GIT_PACKAGES[fixture]
+    expected = GIT_PACKAGES[fixture] | ({"rustls"} if patched_tls else set())
     if set(packages) != expected or not expected <= names:
         raise ValueError("normal graph and pinned workspace packages must match the fixture")
     forbidden = names & (QUIC | {"redis-transport", "redis"})
@@ -216,7 +233,8 @@ def graph(root, env, fixture, source, revision, snapshot, root_name):
     tree = run(["cargo", "tree", "--offline", "--locked", "--edges", "normal",
                 "--prefix", "none", "--format", "{p}"], root, env)
     aliases = {package: alias for alias, package in package_names(snapshot).items()}
-    names = verify_graph(fixture, tree, document, packages, aliases=aliases)
+    names = verify_graph(fixture, tree, document, packages, aliases=aliases,
+                         patched_tls="rustls" in snapshot["patches"])
     if root_name not in names:
         raise ValueError("the resolved graph lacks the fixture crate")
     # The lock includes a local file URL. Normalise only the already-verified
@@ -394,7 +412,7 @@ def fixture_digest(template):
 
 def qualify(args):
     revision, bundle_digest = identity(args)
-    snapshot = RELEASE["source_snapshot"](args.repository, revision)
+    snapshot = gateway_snapshot(RELEASE["source_snapshot"](args.repository, revision), args.fixture)
     env = {key: val for key, val in os.environ.items() if not key.startswith("GIT_")}
     env.update(CARGO_NET_OFFLINE="true", RUSTUP_TOOLCHAIN=TOOLCHAIN, GIT_ALLOW_PROTOCOL="file")
     for command in ("rustc", "cargo"):
