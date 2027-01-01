@@ -2,7 +2,7 @@
 use std::time::Instant;
 
 #[path = "budget_policy.rs"]
-pub(super) mod budget_policy;
+pub(crate) mod budget_policy;
 
 #[cfg(not(feature = "cpu"))]
 mod heap {
