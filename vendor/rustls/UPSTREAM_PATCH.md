@@ -17,3 +17,14 @@ The changes are in `src/conn.rs` and `src/msgs/deframer/buffers.rs`.
 See the [authenticated resource comparison](../../docs/exit-resource-profile.md#matched-15-kib-release-versus-clean-baseline)
 for the measured trade-off. Recheck small-stream tail latency, larger TLS
 records, and rotation before replacing the patch with a new upstream release.
+
+## Share verified client-side peer chains on resumption
+
+The client connection and its in-memory session entries share the
+immutable verified server certificate chain through an `Arc`. A full
+handshake still verifies the chain before constructing it. Compatible
+resumptions reuse the existing chain. Compatibility still checks the
+original verifier and client credential resolver. The public peer
+certificate slice and the serialized server session format stay the same.
+
+See the [matched release and allocation evidence](../../docs/exit-resource-profile.md#share-the-verified-certificate-chain-across-tls-resumption).
