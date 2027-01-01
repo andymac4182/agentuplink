@@ -1,0 +1,22 @@
+{
+  "base_revision": "b6967e341d4b8d9c5b70108b438c5e9636748235",
+  "completed_at": "2027-01-01T03:02:15Z",
+  "credit_bytes_held_at_freeze": 983280,
+  "diagnostic_revision": "7ac5b51c71ae92d69f7e12c8e4cfa094b2050481",
+  "early_response_stream_terminals": [],
+  "exit_status": 0,
+  "harness_sha256": "d31704a29bd81546724a3b61c3e6b099e32dac4a369075b01c205356c19f9fd7",
+  "peak_device_sockets": 3,
+  "phase_event_counts": {
+    "http_forward_actor_carrier_reset": 2,
+    "http_forward_owner_request_ingress_ended": 2
+  },
+  "phase_event_counts_during_early_response": {},
+  "redis_shutdown_logged": true,
+  "rotations_completed": 9,
+  "schema_version": 1,
+  "scope": "registered-credit",
+  "started_at": "2027-01-01T03:00:33Z",
+  "suite_log_sha256": "b85fde147c0b0fff33220c75e7edb4ed14b0eb965ce90b169e7e446b9acde85a",
+  "tests_passed": 3
+}
