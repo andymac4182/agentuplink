@@ -1,4 +1,58 @@
 {
+  "additional_rotation_replays": [
+    {
+      "completed_at": "2027-01-01T04:43:44Z",
+      "credit_bytes_held_at_freeze": 983280,
+      "early_response_stream_terminals": [],
+      "exit_status": 0,
+      "peak_device_sockets": 3,
+      "phase_event_counts": {
+        "http_forward_actor_carrier_reset": 2,
+        "http_forward_owner_request_ingress_ended": 2
+      },
+      "phase_event_counts_during_early_response": {},
+      "redis_shutdown_logged": true,
+      "rotations_completed": 9,
+      "scope": "rotation",
+      "started_at": "2027-01-01T04:42:34Z",
+      "suite_log_sha256": "9a471ac9c332b70395e13ae938cf59ffda830d8ab0458cbedee93a537af3c0ac"
+    },
+    {
+      "completed_at": "2027-01-01T04:44:53Z",
+      "credit_bytes_held_at_freeze": 983280,
+      "early_response_stream_terminals": [],
+      "exit_status": 0,
+      "peak_device_sockets": 3,
+      "phase_event_counts": {
+        "http_forward_actor_carrier_reset": 2,
+        "http_forward_owner_request_ingress_ended": 2
+      },
+      "phase_event_counts_during_early_response": {},
+      "redis_shutdown_logged": true,
+      "rotations_completed": 9,
+      "scope": "rotation",
+      "started_at": "2027-01-01T04:43:44Z",
+      "suite_log_sha256": "8e5277dff20996ab6b0c07ccf3d55923c4cc0b08900804db957d310b018f11e5"
+    },
+    {
+      "completed_at": "2027-01-01T04:46:03Z",
+      "credit_bytes_held_at_freeze": 983280,
+      "early_response_stream_terminals": [],
+      "exit_status": 0,
+      "peak_device_sockets": 3,
+      "phase_event_counts": {
+        "http_forward_actor_carrier_reset": 2,
+        "http_forward_owner_request_ingress_ended": 2
+      },
+      "phase_event_counts_during_early_response": {},
+      "redis_shutdown_logged": true,
+      "rotations_completed": 9,
+      "scope": "rotation",
+      "started_at": "2027-01-01T04:44:54Z",
+      "suite_log_sha256": "c7c05a9b1e3337455ce3005cedda251ed2875485fd8878b6ea601594dce7b920"
+    }
+  ],
+  "additional_rotation_replays_condition": "untimed while isolated low-priority builds ran on the shared host",
   "base_revision": "b6967e341d4b8d9c5b70108b438c5e9636748235",
   "completed_at": "2027-01-01T03:02:15Z",
   "credit_bytes_held_at_freeze": 983280,
