@@ -5401,6 +5401,37 @@ about 5% on each workload and p99 rose. Small-message instructions fell
 reported elevated load at the counter preflight and lower load at
 completion. This screen leaves the existing write path in production.
 
+### Local consumer upgrade handoff
+
+The [relay patch](experiments/local-upgrade-spawn-handoff.patch) moves
+the upgraded local WebSocket, registration, cleanup guard, and admission
+permits into a stream task. The Axum upgrade callback can return once it
+hands off the socket. The stream task still claims admission, uses the
+original authorization expiry and owns terminal cleanup. The forwarded
+upgrade path is unchanged in the patch. Formatting and all 19 focused
+task-closure tests passed, including closure and expiry with a parked
+consumer write.
+
+The [16 matched release runs](evidence/mesh/local-upgrade-spawn-handoff/paired.csv)
+compare `8eb5d1dd0` with the relay patch. They use the same pinned exit
+and MCP fixture. Four alternating pairs per workload with one worker per
+server verified all 393,216 exchanges with zero warm-up rechecks. The
+[host and binary record](evidence/mesh/local-upgrade-spawn-handoff/pair-host.txt)
+includes the positive process-counter preflight. The
+[checker output](evidence/mesh/local-upgrade-spawn-handoff/summary.txt)
+reports each pair against the qualified certificate control.
+
+| Workload | Instructions/exchange | Switches/exchange | Open heap KiB | Touched stack KiB | Exchanges/s | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 × 16 KiB | 644,111 → 644,048 | 0.728 → 0.758 | 2,027.9 → 2,013.5 | 240 → 240 | 16,950 → 16,928 | 2.091 → 2.064 |
+| 64 × 1 KiB | 179,190 → 179,277 | 0.993 → 0.969 | 2,547.4 → 2,522.0 | 240 → 240 | 28,053 → 28,236 | 2.205 → 2.129 |
+
+Open heap fell in every pair, by 14.4 and 25.4 KiB at the median.
+Median instructions changed by less than 0.1% and touched stack held
+at 240 KiB in every arm. Bulk switches rose in three of four pairs.
+The patch remains experimental pending a decision on that tradeoff
+and live rotation and recovery qualification.
+
 ### Inline binary carrier queue items
 
 The [inline carrier patch](experiments/inline-carrier-binary.patch)
