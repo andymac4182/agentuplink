@@ -5255,8 +5255,17 @@ verified 109,111 records, with matching send and receive counts and no
 replay. Both Docker inventories matched after fixture cleanup. On the
 newer embedded peer-tunnel integration, formatting, strict workspace
 Clippy, 27 focused TLS tests and three HTTP/2 integration tests passed.
-That integration still needs the full workspace and applicable live
-checks before publication of the certificate change.
+
+At `160b3cc27`, Mac formatting, strict workspace Clippy and 7,291
+locked workspace tests passed, with 479 ignored. All 24 hosted jobs
+passed at the same revision, including both M1 platforms, M2 rotation
+and recovery, and the Linux Redis M7 suite.
+[Exact hosted qualification](https://github.com/andymac4182/agentuplink/actions/runs/53137398992).
+
+The certificate change is on `origin/main` at `153c96ff1`. The
+published source and registered test inputs match the qualified
+revision. A fresh release comparison against clean `1b1c6975b`
+will measure this integration's four resource ratios on both workloads.
 
 ### Reuse the local consumer cancellation future
 
