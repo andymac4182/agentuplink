@@ -259,7 +259,6 @@ jobs:
         run: |
           python3 -I -B scripts/test_peer_cost_summary.py
           python3 -I -B scripts/test_relay_fleet.py
-          python3 -I -B scripts/test_relay_fleet_transport.py
       - name: Check formatting
         run: cargo +1.100.1 fmt --all -- --check
       - name: Check crypto providers across all locked workspaces

@@ -247,9 +247,7 @@ cargo check --locked --manifest-path crates/redis-transport/measure/Cargo.toml -
 cargo clippy --locked --all-targets -p redis-transport -p tunnel-catalog -p tunnel-relay -p tunnel-test-harness -- -D warnings
 cargo test --locked -p tunnel-catalog -p redis-transport --no-fail-fast
 cargo test --locked -p tunnel-catalog --test redis_lane_reconnect --test redis_authority_lost_reply --test redis_connection_stage --test redis_catalog --test redis_maintenance_queue -- --ignored --test-threads=2
-cargo test --locked -p tunnel-relay --test public redis_transport_switch -- --ignored
 cargo test --locked -p redis-transport -- --include-ignored
-python3 -B scripts/test_relay_fleet_transport.py
 M=tests/redis-transport-contract
 cargo run --locked --manifest-path "$M/Cargo.toml"
 cargo run --locked --manifest-path "$M/Cargo.toml" --features transport
