@@ -1,6 +1,5 @@
 //! Single-threaded, deterministic probes of the public cache operations.
 
-mod budget_policy;
 #[allow(
     dead_code,
     reason = "The shared probe also supports disjoint windows and batch limits"
@@ -8,7 +7,7 @@ mod budget_policy;
 mod meter;
 mod workloads;
 
-use meter::{CPU, Limit, Report, Start};
+use meter::{CPU, Limit, Report, Start, budget_policy};
 use std::{collections::BTreeMap, env, fs, hint::black_box, process::ExitCode};
 
 const WARM: usize = 256;

@@ -737,6 +737,13 @@ SECRET_ALLOWLIST: tuple[Allow, ...] = (
         blob_digest="aa4d6c92a00459055beb16885032dafec150512a609959e36552b7324cdab46a",
         reason="Synthetic loopback URLs used in the mocked Redis cluster driver and build redaction tests.",
     ),
+    Allow(
+        pattern_name="url-inline-password",
+        digest="953f957c46eb27763ce39b9c3c2ec1412759ae45a2c49a8b067a1d58a66869ab",
+        path_regex=r"^crates/tunnel-relay/tests/m7_startup\.rs$",
+        blob_digest="05cea2a759465f8b5f69c0bccfb0458c5fdb46c88eddaba6c4d8c3a77e8e3505",
+        reason="Rust format placeholder {DIAGNOSTIC_SECRET} in loopback startup redaction tests.",
+    ),
 )
 
 
