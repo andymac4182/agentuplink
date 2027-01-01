@@ -19,6 +19,8 @@ def main():
     parser.add_argument("repo", type=Path)
     parser.add_argument("binaries", type=Path)
     parser.add_argument("candidate", type=Path)
+    parser.add_argument("--factorial", action="store_true",
+                        help="run each workload-order and arm-order combination twice")
     args = parser.parse_args()
     helper = "AGENTUPLINK_PROFILE_TLS_HELPER"
     if any(name in os.environ for name in (IDLE, BUSY, EXIT_IDLE, EXIT_BUSY, helper)):
@@ -28,9 +30,13 @@ def main():
 
     writer = None
     arms = (("default", {}), ("split", {**SPLIT_LIMITS, helper: "1"}))
-    orders = (arms, arms[::-1], arms, arms[::-1])
-    for block, order in enumerate(orders, 1):
-        workloads = CASES if block % 2 else CASES[::-1]
+    directions = ((1, 1), (-1, -1), (1, 1), (-1, -1))
+    if args.factorial:
+        first_half = ((1, 1), (-1, -1), (1, -1), (-1, 1))
+        directions = first_half + first_half[::-1]
+    for block, (case_direction, arm_direction) in enumerate(directions, 1):
+        workloads = CASES[::case_direction]
+        order = arms[::arm_direction]
         for streams, size in workloads:
             for label, settings in order:
                 binaries = args.binaries if label == "default" else args.candidate

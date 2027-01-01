@@ -7020,3 +7020,32 @@ each with the repository and both pinned binary directories. Use the
 [Stack summarizer](experiments/summarize-combined-stack.py)
 [Host and binary pins](evidence/mesh/combined-resource-experiment/host.txt)
 [Standard-tool preflight](evidence/mesh/combined-resource-experiment/memory-preflight.txt)
+
+#### Repeat the combined counter comparison in all run orders
+
+The [balanced rerun](evidence/mesh/combined-resource-experiment/balanced-counters.csv)
+used the same binary pins and settings as the first screen. It ran
+each of the four workload-order and arm-order combinations twice.
+All 32 arms verified 786,432 exchanges with zero warm-up rechecks.
+Use `--factorial` on the same counter driver and
+`--composition --factorial` on the event-capacity summarizer.
+
+| Workload | Instructions/exchange | Switches/exchange | Exchanges/s | p99 ms |
+| --- | ---: | ---: | ---: | ---: |
+| 32 × 16 KiB | 643,711 → 644,497 | 0.7580 → 0.7796 | 16,806 → 17,194 | 2.079 → 2.038 |
+| 64 × 1 KiB | 178,094 → 179,900 | 0.9650 → 0.9507 | 28,848 → 28,980 | 2.206 → 2.131 |
+
+The first screen’s increase in median small-workload p99 did not
+recur. In the order cell where the 64-stream workload ran first
+and the candidate followed its control, the two paired p99 changes
+were +0.227 and −0.173 ms. Small-workload instructions increased
+in all eight pairs. Bulk median switches increased 2.85% and
+small-workload median switches decreased 1.48%. The separate
+non-corpse probes of the standard memory tools also timed out on
+an owned disposable child. No new official score was obtained.
+
+[Summary](evidence/mesh/combined-resource-experiment/balanced-summary.csv)
+[Order summary](evidence/mesh/combined-resource-experiment/balanced-order-summary.csv)
+[Order summarizer](experiments/summarize-balanced-order.py)
+[Host and binary pins](evidence/mesh/combined-resource-experiment/balanced-host.txt)
+[Non-corpse preflight](evidence/mesh/combined-resource-experiment/non-corpse-preflight.txt)
