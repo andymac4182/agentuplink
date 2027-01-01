@@ -6333,8 +6333,23 @@ These are local stack reservations in named functions, including
 their saved registers. They do not establish the persistent stack
 pages touched by each process. The release build and workspace
 formatting passed. The [pin record](evidence/mesh/startup-future-allocation/pins.txt)
-identifies both releases. The page observations remain pending.
+identifies both releases.
 
 Apply the patch to detached `fb2fc37fb`, build the relay and exit
 through MBX, and run
 `python3 -IB docs/experiments/startup-future-prologues.py PINNED_CONTROL PINNED_CANDIDATE`.
+
+The [six phase fixtures](evidence/mesh/startup-future-allocation/region-phases.jsonl)
+verified 6,144 exchanges. They used the same independently labeled
+Darwin region method as the transient helper diagnostic. The regions
+were identical between arms at every recorded phase. The relay
+measured 144 KiB at listening and 176 KiB through verified TLS,
+authenticated readiness and traffic. The exit measured 64 KiB at
+readiness and with streams open. The [six socketless config-barrier
+observations](evidence/mesh/startup-future-allocation/preconfig-regions.jsonl)
+also matched at 64 KiB. The compiler eliminated the large constructor
+frames. The observed stack-page totals stayed at the same levels.
+
+The [phase runner](experiments/startup-future-region-phases.py)
+reproduces the independent observations using the two pinned binary
+directories. These observations are unscored.
