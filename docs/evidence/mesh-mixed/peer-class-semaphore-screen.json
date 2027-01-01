@@ -1,0 +1,375 @@
+{
+  "completed_at": "2027-01-01T04:25:27Z",
+  "frozen_workload": {
+    "baseline_revision": "fa0f8c03937096ad8698bea709f6f173fcec6218",
+    "binary_sha256": {
+      "baseline": "d9808295f6441b1a079935a18ca403089cb79cc9722ab7fb25ae823e875e620a",
+      "candidate": "d9808295f6441b1a079935a18ca403089cb79cc9722ab7fb25ae823e875e620a"
+    },
+    "buffer_ms": null,
+    "bulk_bytes": 32768,
+    "bulk_k": 8,
+    "bulk_slots": 7,
+    "call_c": 1,
+    "call_in": 256,
+    "call_out": 1024,
+    "candidate_revision": "fa0f8c03937096ad8698bea709f6f173fcec6218",
+    "conn_window": 8388608,
+    "duration_s": 4,
+    "host": {
+      "arch": "arm64",
+      "cpus": 10,
+      "release": "27.0.0",
+      "system": "Darwin"
+    },
+    "link": "loopback",
+    "min_samples": 100,
+    "modes": [
+      "h2",
+      "h3"
+    ],
+    "mtu": null,
+    "pause_ms": 25,
+    "peer_measure": true,
+    "pin": false,
+    "profiles": [
+      "rpc-only",
+      "bulk-up",
+      "bulk-down",
+      "bulk-down-paused",
+      "mixed-up",
+      "mixed-down",
+      "mixed-down-paused"
+    ],
+    "queue_slots": 64,
+    "rate_mbit": null,
+    "rounds": 4,
+    "rpc_slots": 1,
+    "seed": 741,
+    "streams": 8,
+    "toolchain": "rustc-1.100.1",
+    "warm_ms": 0,
+    "workers": 2
+  },
+  "new_binary_revision": "fa0f8c03937096ad8698bea709f6f173fcec6218",
+  "new_binary_sha256": "d9808295f6441b1a079935a18ca403089cb79cc9722ab7fb25ae823e875e620a",
+  "patch_base": "6d5fdd80d4dffd80819e1e1d7d55cf28ccb49a79",
+  "patch_sha256": "ef8bc323d6ac0e2697e66e133ba2d5ab5f1226cc7d07db85355357f25a97783d",
+  "prior_binary_revision": "6d5fdd80d4dffd80819e1e1d7d55cf28ccb49a79",
+  "prior_binary_sha256": "0422a98241c0abb08c2ede88e3954cd8585cd39830febedcc22196cf8655fe79",
+  "purpose": "same caps with the prior and new slot backend, not the full frozen gate",
+  "schema_version": 1,
+  "screen_profiles": [
+    "h2/bulk-up",
+    "h2/bulk-down",
+    "h3/rpc-only"
+  ],
+  "screen_rounds_per_profile": 3,
+  "started_at": "2027-01-01T04:23:35Z",
+  "tests_passed": 20,
+  "trial_log_sha256": "f385a98b47699a2f25fad21e27ab3b44ed49facd80492410ceb274f80975ef8d",
+  "trios": [
+    {
+      "arms": {
+        "permit_isolated": {
+          "active_streams_peak": 7,
+          "bulk_bytes_per_second": 611565568.0,
+          "queued_work_peak": 8,
+          "retained_body_peak_bytes": 229376,
+          "rpc_p99_ms": null
+        },
+        "prior_isolated": {
+          "active_streams_peak": 7,
+          "bulk_bytes_per_second": 605880320.0,
+          "queued_work_peak": 8,
+          "retained_body_peak_bytes": 200208,
+          "rpc_p99_ms": null
+        },
+        "shared": {
+          "active_streams_peak": 8,
+          "bulk_bytes_per_second": 662937600.0,
+          "queued_work_peak": 2,
+          "retained_body_peak_bytes": 232976,
+          "rpc_p99_ms": null
+        }
+      },
+      "mode": "h2",
+      "order": [
+        "shared",
+        "prior_isolated",
+        "permit_isolated"
+      ],
+      "profile": "bulk-up",
+      "repeat": 1
+    },
+    {
+      "arms": {
+        "permit_isolated": {
+          "active_streams_peak": 7,
+          "bulk_bytes_per_second": 618463232.0,
+          "queued_work_peak": 8,
+          "retained_body_peak_bytes": 71536,
+          "rpc_p99_ms": null
+        },
+        "prior_isolated": {
+          "active_streams_peak": 7,
+          "bulk_bytes_per_second": 610025472.0,
+          "queued_work_peak": 8,
+          "retained_body_peak_bytes": 71536,
+          "rpc_p99_ms": null
+        },
+        "shared": {
+          "active_streams_peak": 8,
+          "bulk_bytes_per_second": 657375232.0,
+          "queued_work_peak": 2,
+          "retained_body_peak_bytes": 72736,
+          "rpc_p99_ms": null
+        }
+      },
+      "mode": "h2",
+      "order": [
+        "shared",
+        "prior_isolated",
+        "permit_isolated"
+      ],
+      "profile": "bulk-down",
+      "repeat": 1
+    },
+    {
+      "arms": {
+        "permit_isolated": {
+          "active_streams_peak": 1,
+          "bulk_bytes_per_second": null,
+          "queued_work_peak": 1,
+          "retained_body_peak_bytes": 1200,
+          "rpc_p99_ms": 0.157833
+        },
+        "prior_isolated": {
+          "active_streams_peak": 1,
+          "bulk_bytes_per_second": null,
+          "queued_work_peak": 1,
+          "retained_body_peak_bytes": 1200,
+          "rpc_p99_ms": 0.171125
+        },
+        "shared": {
+          "active_streams_peak": 1,
+          "bulk_bytes_per_second": null,
+          "queued_work_peak": 1,
+          "retained_body_peak_bytes": 1200,
+          "rpc_p99_ms": 0.1645
+        }
+      },
+      "mode": "h3",
+      "order": [
+        "shared",
+        "prior_isolated",
+        "permit_isolated"
+      ],
+      "profile": "rpc-only",
+      "repeat": 1
+    },
+    {
+      "arms": {
+        "permit_isolated": {
+          "active_streams_peak": 7,
+          "bulk_bytes_per_second": 615751680.0,
+          "queued_work_peak": 8,
+          "retained_body_peak_bytes": 229376,
+          "rpc_p99_ms": null
+        },
+        "prior_isolated": {
+          "active_streams_peak": 7,
+          "bulk_bytes_per_second": 609566720.0,
+          "queued_work_peak": 8,
+          "retained_body_peak_bytes": 229376,
+          "rpc_p99_ms": null
+        },
+        "shared": {
+          "active_streams_peak": 8,
+          "bulk_bytes_per_second": 658759680.0,
+          "queued_work_peak": 2,
+          "retained_body_peak_bytes": 231776,
+          "rpc_p99_ms": null
+        }
+      },
+      "mode": "h2",
+      "order": [
+        "prior_isolated",
+        "permit_isolated",
+        "shared"
+      ],
+      "profile": "bulk-up",
+      "repeat": 2
+    },
+    {
+      "arms": {
+        "permit_isolated": {
+          "active_streams_peak": 7,
+          "bulk_bytes_per_second": 619732992.0,
+          "queued_work_peak": 7,
+          "retained_body_peak_bytes": 71536,
+          "rpc_p99_ms": null
+        },
+        "prior_isolated": {
+          "active_streams_peak": 7,
+          "bulk_bytes_per_second": 615055360.0,
+          "queued_work_peak": 8,
+          "retained_body_peak_bytes": 71536,
+          "rpc_p99_ms": null
+        },
+        "shared": {
+          "active_streams_peak": 8,
+          "bulk_bytes_per_second": 662159360.0,
+          "queued_work_peak": 2,
+          "retained_body_peak_bytes": 72736,
+          "rpc_p99_ms": null
+        }
+      },
+      "mode": "h2",
+      "order": [
+        "prior_isolated",
+        "permit_isolated",
+        "shared"
+      ],
+      "profile": "bulk-down",
+      "repeat": 2
+    },
+    {
+      "arms": {
+        "permit_isolated": {
+          "active_streams_peak": 1,
+          "bulk_bytes_per_second": null,
+          "queued_work_peak": 1,
+          "retained_body_peak_bytes": 1200,
+          "rpc_p99_ms": 0.199625
+        },
+        "prior_isolated": {
+          "active_streams_peak": 1,
+          "bulk_bytes_per_second": null,
+          "queued_work_peak": 1,
+          "retained_body_peak_bytes": 1200,
+          "rpc_p99_ms": 0.188375
+        },
+        "shared": {
+          "active_streams_peak": 1,
+          "bulk_bytes_per_second": null,
+          "queued_work_peak": 1,
+          "retained_body_peak_bytes": 1200,
+          "rpc_p99_ms": 0.15425
+        }
+      },
+      "mode": "h3",
+      "order": [
+        "prior_isolated",
+        "permit_isolated",
+        "shared"
+      ],
+      "profile": "rpc-only",
+      "repeat": 2
+    },
+    {
+      "arms": {
+        "permit_isolated": {
+          "active_streams_peak": 7,
+          "bulk_bytes_per_second": 618037248.0,
+          "queued_work_peak": 8,
+          "retained_body_peak_bytes": 229376,
+          "rpc_p99_ms": null
+        },
+        "prior_isolated": {
+          "active_streams_peak": 7,
+          "bulk_bytes_per_second": 614203392.0,
+          "queued_work_peak": 8,
+          "retained_body_peak_bytes": 229376,
+          "rpc_p99_ms": null
+        },
+        "shared": {
+          "active_streams_peak": 8,
+          "bulk_bytes_per_second": 658227200.0,
+          "queued_work_peak": 2,
+          "retained_body_peak_bytes": 262144,
+          "rpc_p99_ms": null
+        }
+      },
+      "mode": "h2",
+      "order": [
+        "permit_isolated",
+        "shared",
+        "prior_isolated"
+      ],
+      "profile": "bulk-up",
+      "repeat": 3
+    },
+    {
+      "arms": {
+        "permit_isolated": {
+          "active_streams_peak": 7,
+          "bulk_bytes_per_second": 609697792.0,
+          "queued_work_peak": 7,
+          "retained_body_peak_bytes": 71536,
+          "rpc_p99_ms": null
+        },
+        "prior_isolated": {
+          "active_streams_peak": 7,
+          "bulk_bytes_per_second": 610385920.0,
+          "queued_work_peak": 8,
+          "retained_body_peak_bytes": 71536,
+          "rpc_p99_ms": null
+        },
+        "shared": {
+          "active_streams_peak": 8,
+          "bulk_bytes_per_second": 667131904.0,
+          "queued_work_peak": 2,
+          "retained_body_peak_bytes": 72736,
+          "rpc_p99_ms": null
+        }
+      },
+      "mode": "h2",
+      "order": [
+        "permit_isolated",
+        "shared",
+        "prior_isolated"
+      ],
+      "profile": "bulk-down",
+      "repeat": 3
+    },
+    {
+      "arms": {
+        "permit_isolated": {
+          "active_streams_peak": 1,
+          "bulk_bytes_per_second": null,
+          "queued_work_peak": 1,
+          "retained_body_peak_bytes": 1200,
+          "rpc_p99_ms": 0.161042
+        },
+        "prior_isolated": {
+          "active_streams_peak": 1,
+          "bulk_bytes_per_second": null,
+          "queued_work_peak": 1,
+          "retained_body_peak_bytes": 1200,
+          "rpc_p99_ms": 0.160917
+        },
+        "shared": {
+          "active_streams_peak": 1,
+          "bulk_bytes_per_second": null,
+          "queued_work_peak": 1,
+          "retained_body_peak_bytes": 1200,
+          "rpc_p99_ms": 0.15975
+        }
+      },
+      "mode": "h3",
+      "order": [
+        "permit_isolated",
+        "shared",
+        "prior_isolated"
+      ],
+      "profile": "rpc-only",
+      "repeat": 3
+    }
+  ],
+  "verified_in_window_operations": {
+    "bulk": 1382441,
+    "call": 295391
+  },
+  "windows": 27
+}

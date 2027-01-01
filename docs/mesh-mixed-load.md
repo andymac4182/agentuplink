@@ -187,6 +187,28 @@ tracked tree of the pinned benchmark revision. This preserves the
 candidate for reproduction while the frozen gate stays open.
 
 
+### Semaphore-backed class handoff
+
+The [fixed-cap screen](evidence/mesh-mixed/peer-class-semaphore-screen.json)
+compared the prior isolated implementation with one Tokio semaphore
+permit per live class slot. The candidate used the prior wide-cap
+path for limits too large for the semaphore. The trial also measured
+shared admission from the candidate binary. All arms used eight
+offered bulk workers, the same physical limits and prefetch disabled.
+
+| Profile | Semaphore / shared | Semaphore / prior isolation |
+| --- | ---: | ---: |
+| H2 bulk upload | 92.25–93.89% | 100.62–101.01% |
+| H2 bulk download | 91.39–94.08% | 99.89–101.38% |
+
+All 27 windows validated and the 20 focused queue tests passed.
+Every semaphore-backed H2 repeat missed the original 95% floor.
+One of the three H3 RPC-only repeats also missed its p99 limit.
+The [prototype patch](experiments/peer-class-semaphore.patch) applies
+on top of the pinned [prefetch experiment](experiments/bounded-bulk-prefetch.patch).
+This handoff change is an experiment.
+
+
 ## Eight-stream holdout
 
 The split pool missed **1 of 32 latency limits** and
