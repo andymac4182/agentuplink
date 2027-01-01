@@ -1980,12 +1980,20 @@ own Redis instance. The runner verifies every response and checks the
 stream, device socket and empty queue gauges. It captures only tagged
 counters after the relay closes and rejects missing, duplicate or
 inconsistent reports. The parser passed 11 standalone cases. The
-release build and live samples are pending.
+instrumented release also built at `2e0aef37d`, where all 12 focused
+batch tests passed again. The [binary hashes and host details](evidence/mesh/carrier-ack-occupancy/host.txt)
+pin the executable set for the [two live samples](evidence/mesh/carrier-ack-occupancy/samples.jsonl).
 
-Divide superseded ACKs by verified exchanges and ACK-headed nonempty
-batches by total batches. The counters include startup and teardown.
-Use separate uninstrumented matched runs to measure instructions and
-kernel switches if enough ACKs are superseded to justify them.
+| Streams × payload | Verified exchanges | Data writer batches | ACK heads with a queued item | ACK candidates | Superseded |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 32 × 16 KiB | 16,384 | 17,924 | 3,521 | 2,248 | 1 |
+| 64 × 1 KiB | 32,768 | 12,602 | 2,161 | 1,740 | 1 |
+
+The probe superseded one ACK per 16,384 and 32,768 exchanges. ACK heads with a queued item accounted for 19.6% and 17.1% of all
+data writer batches. The counters
+include startup and teardown. The observed removals do not justify
+adding an ACK lookahead to the production writer. This probe collected
+no instructions, switch or time samples.
 
 ### Live allocation sites after stream accounting
 

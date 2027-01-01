@@ -1,0 +1,11 @@
+Relay source 2e0aef37da7ee74adb7cbe999849a42c696078b5
+Shared exit and fixture source 2e0aef37d
+Arm64 physical Mac
+ProductName:		macOS
+ProductVersion:		27.0
+BuildVersion:		26A428
+d412aefdd527cd1f90b5b1d286a433b4649fd25582753a5389cece8632a168a6  docs/experiments/carrier-ack-occupancy.patch
+115d0864e0f9fa97c14b89603b68c79756c0cb71b17bb5eca74676f9376e88df  docs/experiments/carrier-ack-occupancy.py
+9ed68528a188c67f1ed0ef6a0d8497b2ffb8e3633e9b817f3927c1524f332098  /private/tmp/uplink-main-re  tunnel-exit-node
+fd4c3ee2704121ccb900972907389f2bf13e5680bec2f71733308e5a6421d81e  /private/tmp/uplink-main-re  tunnel-mcp-fixture
+febb6f5537ed6f01c10af6163f7633b69b084a037dbc7018f7089ff2bdac458d  /private/tmp/uplink-main-re  tunnel-relay

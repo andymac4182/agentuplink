@@ -1,0 +1,2 @@
+{"ack_candidates": 1740, "ack_head_nonempty_queue_batches": 2161, "batches": 12602, "payload_bytes": 1024, "prefetched_items": 2161, "rounds": 512, "streams": 64, "superseded": 1, "verified": 32768}
+{"ack_candidates": 2248, "ack_head_nonempty_queue_batches": 3521, "batches": 17924, "payload_bytes": 16384, "prefetched_items": 3521, "rounds": 512, "streams": 32, "superseded": 1, "verified": 16384}
