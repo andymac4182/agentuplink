@@ -8,7 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 
 bench = runpy.run_path(str(Path(__file__).with_name("mesh-loopback.py")))
@@ -69,6 +69,70 @@ class PairedTrials(unittest.TestCase):
                 item, Path("/tmp/certs"), "call,c=1", "127.0.0.1:4443",
                 mode="h3", options=["--mode", "h2"],
             )
+
+    def test_server_start_retries_a_bind_collision_before_yielding_the_client(self):
+        item = bench["Variant"](Path("unused"), "a" * 40, "relay", "digest")
+        reserved = MagicMock()
+        reserved.__enter__.return_value.getsockname.side_effect = [
+            ("127.0.0.1", 4443), ("127.0.0.1", 4444),
+        ]
+        server = MagicMock()
+        server.__enter__.return_value = server
+        server.returncode = 1
+        server.wait.return_value = 1
+        start = bench["open_loopback_server"]
+        stderr = io.StringIO()
+        launches = []
+
+        def spawn(args, **options):
+            launches.append(args)
+            if len(launches) == 1:
+                options["stderr"].write(
+                    b'Error: Os { code: 48, kind: AddrInUse, message: "Address already in use" }\n'
+                )
+                options["stderr"].flush()
+            return server
+
+        with (patch("socket.socket", return_value=reserved),
+              patch("selectors.DefaultSelector"),
+              patch("os.read", side_effect=[b"", b"ready\n"]),
+              patch("subprocess.Popen", side_effect=spawn),
+              patch.object(sys, "stderr", stderr)):
+            with start(item, Path("unused"), "call,c=1", bench["socket"].SOCK_STREAM,
+                       mode="http2", options=[], client_options=[]) as (_, client, address):
+                self.assertEqual(address, "127.0.0.1:4444")
+                self.assertEqual(client[client.index("--peer") + 1], address)
+        self.assertEqual([args[args.index("--listen") + 1] for args in launches],
+                         ["127.0.0.1:4443", "127.0.0.1:4444"])
+        server.wait.assert_called_once_with(timeout=1)
+        self.assertIn("AddrInUse", stderr.getvalue())
+
+    def test_unrelated_startup_failure_is_not_retried(self):
+        item = bench["Variant"](Path("unused"), "a" * 40, "relay", "digest")
+        reserved = MagicMock()
+        reserved.__enter__.return_value.getsockname.return_value = ("127.0.0.1", 4443)
+        server = MagicMock()
+        server.__enter__.return_value = server
+        server.returncode = 1
+
+        def spawn(_args, **options):
+            options["stderr"].write(b"Error: invalid server options\n")
+            options["stderr"].flush()
+            return server
+
+        with (patch("socket.socket", return_value=reserved),
+              patch("selectors.DefaultSelector"),
+              patch("os.read", return_value=b""),
+              patch("subprocess.Popen", side_effect=spawn) as launch,
+              patch.object(sys, "stderr", io.StringIO()),
+              self.assertRaisesRegex(RuntimeError, "did not signal readiness")):
+            with bench["open_loopback_server"](
+                item, Path("unused"), "call,c=1", bench["socket"].SOCK_STREAM,
+                mode="http2", options=[], client_options=[],
+            ):
+                self.fail("failed server must never yield the client")
+        launch.assert_called_once()
+        server.wait.assert_not_called()
 
     def test_one_missing_result_or_changed_limit_is_incomparable(self):
         a = measurement()

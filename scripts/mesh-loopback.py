@@ -7,6 +7,7 @@ elapsed_ns remains the benchmark window. No root or namespaces required.
 """
 
 import argparse
+from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
 import json
@@ -96,42 +97,66 @@ def stop(child):
         child.wait()
 
 
+@contextmanager
+def open_loopback_server(item, certs, phase, kind, *, mode, options, client_options):
+    """Retry a diagnosed port collision before starting the client."""
+    for attempt in range(3):
+        with socket.socket(socket.AF_INET, kind) as reserved:
+            reserved.bind(("127.0.0.1", 0))
+            address = "127.0.0.1:%d" % reserved.getsockname()[1]
+        server_cmd, client_cmd = local_commands(
+            item, certs, phase, address, mode=mode, options=options,
+            client_options=client_options,
+        )
+        with tempfile.TemporaryFile() as errors, subprocess.Popen(
+            server_cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=errors,
+        ) as server:
+            try:
+                with selectors.DefaultSelector() as reader:
+                    reader.register(server.stdout, selectors.EVENT_READ)
+                    ready = os.read(server.stdout.fileno(), 64) if reader.select(15) else None
+                if ready == b"ready\n":
+                    yield server, client_cmd, address
+                    return
+                errors.seek(0)
+                first_line = errors.readline(512)
+                if (attempt < 2 and ready == b""
+                        and first_line.startswith(b"Error: Os {")
+                        and b"kind: AddrInUse," in first_line
+                        and server.wait(timeout=1) != 0):
+                    continue
+                raise RuntimeError("the owned loopback server did not signal readiness")
+            finally:
+                stop(server)
+                errors.seek(0)
+                for line in errors:
+                    sys.stderr.write(line.decode(errors="replace"))
+
+
 def run_local(item, certs, phase, *, mode, options=(), client_options=(), timeout=90):
     """Run one fresh pair and return native counters and both process lifetimes."""
     if mode not in ("h2", "http2", "h3"):
         raise ValueError("loopback requires h2, http2 or h3")
     kind = socket.SOCK_STREAM if mode in ("h2", "http2") else socket.SOCK_DGRAM
-    with socket.socket(socket.AF_INET, kind) as reserved:
-        reserved.bind(("127.0.0.1", 0))
-        address = "127.0.0.1:%d" % reserved.getsockname()[1]
-    server_cmd, client_cmd = local_commands(
-        item, certs, phase, address, mode=mode, options=options,
-        client_options=client_options,
-    )
-    with subprocess.Popen(server_cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE) as server:
-        try:
-            with selectors.DefaultSelector() as reader:
-                reader.register(server.stdout, selectors.EVENT_READ)
-                if not reader.select(15) or os.read(server.stdout.fileno(), 64) != b"ready\n":
-                    raise RuntimeError("the owned loopback server did not signal readiness")
-            with tempfile.TemporaryFile() as output:
-                with subprocess.Popen(client_cmd, stdin=subprocess.DEVNULL, stdout=output) as client:
-                    try:
-                        usage = reap(client, timeout)
-                    finally:
-                        stop(client)
-                    if client.returncode != 0:
-                        raise RuntimeError(f"mesh_bench client exited with {client.returncode}")
-                output.seek(0)
-                rows = list(client_rows(output.read().decode(), mode, item.adapter, [phase], 1))
-            if server.poll() is not None:
-                raise RuntimeError("loopback server exited before teardown")
-            os.kill(server.pid, signal.SIGTERM)
-            server_usage = reap(server, 10)
-            if server.returncode != -signal.SIGTERM:
-                raise RuntimeError(f"unexpected loopback server exit {server.returncode}")
-        finally:
-            stop(server)
+    with open_loopback_server(
+        item, certs, phase, kind, mode=mode, options=options, client_options=client_options,
+    ) as (server, client_cmd, address):
+        with tempfile.TemporaryFile() as output:
+            with subprocess.Popen(client_cmd, stdin=subprocess.DEVNULL, stdout=output) as client:
+                try:
+                    usage = reap(client, timeout)
+                finally:
+                    stop(client)
+                if client.returncode != 0:
+                    raise RuntimeError(f"mesh_bench client exited with {client.returncode}")
+            output.seek(0)
+            rows = list(client_rows(output.read().decode(), mode, item.adapter, [phase], 1))
+        if server.poll() is not None:
+            raise RuntimeError("loopback server exited before teardown")
+        os.kill(server.pid, signal.SIGTERM)
+        server_usage = reap(server, 10)
+        if server.returncode != -signal.SIGTERM:
+            raise RuntimeError(f"unexpected loopback server exit {server.returncode}")
     with socket.socket(socket.AF_INET, kind) as probe:
         if kind == socket.SOCK_STREAM:
             probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
