@@ -1,0 +1,9 @@
+streams,payload_bytes,metric,default,both_split,split_lower_than_default_pairs
+32,16384,retired_instructions,644017.634705,643987.495331,2
+32,16384,switches,0.757599,0.728210,2
+32,16384,verified_per_second,17106.715362,17045.119055,2
+32,16384,p99_ms,2.159458,2.145750,2
+64,1024,retired_instructions,178480.517792,179274.698395,2
+64,1024,switches,0.960709,0.965118,2
+64,1024,verified_per_second,28205.716497,28955.386696,2
+64,1024,p99_ms,2.244604,2.139062,2

@@ -6899,3 +6899,43 @@ The reporter adds a thread and these samples remain outside the
 official memory score.
 [Host and reporter pin](evidence/mesh/exit-split-io-capacity/heap-host.txt)
 [Summary](evidence/mesh/exit-split-io-capacity/heap-summary.csv)
+
+#### Compare both split limits with both defaults
+
+The [composition run](evidence/mesh/exit-split-io-capacity/composition-paired.csv)
+used the same pinned relay and exit as the exit-only screen. It
+compared both runtime defaults with relay 512/32 and exit 64/8.
+Four alternating pairs per workload verified all 393,216 exchanges
+across 16 arms with zero warm-up rechecks. Run the same counter
+driver and summarizer with `--composition` to reproduce the layout.
+
+| Workload | Instructions/exchange | Switches/exchange | Exchanges/s | p99 ms |
+| --- | ---: | ---: | ---: | ---: |
+| 32 × 16 KiB | 644,018 → 643,987 | 0.7576 → 0.7282 | 17,107 → 17,045 | 2.159 → 2.146 |
+| 64 × 1 KiB | 178,481 → 179,275 | 0.9607 → 0.9651 | 28,206 → 28,955 | 2.245 → 2.139 |
+
+Each metric was lower in two of four pairs for each workload.
+Median bulk switches fell 3.88% and throughput fell 0.36%.
+Median small-workload switches rose 0.46% while throughput rose
+2.66%. The composition remains experimental.
+[Host and binary checks](evidence/mesh/exit-split-io-capacity/composition-host.txt)
+[Summary](evidence/mesh/exit-split-io-capacity/composition-summary.csv)
+
+The [instrumented heap comparison](evidence/mesh/exit-split-io-capacity/composition-heap-paired.jsonl)
+used these same configurations in 16 separate fixtures. They
+verified all 393,216 exchanges with zero warm-up rechecks. The
+split settings lowered ready and open heap in every pair.
+
+| Workload | Phase | Both defaults live bytes | Both split live bytes |
+| --- | --- | ---: | ---: |
+| 32 × 16 KiB | Ready | 1,327,696 | 1,281,872 |
+| 32 × 16 KiB | Open | 2,040,560 | 1,994,480 |
+| 64 × 1 KiB | Ready | 1,327,696 | 1,281,872 |
+| 64 × 1 KiB | Open | 2,568,752 | 2,518,816 |
+
+Median open heap fell 45.0 and 48.8 KiB. Reproduce with the
+process-local heap driver and `--candidate-relay-io-events 512 32
+--candidate-exit-io-events 64 8`. These figures remain outside the
+official memory score.
+[Host and reporter pin](evidence/mesh/exit-split-io-capacity/composition-heap-host.txt)
+[Summary](evidence/mesh/exit-split-io-capacity/composition-heap-summary.csv)

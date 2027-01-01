@@ -24,6 +24,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("repo", type=Path)
     parser.add_argument("binaries", type=Path)
+    parser.add_argument("--composition", action="store_true",
+                        help="compare both runtime defaults with both split limits")
     args = parser.parse_args()
     if any(name in os.environ for name in (IDLE, BUSY, EXIT_IDLE, EXIT_BUSY)):
         parser.error("unset all experiment limits before the comparison")
@@ -31,7 +33,13 @@ def main():
     from auth_resource_pair import CASES, ROUNDS
 
     writer = None
-    for block, order in enumerate(permutations(ARMS), 1):
+    relay_settings = RELAY_SETTINGS
+    orders = permutations(ARMS)
+    if args.composition:
+        relay_settings = {}
+        arms = (("default", {}), ("split", {**RELAY_SETTINGS, **ARMS[1][1]}))
+        orders = iter((arms, arms[::-1], arms, arms[::-1]))
+    for block, order in enumerate(orders, 1):
         workloads = CASES if block % 2 else CASES[::-1]
         for streams, size in workloads:
             for label, settings in order:
@@ -40,7 +48,7 @@ def main():
                     args.binaries, "--streams", str(streams), "--size", str(size),
                     "--rounds", str(ROUNDS), "--timing-only",
                 ]
-                env = {**os.environ, "TOKIO_WORKER_THREADS": "1", **RELAY_SETTINGS, **settings}
+                env = {**os.environ, "TOKIO_WORKER_THREADS": "1", **relay_settings, **settings}
                 result = json.loads(subprocess.check_output(command, env=env))
                 expected = ("1", streams, size, streams * ROUNDS, "default", False)
                 fields = ("workers", "streams", "size", "count", "redis_transport", "device_quiet_tls")
@@ -51,6 +59,9 @@ def main():
                     "idle_events": settings.get(EXIT_IDLE, "default"),
                     "busy_events": settings.get(EXIT_BUSY, "same"),
                 }
+                if args.composition:
+                    row["relay_idle_events"] = settings.get(IDLE, "default")
+                    row["relay_busy_events"] = settings.get(BUSY, "same")
                 for field in ("streams", "size", "count", "workers", "elapsed_ns", "p50_ns", "p99_ns"):
                     row[field] = result[field]
                 for server in ("relay", "exit"):
