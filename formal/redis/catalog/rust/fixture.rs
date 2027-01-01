@@ -220,12 +220,8 @@ macro_rules! proof_vec {
         }
     };
 }
-#[cfg(kani)]
-macro_rules! proof_vec_std {
-    ($($item:expr),* $(,)?) => {
-        std::vec![$($item),*]
-    };
-}
+#[cfg(test)]
+use std::vec as proof_vec;
 
 // The proof crate is single-threaded. Keep the shared-ticket aliasing but
 // avoid asking CBMC to model Arc's reference-count atomics; the ticket word

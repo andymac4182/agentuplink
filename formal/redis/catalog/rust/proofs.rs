@@ -47,7 +47,8 @@ fn admission() {
     }
     let mut left = None;
     let group = gather(w, &mut left, &mut mpsc::Receiver(None, None));
-    assert!(group.within_capacity());
+    // Only the head can be admitted from an otherwise empty queue.
+    assert!(group.len() <= 1);
     let expected = !closed && !cancelled && !matches!(due, Some(0 | 1));
     assert!(left.is_none());
     let state = if expected {
@@ -91,7 +92,7 @@ fn reply_pair() {
     let b = Rc::default();
     let x: u8 = kani::any();
     let y: u8 = kani::any();
-    let replies = proof_vec_std![
+    let replies = proof_vec![
         oneshot::Sender {
             closed: gone_a,
             slot: Some(Rc::clone(&a)),
@@ -101,7 +102,7 @@ fn reply_pair() {
             slot: Some(Rc::clone(&b)),
         },
     ];
-    assert!(distribute(replies, Ok(proof_vec_std![x, y])));
+    assert!(distribute(replies, Ok(proof_vec![x, y])));
     assert!(
         a.take() == (!gone_a).then_some(Ok(x)) && b.take() == (!gone_b).then_some(Ok(y)),
         "reply moved to another owner"
@@ -329,7 +330,7 @@ fn reply_three() {
     let [x, y, z]: [u8; 3] = kani::any();
     let closed: bool = kani::any();
     let [a, b, c] = [Rc::default(), Rc::default(), Rc::default()];
-    let replies = proof_vec_std![
+    let replies = proof_vec![
         oneshot::Sender {
             closed: false,
             slot: Some(Rc::clone(&a)),
@@ -343,7 +344,7 @@ fn reply_three() {
             slot: Some(Rc::clone(&c)),
         },
     ];
-    assert!(distribute(replies, Ok(proof_vec_std![x, y, z])));
+    assert!(distribute(replies, Ok(proof_vec![x, y, z])));
     let exact = a.take() == Some(Ok(x))
         && b.take() == (!closed).then_some(Ok(y))
         && c.take() == Some(Ok(z));

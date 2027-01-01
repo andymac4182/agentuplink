@@ -145,10 +145,14 @@ use a successful reservation and a permanently pending answer. They check
 the first poll, shared ticket and queued fields. The request harnesses use
 an independent expected sink call and symbolic answers. Only the executable
 Rust tests compose the adapter, selection, request, delivery and sentinel.
-The bounded queue holds two items behind the first. The three
+The bounded queue holds two items behind the first. Four
 [FIFO checks](rust/fifo.rs) instantiate the same `next` and `gather` with
-inline atomic tickets and always-open recipients. The other selection checks
-and Rust regressions keep `Waiting` and real `Arc<Ticket>` sharing.
+a fixed batch and always-open recipients. Three use inline cells. The
+follower check also observes a shared atomic ticket. The admission proof
+uses a shared ticket and an empty tail, so at most one item can be selected.
+The request projection spells vector literals as `proof_vec!` to match
+the enclosing vector type. Rust uses standard vectors and Kani uses
+checked inline vectors with up to four elements.
 
 The Kani inventory has 16 harnesses, 45 cover sites and 21 mutations.
 

@@ -102,7 +102,8 @@ fn pipeline(pipeline: Pipeline, offset: usize, count: usize) -> Waiting {
     })
 }
 
-queue_methods!(SharedState, FixedBatch<Waiting>);
+type Vec<T> = FixedBatch<T>;
+queue_methods!();
 
 // The first accepted single must leave a pipeline unclaimed ahead of B.
 #[kani::proof]

@@ -121,7 +121,7 @@ def regressions(checks_counts, bounded_scan):
     for _, before, after, label in MUTATIONS:
         if label in REGRESSIONS:
             yield before, after, *REGRESSIONS[label]
-    yield "Ok(vec![vec![value]])", "Ok(vec![Vec::new()])", ORDINARY, "sentinel result"
+    yield "Ok(proof_vec![proof_vec![value]])", "Ok(proof_vec![Vec::new()])", ORDINARY, "sentinel result"
     if checks_counts:
         yield ("results.and_then(|answers| exact_count(answers, replies.len()))", "results",
                "malformed_groups_at_delivery", "delivered a malformed group list")
@@ -217,7 +217,7 @@ def excerpts(src, item, checks_counts, bounded_scan):
         "    distribute(replies, request(connection, work).await)",
         "}",
         *delivery,
-        item(src, "async fn request("),
+        item(src, "async fn request(").replace("vec![", "proof_vec!["),
     ]) + "\n"
 
 
