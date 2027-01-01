@@ -1,0 +1,5 @@
+streams,payload_bytes,process,verified_exchanges,blocked_stacks,blocked_kevent_stacks,runnable_stacks
+32,16384,relay,71648,11995,11912,3736
+32,16384,exit,82240,27110,27083,2811
+64,1024,relay,132864,53833,53786,4437
+64,1024,exit,138624,33012,33002,3852

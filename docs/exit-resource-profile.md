@@ -4377,6 +4377,56 @@ p99 rose 7.0% and was higher in three of four pairs. The relay-only
 candidate remains experimental, and the production batch target
 stays at 16 KiB.
 
+### Where the relay and exit block
+
+Four targeted Xcode System Trace 27.3 recordings of published
+`2e0aef37d` on the physical arm64 Mac captured a four-second
+interval while issuing continuous authenticated requests. Each
+fixture warms both endpoints, verifies exchanges for about five
+seconds and captures one process. The two endpoint captures for
+each workload are separate runs. All 425,376 exchanges verified.
+The [sample counts](auth-scheduler-samples.csv) select only
+the profiled fixture process by PID. The reported one-minute host
+load increased from 2.66 to 17.84 across recording and trace
+processing.
+
+| Workload | Process | Blocked stacks | Blocked in `kevent` | Runnable stacks |
+| --- | --- | ---: | ---: | ---: |
+| 32 × 16 KiB | Relay | 11,995 | 11,912 | 3,736 |
+| 32 × 16 KiB | Exit | 27,110 | 27,083 | 2,811 |
+| 64 × 1 KiB | Relay | 53,833 | 53,786 | 4,437 |
+| 64 × 1 KiB | Exit | 33,012 | 33,002 | 3,852 |
+
+At least 99.3% of sampled blocked stacks have `kevent` at the leaf
+in each recording. Those stacks proceed through Mio's poll and
+Tokio's I/O driver. Socket calls including `writev` and
+`recvfrom` also appear in runnable samples. The 64-stream relay
+had the greatest number of sampled blocked waits. This localizes
+the observed blocking to the runtime's I/O park, which also
+services timer and task wake notifications. The trace does not
+identify whether a socket wakes repeatedly for a partial TLS
+record or receives a newly produced record. The fivefold
+comparison uses separate uninstrumented process counters.
+
+Run the [targeted recorder](experiments/capture-auth-scheduler.py)
+with the authenticated profiler's Python dependencies and the
+published binary directory. It writes one private trace per
+workload and endpoint. The [summary script](experiments/summarize-auth-scheduler.py)
+reports counts for the PID recorded in each fixture's `profile.json`.
+
+```sh
+PYTHONPATH=scripts mbx reserve --cpus 2 -- python3 -B \
+  docs/experiments/capture-auth-scheduler.py PINNED_BINARIES /tmp/auth-scheduler
+capture=/tmp/auth-scheduler/64x1024-relay
+for schema in context-switch thread-state context-switch-sample; do
+  xcrun xctrace export --input "$capture/profile.trace" \
+    --xpath "/trace-toc/run[@number='1']/data/table[@schema='$schema']" \
+    --output "$capture/$schema.xml"
+done
+pid=$(python3 -Bc 'import json,sys; print(json.load(open(sys.argv[1]))["pid"])' "$capture/profile.json")
+python3 -B docs/experiments/summarize-auth-scheduler.py "$capture" "$pid"
+```
+
 ### Checking the fivefold goal
 
 Before building or reserving a runner for the full comparison, verify
