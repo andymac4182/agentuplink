@@ -2639,6 +2639,7 @@ mod tests {
         reply_delay_ms: Arc<AtomicU64>,
         script_requests: mpsc::Sender<ParsedCommand>,
         script_noscript_once: Arc<AtomicBool>,
+        disconnect_on_ping: Arc<AtomicBool>,
         malformed_ping: Arc<AtomicBool>,
         script_noperm: Arc<AtomicBool>,
         script_reply: watch::Receiver<Option<&'static [u8]>>,
@@ -2661,6 +2662,7 @@ mod tests {
         /// Sever requests for the accept task, which owns the connections.
         severs: mpsc::Sender<Sever>,
         script_noscript_once: Arc<AtomicBool>,
+        disconnect_on_ping: Arc<AtomicBool>,
         malformed_ping: Arc<AtomicBool>,
         script_noperm: Arc<AtomicBool>,
         /// What every script is answered with, bytes and all.
@@ -2698,6 +2700,7 @@ mod tests {
             let accepted = Arc::new(AtomicUsize::new(0));
             let (severs, sever_requests) = mpsc::channel(8);
             let script_noscript_once = Arc::new(AtomicBool::new(false));
+            let disconnect_on_ping = Arc::new(AtomicBool::new(false));
             let malformed_ping = Arc::new(AtomicBool::new(false));
             let script_noperm = Arc::new(AtomicBool::new(false));
             let (script_reply, served_script_reply) = watch::channel(None);
@@ -2711,6 +2714,7 @@ mod tests {
                     reply_delay_ms: Arc::clone(&reply_delay_ms),
                     script_requests,
                     script_noscript_once: Arc::clone(&script_noscript_once),
+                    disconnect_on_ping: Arc::clone(&disconnect_on_ping),
                     malformed_ping: Arc::clone(&malformed_ping),
                     script_noperm: Arc::clone(&script_noperm),
                     script_reply: served_script_reply,
@@ -2727,6 +2731,7 @@ mod tests {
                 accepted,
                 severs,
                 script_noscript_once,
+                disconnect_on_ping,
                 malformed_ping,
                 script_noperm,
                 script_reply,
@@ -2886,7 +2891,7 @@ mod tests {
         // Replies due in command order; each is written once its own delay,
         // counted from the command's arrival, has elapsed.
         let mut due: VecDeque<(tokio::time::Instant, Vec<u8>)> = VecDeque::new();
-        loop {
+        'connection: loop {
             let next_due = due.front().map(|(at, _)| *at);
             tokio::select! {
                 // Dropping the stream is the injected transport loss.
@@ -2906,6 +2911,7 @@ mod tests {
                         pending.drain(..consumed);
                         let reply = match command.name.as_str() {
                             "CLIENT" => b"+OK\r\n".to_vec(),
+                            "PING" if replies.disconnect_on_ping.load(Ordering::Acquire) => break 'connection,
                             "PING" if replies.malformed_ping.swap(false, Ordering::AcqRel) => b"+WRONG\r\n".to_vec(),
                             "PING" => b"+PONG\r\n".to_vec(),
                             "INFO" => {
@@ -4165,7 +4171,7 @@ mod tests {
     /// relay renew on a lease that it may already have moved.
     async fn a_write_without_a_readable_answer_is_never_a_definite_failure(over: Over) {
         use UnknownWriteCause::{ConnectionLost, InvalidReply, ReplyTimeout};
-        let server = FakeAuthority::start("lane-run-a").await;
+        let mut server = FakeAuthority::start("lane-run-a").await;
         let connector = over.connector(&server.url());
         let group = Arc::new(LaneGroup::default());
         let lane = Arc::new(verified_lane(&connector, "lane-run-a", &group).await);
@@ -4194,16 +4200,10 @@ mod tests {
         server.script_reply.send_replace(Some(b"$5\r\nab"));
         assert_eq!(unknown(write().await), ReplyTimeout);
         server.script_reply.send_replace(None);
-        // Redis goes with the write, once the lane has a connection again.
         assert_eq!(ping(&lane).await.expect("connects again"), "PONG");
-        server.set_reply_delay(Duration::from_millis(300));
-        let (written, ()) = tokio::join!(write(), async {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            server.sever_all().await;
-        });
-        assert_eq!(unknown(written), ConnectionLost);
-        // It never left: no time, and then no Redis that would take it.
-        server.set_reply_delay(Duration::ZERO);
+        while server.script_commands.try_recv().is_ok() {}
+        // Exercise an expired deadline on a healthy lane. Even an expired
+        // request can start a reconnect on a disconnected lane.
         let late = lane.query_eval_before::<String>(
             tokio::time::Instant::now(),
             "return 'write'",
@@ -4212,9 +4212,23 @@ mod tests {
             true,
         );
         assert!(known(late.await).is_timeout());
-        server.shutdown().await;
+        assert!(server.script_commands.is_empty());
+
+        // Wait for the actual write before severing, with no reply to race.
+        server.script_reply.send_replace(Some(b""));
+        let (written, ()) = tokio::join!(write(), async {
+            assert_eq!(server.next_script_command().await.name, "EVALSHA");
+            server.sever_all().await;
+        });
+        assert_eq!(unknown(written), ConnectionLost);
+
+        // A closed port can time out on Windows before TCP reports refusal.
+        // Drop the reconnect during verification, before any write can leave.
+        server.disconnect_on_ping.store(true, Ordering::Release);
         let error = known(write().await);
         assert!(is_transport_loss(&error), "{error}");
+        assert!(server.script_commands.is_empty());
+        server.shutdown().await;
     }
 
     /// A connector changes under callers that never stop, and a command that
