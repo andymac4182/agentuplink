@@ -59,16 +59,21 @@ def stack_pages(regions):
     return {key: pages * int(page_size[1]) / 1024 for key, pages in by_thread.items()}
 
 
+def live_heap_bytes(process):
+    heap = subprocess.check_output(
+        ["heap", "-s", "--noContent", "--forkCorpse", str(process.pid)], text=True, timeout=30)
+    live = re.search(r"All zones: [\d,]+ nodes \(([\d,]+) bytes\)", heap)
+    if live is None:
+        raise ValueError("unrecognized heap summary")
+    return int(live[1].replace(",", ""))
+
+
 def memory_counters(process, *, per_thread=False):
     pid = str(process.pid)
     flags = ["-wide", "-pages"] if per_thread else ["-summary"]
     regions = subprocess.check_output(
         ["vmmap", *flags, "-forkCorpse", pid], text=True, timeout=30)
-    heap = subprocess.check_output(["heap", "-s", "--noContent", "--forkCorpse", pid], text=True, timeout=30)
-    live = re.search(r"All zones: [\d,]+ nodes \(([\d,]+) bytes\)", heap)
-    if live is None:
-        raise ValueError("unrecognized heap summary")
-    result = {"heap bytes": int(live[1].replace(",", ""))}
+    result = {"heap bytes": live_heap_bytes(process)}
     if per_thread:
         threads = stack_pages(regions)
         result["stack KiB by thread"] = threads

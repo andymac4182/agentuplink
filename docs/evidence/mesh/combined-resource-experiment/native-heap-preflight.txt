@@ -1,0 +1,5 @@
+Fri Jan  1 22:15:12 UTC 2027
+859f2d42de0094a075750c091bfe526900459f744e84a2e710617bcafc051be4  /private/tmp/uplink-main-resource-next.kVTs0d3I/process-local-heap-probe.sLPuCIpF/known-allocations
+/usr/bin/vmmap timed out on the native 2 MiB allocation fixture
+/usr/bin/heap exit 0 on the native 2 MiB allocation fixture, 2402 output bytes
+Fri Jan  1 22:15:23 UTC 2027

@@ -7094,3 +7094,12 @@ Use `--fixed-profile --factorial` with the combined counter driver
 and include `--composition --fixed-profile --factorial` with the
 summarizer. The driver supplies the same event and helper settings
 to both arms.
+
+On a [native allocation fixture](evidence/mesh/combined-resource-experiment/native-heap-preflight.txt)
+holding a known 2 MiB allocation, `heap` returned a report and
+`vmmap` timed out. The [fixture check](experiments/check-heap-fixture.py)
+uses the existing `known-allocations` binary and the standard tool
+flags. The native heap calibration measures that same process before
+allocation, after allocation and after release. It reuses the
+standard all-zones parser through
+[the calibration driver](experiments/calibrate-native-heap.py).
