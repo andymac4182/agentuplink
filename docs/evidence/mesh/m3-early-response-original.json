@@ -11,8 +11,17 @@
     "upload_chunk_bytes": 50000,
     "upload_chunks": 4
   },
+  "ingress_exchange": {
+    "error_code": "HTTP_STREAM_INTERRUPTED",
+    "execution": "dispatched",
+    "matched_to_owner_request": true,
+    "progress_expired": null,
+    "request_outcome": "aborted",
+    "response_outcome": "aborted"
+  },
   "owner": {
     "cancel_sent": false,
+    "matching_terminal_exchange_in_snapshot": false,
     "request_body_bytes": 50000,
     "request_body_records": 3,
     "request_end_records": 0,
