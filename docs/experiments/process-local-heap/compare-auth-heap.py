@@ -21,18 +21,23 @@ def main():
     parser.add_argument("--rounds", type=int, choices=(16, 512), default=512)
     parser.add_argument("--enable-tls-helper", action="store_true")
     parser.add_argument("--candidate-relay-io-events", type=int, nargs=2, metavar=("IDLE", "BUSY"))
+    parser.add_argument("--common-relay-io-events", type=int, nargs=2, metavar=("IDLE", "BUSY"))
+    parser.add_argument("--candidate-exit-io-events", type=int, nargs=2, metavar=("IDLE", "BUSY"))
     args = parser.parse_args()
     if sys.platform != "darwin":
         parser.error("requires Darwin malloc zones")
     helper = "AGENTUPLINK_PROFILE_TLS_HELPER"
     if helper in os.environ:
         parser.error(f"unset {helper} before running the comparison")
-    idle = "AGENTUPLINK_PROFILE_IO_EVENTS"
-    busy = "AGENTUPLINK_PROFILE_BUSY_IO_EVENTS"
-    if idle in os.environ or busy in os.environ:
-        parser.error("unset both event-limit settings before the comparison")
-    if args.candidate_relay_io_events and min(args.candidate_relay_io_events) <= 0:
-        parser.error("event limits must be positive")
+    relay_limits = ("AGENTUPLINK_PROFILE_IO_EVENTS", "AGENTUPLINK_PROFILE_BUSY_IO_EVENTS")
+    exit_limits = ("AGENTUPLINK_PROFILE_EXIT_IO_EVENTS", "AGENTUPLINK_PROFILE_EXIT_BUSY_IO_EVENTS")
+    if any(name in os.environ for name in (*relay_limits, *exit_limits)):
+        parser.error("unset all event-limit settings before the comparison")
+    if args.common_relay_io_events and args.candidate_relay_io_events:
+        parser.error("choose a common relay limit or a candidate-only relay limit")
+    for capacities in (args.common_relay_io_events, args.candidate_relay_io_events, args.candidate_exit_io_events):
+        if capacities and min(capacities) <= 0:
+            parser.error("event limits must be positive")
     os.environ["TOKIO_WORKER_THREADS"] = "1"
     if args.enable_tls_helper:
         os.environ[helper] = "1"
@@ -58,9 +63,14 @@ def main():
                 approved = {(bins / role).resolve(): verb for role, verb in roles.items()}
                 if not all(path.is_file() for path in approved):
                     raise RuntimeError("fixture binaries are missing")
-                settings = {}
-                if label == "candidate" and args.candidate_relay_io_events:
-                    settings = dict(zip((idle, busy), map(str, args.candidate_relay_io_events), strict=True))
+                relay_capacities = args.common_relay_io_events
+                exit_capacities = None
+                if label == "candidate":
+                    relay_capacities = args.candidate_relay_io_events or relay_capacities
+                    exit_capacities = args.candidate_exit_io_events
+                relay_settings = dict(zip(relay_limits, map(str, relay_capacities), strict=True)) if relay_capacities else {}
+                exit_settings = dict(zip(exit_limits, map(str, exit_capacities), strict=True)) if exit_capacities else {}
+                settings = {**relay_settings, **exit_settings}
                 with ExitStack() as cleanup:
                     reports = {}
 
@@ -100,7 +110,8 @@ def main():
                         raise RuntimeError("incomplete authenticated fixture")
                     print(json.dumps({
                         "method": "instrumented process-local malloc zone statistics",
-                        "pair": pair, "build": label, "relay_io_events": settings, **result,
+                        "pair": pair, "build": label, "relay_io_events": relay_settings,
+                        **({"exit_io_events": exit_settings} if args.candidate_exit_io_events else {}), **result,
                     }), flush=True)
 
 

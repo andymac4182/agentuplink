@@ -6839,3 +6839,41 @@ these figures remain outside the official memory score.
 [Summary](evidence/mesh/relay-split-io-capacity/wide-heap-summary.csv)
 [First attempt](evidence/mesh/relay-split-io-capacity/wide-heap-first-attempt.txt)
 [Host and reporter pin](evidence/mesh/relay-split-io-capacity/wide-heap-host.txt)
+
+### Vary the exit's I/O event limit at a fixed relay limit
+
+The [exit-only patch](experiments/exit-event-capacity.patch) applies
+to `cbe96c6ea`. It exposes independent idle and busy event limits
+on the exit's existing one-worker Tokio runtime. Format, strict
+locked exit-binary Clippy, and the locked release build passed.
+The positive CLI check produced the same local diagnostic as the
+default. Both options rejected four invalid values apiece.
+
+The [authenticated counter screen](evidence/mesh/exit-split-io-capacity/paired.csv)
+used exit `81e9c805e` and the pinned `cbe96c6ea` relay at 512 idle
+and 32 busy events. The same three binaries ran in every arm. The
+exit used the default limit, a 64/8 split, or 64 events in both
+modes. The 36 arms verified 884,736 exchanges with zero warm-up
+rechecks.
+
+| Workload | Exit limit | Instructions/exchange | Switches/exchange | Exchanges/s | p99 ms |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 32 × 16 KiB | Default | 644,141 | 0.7673 | 16,750 | 2.030 |
+| 32 × 16 KiB | 64/8 | 643,147 | 0.7298 | 17,319 | 2.086 |
+| 32 × 16 KiB | 64/64 | 645,370 | 0.7630 | 16,335 | 2.257 |
+| 64 × 1 KiB | Default | 178,685 | 0.9547 | 28,919 | 2.104 |
+| 64 × 1 KiB | 64/8 | 179,284 | 0.9552 | 29,015 | 2.135 |
+| 64 × 1 KiB | 64/64 | 178,741 | 0.9480 | 29,067 | 2.086 |
+
+The split exit setting reduced median bulk switches by 4.88% and
+increased median bulk throughput by 3.40%. Bulk p99 increased
+2.76%. On the small workload, the split changed median switches
+by less than 0.1% and p99 increased 1.46%. The flat setting lowered
+small-workload p99 by 0.87% and raised bulk p99 by 11.22%. Both
+remain experimental. This comparison collected counters and latency.
+
+[Driver](experiments/compare-exit-event-capacity.py)
+[Summarizer](experiments/summarize-exit-event-capacity.py)
+[Host and binary checks](evidence/mesh/exit-split-io-capacity/host.txt)
+[CLI checks](evidence/mesh/exit-split-io-capacity/cli-checks.txt)
+[Summary](evidence/mesh/exit-split-io-capacity/summary.csv)

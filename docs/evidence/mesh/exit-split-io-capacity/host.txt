@@ -1,0 +1,14 @@
+Fri Jan  1 20:58:52 UTC 2027
+cbe96c6eae7a6d28bc13ef28793dcc3ec75453a8
+81e9c805ebb680f17cbd7fa3ad64ba91af6c8a19
+b8541de41bb572b79c04cdf8a3214c8cd56304a3
+arm64
+27.0
+ 6:58  up 58 days, 15:50, 1 user, load averages: 3.71 3.51 3.38
+OpenSSL 3.6.4 25 Aug 2026 (Library: OpenSSL 3.6.4 25 Aug 2026)
+Redis server v=8.10.3 sha=00000000:1 malloc=libc bits=64 build=8322dd68b29d6d09
+/private/tmp/uplink-main-resource-next.kVTs0d3I/relay-split-io-capacity.kBaWQdr1/exit-event-capacity.7rHKbvSn/pinned.rPjiCMJ5/tunnel-exit-node: OK
+/private/tmp/uplink-main-resource-next.kVTs0d3I/relay-split-io-capacity.kBaWQdr1/exit-event-capacity.7rHKbvSn/pinned.rPjiCMJ5/tunnel-relay: OK
+/private/tmp/uplink-main-resource-next.kVTs0d3I/relay-split-io-capacity.kBaWQdr1/exit-event-capacity.7rHKbvSn/pinned.rPjiCMJ5/tunnel-mcp-fixture: OK
+{"instructions": 228056243, "mach_calls": 0, "switches": 1, "threads": 1, "unix_calls": 2}
+Fri Jan  1 21:01:14 UTC 2027

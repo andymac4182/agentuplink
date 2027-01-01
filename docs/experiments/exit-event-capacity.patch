@@ -1,0 +1,43 @@
+diff --git a/crates/tunnel-exit-node/src/main.rs b/crates/tunnel-exit-node/src/main.rs
+index 71f483333..08e469440 100644
+--- a/crates/tunnel-exit-node/src/main.rs
++++ b/crates/tunnel-exit-node/src/main.rs
+@@ -432,13 +432,37 @@ fn build_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+     // Match the relay when the operator explicitly selects one worker.
+     // Leave automatic sizing and other overrides to Tokio.
+     let mut builder = if env::var("TOKIO_WORKER_THREADS").as_deref() == Ok("1") {
+-        tokio::runtime::Builder::new_current_thread()
++        let mut builder = tokio::runtime::Builder::new_current_thread();
++        if let Some(capacity) = profile_exit_io_capacity("AGENTUPLINK_PROFILE_EXIT_IO_EVENTS")? {
++            builder.max_io_events_per_tick(capacity.get());
++        }
++        if let Some(capacity) = profile_exit_io_capacity("AGENTUPLINK_PROFILE_EXIT_BUSY_IO_EVENTS")?
++        {
++            builder.max_io_events_per_busy_tick(capacity.get());
++        }
++        builder
+     } else {
+         tokio::runtime::Builder::new_multi_thread()
+     };
+     builder.enable_all().build()
+ }
+
++fn profile_exit_io_capacity(name: &str) -> std::io::Result<Option<std::num::NonZeroUsize>> {
++    env::var_os(name)
++        .map(|value| {
++            value
++                .to_str()
++                .and_then(|text| text.parse::<std::num::NonZeroUsize>().ok())
++                .ok_or_else(|| {
++                    std::io::Error::new(
++                        std::io::ErrorKind::InvalidInput,
++                        format!("{name} must be a positive integer"),
++                    )
++                })
++        })
++        .transpose()
++}
++
+ fn runtime_error(error: &std::io::Error) -> ExitCode {
+     eprintln!("tunnel-exit-node: could not start the async runtime: {error}");
+     ExitCode::FAILURE
