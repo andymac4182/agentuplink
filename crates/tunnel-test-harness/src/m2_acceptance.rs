@@ -1780,7 +1780,6 @@ async fn run_fault_sequence(context: FaultScenario<'_>) -> Result<M2FaultEvidenc
     .inject(QuiescingFault::Revoke(service_id))
     .await
     .map_err(|error| stage_error("revocation candidate", error))?;
-    let candidate_id = revoked.candidate_id;
     let revoked_payload = record_payload(104);
     let mut revocation_observed = false;
     // A stream authorization confirmation is deliberately short-lived.  Give
@@ -1852,21 +1851,10 @@ async fn run_fault_sequence(context: FaultScenario<'_>) -> Result<M2FaultEvidenc
     }
     evidence.revocation_outcome_ms =
         u64::try_from(revocation_started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    // The candidate was observed by source address before revocation; close
-    // it only after the authorization result is visible so this fault cannot
-    // be confused with a candidate-abort pass.
-    if proxy
-        .connections()
-        .into_iter()
-        .any(|connection| connection.id == candidate_id)
-    {
-        proxy
-            .close(candidate_id)
-            .await
-            .map_err(|error| HarnessError::Proxy(format!("closing revoked candidate: {error}")))
-            .map_err(|error| stage_error("revocation candidate close", error))
-            .map_err(|error| annotate_revocation_handle_failure(&second_handle, error))?;
-    }
+    // The quiescing gate already proved the candidate was live at revocation.
+    // After control resumes it can become active. Forcing that socket closed
+    // here injects a second transport fault during the clean-stop assertion.
+    // Let the client retire it and require every proxy socket to close below.
     second_stream
         .close()
         .await
@@ -2160,7 +2148,6 @@ enum QuiescingFault<'a> {
 
 struct InjectedFault {
     snapshot: StreamSnapshot,
-    candidate_id: ConnectionId,
     injected: Instant,
     skipped: u32,
 }
@@ -2400,7 +2387,6 @@ impl QuiescingGate<'_> {
         }
         Ok(Some(InjectedFault {
             snapshot: pinned,
-            candidate_id,
             injected: Instant::now(),
             skipped,
         }))
