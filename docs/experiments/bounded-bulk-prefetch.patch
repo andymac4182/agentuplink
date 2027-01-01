@@ -1,0 +1,1983 @@
+diff --git a/crates/mesh-http/src/lib.rs b/crates/mesh-http/src/lib.rs
+index 1af9df769..f4d4b24bb 100644
+--- a/crates/mesh-http/src/lib.rs
++++ b/crates/mesh-http/src/lib.rs
+@@ -207,7 +207,7 @@ impl BodyBudget {
+     /// As with [`Self::receive`], reserve before consuming any input.
+     pub fn receive_owned(
+         self: &Arc<Self>,
+-        mut input: impl Buf,
++        input: impl Buf,
+     ) -> Result<ReceivedChunk, LimitExceeded> {
+         let length = input.remaining();
+         if length == 0 {
+@@ -219,9 +219,9 @@ impl BodyBudget {
+         let charge = self.reserve(length)?;
+         // A short QUIC view can own an entire packet slab. Keep only the
+         // bytes charged here, reusing an exact, uniquely owned allocation.
+-        let bytes = collector::detach(input.copy_to_bytes(length));
++        let bytes = detach_received(input, length);
+         Ok(ReceivedChunk {
+-            bytes: Bytes::from(bytes),
++            bytes,
+             charge: Some(charge),
+         })
+     }
+@@ -374,20 +374,70 @@ pub struct BodyCharge {
+     length: usize,
+ }
+
++impl BodyCharge {
++    /// Convert a pre-read reservation into one owned receive buffer.
++    ///
++    /// Reserve through [`BodyBudget::reserve`] before asking a transport for
++    /// the input, then pass the received bytes here. No additional charge is
++    /// taken. If the input is shorter than the reservation, the unused bytes
++    /// are released before the buffer is detached. If it is longer, the
++    /// reservation is released and the conversion returns `Chunk` with the
++    /// reservation size as its maximum, without advancing the input.
++    pub fn into_received(mut self, input: impl Buf) -> Result<ReceivedChunk, LimitExceeded> {
++        let length = input.remaining();
++        if length > self.length {
++            return Err(LimitExceeded::Chunk {
++                observed: length,
++                maximum: self.length,
++            });
++        }
++        if length == 0 {
++            self.shrink_to(0);
++            return Ok(ReceivedChunk {
++                bytes: Bytes::new(),
++                charge: None,
++            });
++        }
++
++        self.shrink_to(length);
++        // As in `BodyBudget::receive_owned`, detach short views that may own
++        // a much larger packet slab while reusing an exact unique allocation.
++        let bytes = detach_received(input, length);
++        Ok(ReceivedChunk {
++            bytes,
++            charge: Some(self),
++        })
++    }
++
++    fn shrink_to(&mut self, length: usize) {
++        debug_assert!(length <= self.length);
++        let unused = self.length - length;
++        self.length = length;
++        self.release(unused);
++    }
++
++    fn release(&self, length: usize) {
++        if length == 0 {
++            return;
++        }
++        self.budget.stream.fetch_sub(length, Ordering::AcqRel);
++        self.budget.connection.fetch_sub(length, Ordering::AcqRel);
++        if let Some(shared) = &self.budget.shared {
++            shared.0.release(length);
++        }
++    }
++}
++
+ impl Drop for BodyCharge {
+     fn drop(&mut self) {
+-        self.budget.stream.fetch_sub(self.length, Ordering::AcqRel);
+-        self.budget
+-            .connection
+-            .fetch_sub(self.length, Ordering::AcqRel);
+-        if self.length != 0
+-            && let Some(shared) = &self.budget.shared
+-        {
+-            shared.0.release(self.length);
+-        }
++        self.release(self.length);
+     }
+ }
+
++fn detach_received(mut input: impl Buf, length: usize) -> Bytes {
++    Bytes::from(collector::detach(input.copy_to_bytes(length)))
++}
++
+ fn reserve_counter(
+     counter: &AtomicUsize,
+     length: usize,
+@@ -487,6 +537,121 @@ mod tests {
+         assert_eq!(b.connection_bytes(), 0);
+     }
+
++    #[test]
++    fn pre_reserved_receive_shrinks_every_charge_and_releases_on_drop() {
++        let shared = Arc::new(AtomicUsize::new(0));
++        let limit = SharedByteBudget::new(TestLimit(shared.clone()));
++        let budget = BodyBudget::new_with_shared_bytes(Arc::default(), 8, 8, 8, Some(limit));
++        let parent = Bytes::from(vec![7; 65536]);
++        let input = parent.slice(100..102);
++        let reservation = budget.reserve(4).unwrap();
++
++        let received = reservation.into_received(input).unwrap();
++        assert_eq!(received.as_ref(), &[7; 2]);
++        assert!(parent.is_unique());
++        assert_eq!(budget.stream_bytes(), 2);
++        assert_eq!(budget.connection_bytes(), 2);
++        assert_eq!(shared.load(Ordering::Acquire), 2);
++
++        drop(received);
++        assert_eq!(budget.stream_bytes(), 0);
++        assert_eq!(budget.connection_bytes(), 0);
++        assert_eq!(shared.load(Ordering::Acquire), 0);
++    }
++
++    #[test]
++    fn pre_reserved_empty_receive_releases_credit_without_charge_metadata() {
++        let shared = Arc::new(AtomicUsize::new(0));
++        let limit = SharedByteBudget::new(TestLimit(shared.clone()));
++        let budget = BodyBudget::new_with_shared_bytes(Arc::default(), 8, 8, 8, Some(limit));
++        let reservation = budget.reserve(4).unwrap();
++
++        let received = reservation.into_received(Bytes::new()).unwrap();
++        assert!(received.as_ref().is_empty());
++        assert!(received.charge.is_none());
++        assert_eq!(budget.stream_bytes(), 0);
++        assert_eq!(budget.connection_bytes(), 0);
++        assert_eq!(shared.load(Ordering::Acquire), 0);
++    }
++
++    #[test]
++    fn pre_reserved_receive_rejects_more_than_reserved_without_consuming_input() {
++        let budget = BodyBudget::new(Arc::default(), 8, 8, 8);
++        let reservation = budget.reserve(2).unwrap();
++        let mut input = Bytes::from_static(b"abc");
++
++        assert!(matches!(
++            reservation.into_received(&mut input),
++            Err(LimitExceeded::Chunk {
++                observed: 3,
++                maximum: 2
++            })
++        ));
++        assert_eq!(input.remaining(), 3);
++        assert_eq!(budget.stream_bytes(), 0);
++        assert_eq!(budget.connection_bytes(), 0);
++    }
++
++    #[test]
++    fn pre_read_reservation_obeys_existing_limits_before_input_is_consumed() {
++        let input = Bytes::from_static(b"wire");
++
++        let chunk_limited = BodyBudget::new(Arc::default(), 8, 8, 3);
++        assert!(matches!(
++            chunk_limited.reserve(4),
++            Err(LimitExceeded::Chunk {
++                observed: 4,
++                maximum: 3
++            })
++        ));
++        assert_eq!(input.remaining(), 4);
++
++        let stream_limited = BodyBudget::new(Arc::default(), 3, 8, 8);
++        let stream_charge = stream_limited.reserve(3).unwrap();
++        assert!(matches!(
++            stream_limited.reserve(1),
++            Err(LimitExceeded::Body {
++                observed: 4,
++                maximum: 3
++            })
++        ));
++        assert_eq!(input.remaining(), 4);
++        drop(stream_charge);
++
++        let connection = Arc::new(AtomicUsize::new(0));
++        let first = BodyBudget::new(Arc::clone(&connection), 8, 4, 8);
++        let second = BodyBudget::new(connection, 8, 4, 8);
++        let connection_charge = first.reserve(4).unwrap();
++        assert!(matches!(
++            second.reserve(1),
++            Err(LimitExceeded::Body {
++                observed: 5,
++                maximum: 4
++            })
++        ));
++        assert_eq!(second.stream_bytes(), 0);
++        assert_eq!(input.remaining(), 4);
++        drop(connection_charge);
++
++        let shared = Arc::new(AtomicUsize::new(0));
++        let limit = SharedByteBudget::new(TestLimit(shared.clone()));
++        let first = BodyBudget::new_with_shared_bytes(Arc::default(), 8, 8, 8, Some(limit.clone()));
++        let second = BodyBudget::new_with_shared_bytes(Arc::default(), 8, 8, 8, Some(limit));
++        let shared_charge = first.reserve(4).unwrap();
++        assert!(matches!(
++            second.reserve(1),
++            Err(LimitExceeded::Body {
++                observed: 5,
++                maximum: 4
++            })
++        ));
++        assert_eq!(second.stream_bytes(), 0);
++        assert_eq!(second.connection_bytes(), 0);
++        assert_eq!(input.remaining(), 4);
++        drop(shared_charge);
++        assert_eq!(shared.load(Ordering::Acquire), 0);
++    }
++
+     #[test]
+     fn received_slices_do_not_retain_unbudgeted_parents() {
+         let budget = BodyBudget::new(Arc::default(), 64, 64, 64);
+diff --git a/crates/mesh-transport/src/h3_body.rs b/crates/mesh-transport/src/h3_body.rs
+index 701f5ece6..21bc14719 100644
+--- a/crates/mesh-transport/src/h3_body.rs
++++ b/crates/mesh-transport/src/h3_body.rs
+@@ -7,7 +7,7 @@ use std::sync::Arc;
+
+ use bytes::Bytes;
+ use h3::error::{Code, StreamError};
+-use mesh_http::{Body, BodyBudget, Chunk, LimitExceeded, ReceivedChunk};
++use mesh_http::{Body, BodyBudget, BodyCharge, Chunk, LimitExceeded, ReceivedChunk};
+ use tokio::time::{Instant, timeout_at};
+
+ /// Preserve the stream side so the caller can classify client GOAWAY and
+@@ -62,6 +62,31 @@ impl<T: ResetSend, R: FnOnce()> Drop for UnfinishedWrite<'_, T, R> {
+     }
+ }
+
++// Only the client module exposes pre-reserved receiving; both receive modes
++// share the same read, EOF, timeout, and reset handling below.
++macro_rules! reserved_client_receive {
++    (client) => {
++        /// Receive into credit reserved before polling. Deadline expiry
++        /// leaves the receive stream live for foreground resumption. EOF,
++        /// timeout, transport failure, and oversized frames release the
++        /// charge; oversized frames stop receiving. Success retains it inline.
++        pub async fn recv_owned_chunk_reserved_soft_until<S: h3::quic::RecvStream>(
++            stream: &mut RequestStream<S, Bytes>,
++            charge: BodyCharge,
++            deadline: Instant,
++        ) -> Result<Option<ReceivedChunk>, Error> {
++            let data = recv_data_until(stream, deadline, false).await?;
++            let Some(data) = data else {
++                return Ok(None);
++            };
++            finish_received(stream, data, move |data| charge.into_received(data))
++                .map(Some)
++                .map_err(Error::Limit)
++        }
++    };
++    (server) => {};
++}
++
+ // The two H3 RequestStream types expose identical DATA methods but no
+ // shared trait. Bind directly to each, including split send/receive halves.
+ macro_rules! body_io {
+@@ -146,26 +171,49 @@ macro_rules! body_io {
+                 budget: &Arc<BodyBudget>,
+                 deadline: Instant,
+             ) -> Result<Option<ReceivedChunk>, Error> {
+-                let data = timeout_at(deadline, stream.recv_data())
+-                    .await
+-                    .map_err(|_| {
+-                        stream.stop_sending(Code::H3_REQUEST_CANCELLED);
+-                        Error::Timeout
+-                    })?
+-                    .map_err(Error::$variant)?;
++                let data = recv_data_until(stream, deadline, true).await?;
+                 let Some(data) = data else {
+                     return Ok(None);
+                 };
+-                budget
+-                    .receive_owned(data)
+-                    .inspect_err(|error| {
+-                        if matches!(error, LimitExceeded::Chunk { .. }) {
+-                            stream.stop_sending(Code::H3_REQUEST_CANCELLED);
+-                        }
+-                    })
++                finish_received(stream, data, |data| budget.receive_owned(data))
+                     .map(Some)
+                     .map_err(Error::Limit)
+             }
++
++            reserved_client_receive!($side);
++
++            async fn recv_data_until<S: h3::quic::RecvStream>(
++                stream: &mut RequestStream<S, Bytes>,
++                deadline: Instant,
++                stop_on_timeout: bool,
++            ) -> Result<Option<impl bytes::Buf + use<S>>, Error> {
++                timeout_at(deadline, stream.recv_data())
++                    .await
++                    .map_err(|_| {
++                        if stop_on_timeout {
++                            stream.stop_sending(Code::H3_REQUEST_CANCELLED);
++                        }
++                        Error::Timeout
++                    })?
++                    .map_err(Error::$variant)
++            }
++
++            fn finish_received<S, B, F>(
++                stream: &mut RequestStream<S, Bytes>,
++                data: B,
++                convert: F,
++            ) -> Result<ReceivedChunk, LimitExceeded>
++            where
++                S: h3::quic::RecvStream,
++                B: bytes::Buf,
++                F: FnOnce(B) -> Result<ReceivedChunk, LimitExceeded>,
++            {
++                convert(data).inspect_err(|error| {
++                    if matches!(error, LimitExceeded::Chunk { .. }) {
++                        stream.stop_sending(Code::H3_REQUEST_CANCELLED);
++                    }
++                })
++            }
+         }
+     };
+ }
+diff --git a/crates/tunnel-transport/examples/mesh_bench/carrier.rs b/crates/tunnel-transport/examples/mesh_bench/carrier.rs
+index cb98b2be2..d29499488 100644
+--- a/crates/tunnel-transport/examples/mesh_bench/carrier.rs
++++ b/crates/tunnel-transport/examples/mesh_bench/carrier.rs
+@@ -915,7 +915,9 @@ impl Client {
+             Pool::H3(client, destination) if self.peer_measure.is_some() => {
+                 let connection = client.connect(destination.clone()).await?;
+                 let settings = self.peer_measure.expect("peer-measure settings");
+-                if settings.isolation {
++                if let Some(chunks) = settings.bulk_prefetch_chunks {
++                    connection.configure_isolation_with_bulk_prefetch(settings.classes, chunks)?;
++                } else if settings.isolation {
+                     connection.configure_isolation(settings.classes)?;
+                 }
+                 self.peer_connection
+diff --git a/crates/tunnel-transport/examples/mesh_bench/peer_measure.rs b/crates/tunnel-transport/examples/mesh_bench/peer_measure.rs
+index 19c2382fa..c795beee1 100644
+--- a/crates/tunnel-transport/examples/mesh_bench/peer_measure.rs
++++ b/crates/tunnel-transport/examples/mesh_bench/peer_measure.rs
+@@ -1,7 +1,7 @@
+ //! Narrow measurements that use the admission budget installed on the real
+ //! `PeerClient` and the `PeerConnectionHandle` returned by that client.
+
+-use std::{collections::HashMap, sync::Arc, time::Duration};
++use std::{collections::HashMap, num::NonZeroUsize, sync::Arc, time::Duration};
+
+ use mesh_test_support::measurement::{LogicalOperation, OperationOutcome};
+ use mesh_transport::{
+@@ -27,6 +27,7 @@ pub(super) struct Settings {
+     pub(super) isolation: bool,
+     pub(super) limits: AdmissionLimits,
+     pub(super) classes: IsolationLimits,
++    pub(super) bulk_prefetch_chunks: Option<NonZeroUsize>,
+ }
+
+ impl Settings {
+@@ -34,7 +35,17 @@ impl Settings {
+         options: &Options,
+         phases: &[String],
+     ) -> Result<Option<Self>, Error> {
++        let bulk_prefetch_chunks = options
++            .0
++            .get("bulk-prefetch-chunks")
++            .map(|value| value.parse::<usize>())
++            .transpose()
++            .map_err(|_| "--bulk-prefetch-chunks must be a nonnegative integer")?
++            .and_then(NonZeroUsize::new);
+         match options.0.get(PEER_MEASURE_KEY).map(String::as_str) {
++            None | Some("0") if bulk_prefetch_chunks.is_some() => {
++                return Err("--bulk-prefetch-chunks requires --peer-measure 1".into());
++            }
+             None | Some("0") => return Ok(None),
+             Some("1") => {}
+             Some(_) => return Err("--peer-measure must be 0 or 1".into()),
+@@ -68,6 +79,9 @@ impl Settings {
+             Some("1") => true,
+             _ => return Err("--isolation must be 0 or 1".into()),
+         };
++        if bulk_prefetch_chunks.is_some() && !isolation {
++            return Err("--bulk-prefetch-chunks requires --isolation 1".into());
++        }
+         let streams = bounded_positive(options, "streams", MAX_STREAMS)?;
+         let rpc_slots = bounded_positive(options, "rpc-slots", MAX_STREAMS)?;
+         let bulk_slots = bounded_positive(options, "bulk-slots", MAX_STREAMS)?;
+@@ -100,6 +114,7 @@ impl Settings {
+             isolation,
+             limits,
+             classes,
++            bulk_prefetch_chunks,
+         }))
+     }
+
+diff --git a/crates/tunnel-transport/examples/mesh_bench/peer_measure/tests.rs b/crates/tunnel-transport/examples/mesh_bench/peer_measure/tests.rs
+index ad676d386..f00720aa6 100644
+--- a/crates/tunnel-transport/examples/mesh_bench/peer_measure/tests.rs
++++ b/crates/tunnel-transport/examples/mesh_bench/peer_measure/tests.rs
+@@ -64,6 +64,26 @@ fn single_and_mixed_trials_share_one_link_and_the_same_resource_limits() {
+     }
+ }
+
++#[test]
++fn prefetch_is_explicit_and_keeps_the_same_peer_and_class_limits() {
++    let (mut options, _, bulk) = trial(true, "h3");
++    let phases = [bulk];
++    let ordinary = Settings::from_options(&options, &phases).unwrap().unwrap();
++    assert_eq!(ordinary.bulk_prefetch_chunks, None);
++
++    options.0.insert("bulk-prefetch-chunks".into(), "32".into());
++    let prefetch = Settings::from_options(&options, &phases).unwrap().unwrap();
++    assert_eq!(prefetch.bulk_prefetch_chunks, NonZeroUsize::new(32));
++    assert_eq!(prefetch.limits, ordinary.limits);
++    assert_eq!(prefetch.classes, ordinary.classes);
++
++    for flag in ["peer-measure", "isolation"] {
++        let mut disabled = options.clone();
++        disabled.0.insert(flag.into(), "0".into());
++        assert!(Settings::from_options(&disabled, &phases).is_err());
++    }
++}
++
+ #[test]
+ fn invalid_or_implicit_controls_are_rejected_before_runtime_start() {
+     let (options, call, _) = trial(true, "http2");
+diff --git a/crates/tunnel-transport/src/peer/connection.rs b/crates/tunnel-transport/src/peer/connection.rs
+index c7c73fa5d..e7e691c95 100644
+--- a/crates/tunnel-transport/src/peer/connection.rs
++++ b/crates/tunnel-transport/src/peer/connection.rs
+@@ -3,6 +3,7 @@
+
+ use std::{
+     future::Future,
++    num::NonZeroUsize,
+     pin::pin,
+     sync::{
+         Arc, OnceLock,
+@@ -36,6 +37,8 @@ use super::{
+     wire::{self, ClientRx, ClientTx},
+     with_checkout_deadline,
+ };
++
++const MAX_BULK_PREFETCH_CHUNKS: usize = 64;
+ #[cfg(feature = "http3")]
+ use crate::peer_silence;
+ use crate::{
+@@ -245,6 +248,7 @@ pub(super) struct ClientConnection {
+ pub(super) struct ConnectionIsolation {
+     limits: IsolationLimits,
+     budget: IsolationBudget,
++    bulk_prefetch_chunks: Option<NonZeroUsize>,
+ }
+
+ /// How a client connection opens a request stream.
+@@ -599,6 +603,17 @@ impl ClientConnection {
+         &self,
+         limits: IsolationLimits,
+     ) -> Result<(), PeerTransportError> {
++        self.configure_isolation_with_bulk_prefetch(limits, None)
++    }
++
++    pub(super) fn configure_isolation_with_bulk_prefetch(
++        &self,
++        limits: IsolationLimits,
++        bulk_prefetch_chunks: Option<NonZeroUsize>,
++    ) -> Result<(), PeerTransportError> {
++        if bulk_prefetch_chunks.is_some_and(|chunks| chunks.get() > MAX_BULK_PREFETCH_CHUNKS) {
++            return Err(PeerTransportError::InvalidLimits);
++        }
+         let Some(connection_slots) = limits.rpc_slots.checked_add(limits.bulk_slots) else {
+             return Err(PeerTransportError::InvalidLimits);
+         };
+@@ -606,7 +621,9 @@ impl ClientConnection {
+             return Err(PeerTransportError::InvalidLimits);
+         }
+         if let Some(isolation) = self.isolation.get() {
+-            return if isolation.limits == limits {
++            return if isolation.limits == limits
++                && isolation.bulk_prefetch_chunks == bulk_prefetch_chunks
++            {
+                 Ok(())
+             } else {
+                 Err(PeerTransportError::InvalidLimits)
+@@ -615,16 +632,29 @@ impl ClientConnection {
+
+         let budget = IsolationBudget::new(self.connection_admission.budget().clone(), limits)
+             .map_err(|_| PeerTransportError::InvalidLimits)?;
+-        match self.isolation.set(ConnectionIsolation { limits, budget }) {
++        match self.isolation.set(ConnectionIsolation {
++            limits,
++            budget,
++            bulk_prefetch_chunks,
++        }) {
+             Ok(()) => Ok(()),
+             Err(_) => self
+                 .isolation
+                 .get()
+-                .filter(|isolation| isolation.limits == limits)
++                .filter(|isolation| {
++                    isolation.limits == limits
++                        && isolation.bulk_prefetch_chunks == bulk_prefetch_chunks
++                })
+                 .map_or(Err(PeerTransportError::InvalidLimits), |_| Ok(())),
+         }
+     }
+
++    pub(super) fn isolation_usage(&self) -> Option<IsolationUsage> {
++        self.isolation
++            .get()
++            .map(|isolation| isolation.budget.usage())
++    }
++
+     pub(super) fn phase(&self) -> ClientConnectionPhase {
+         self.phase.current()
+     }
+@@ -1126,6 +1156,14 @@ impl ClientConnection {
+             budgets,
+             self.clone(),
+             class_permit,
++            (class == Some(WorkClass::Bulk))
++                .then(|| {
++                    self.isolation
++                        .get()
++                        .expect("classified opens checked the installed policy")
++                        .bulk_prefetch_chunks
++                })
++                .flatten(),
+         )))
+     }
+
+@@ -1334,13 +1372,22 @@ impl PeerConnectionHandle {
+         self.inner.configure_isolation(limits)
+     }
+
++    /// Enable the RPC/Bulk partition and bounded Bulk response prefetch on
++    /// this existing connection. `max_chunks` is capped at 64. Prefetch has
++    /// no effect on RPC opens.
++    pub fn configure_isolation_with_bulk_prefetch(
++        &self,
++        limits: IsolationLimits,
++        max_chunks: NonZeroUsize,
++    ) -> Result<(), PeerTransportError> {
++        self.inner
++            .configure_isolation_with_bulk_prefetch(limits, Some(max_chunks))
++    }
++
+     /// Return the fixed-cardinality class counters when isolation is enabled.
+     #[must_use]
+     pub fn isolation_usage(&self) -> Option<IsolationUsage> {
+-        self.inner
+-            .isolation
+-            .get()
+-            .map(|isolation| isolation.budget.usage())
++        self.inner.isolation_usage()
+     }
+
+     /// Return the destination selected by the caller's membership snapshot.
+diff --git a/crates/tunnel-transport/src/peer/streams.rs b/crates/tunnel-transport/src/peer/streams.rs
+index dc23bfae0..1d8d80fbf 100644
+--- a/crates/tunnel-transport/src/peer/streams.rs
++++ b/crates/tunnel-transport/src/peer/streams.rs
+@@ -1,20 +1,35 @@
+ //! Request and response stream halves for peer servers and clients.
+
+-use std::{sync::Arc, time::Duration};
++use std::{
++    num::NonZeroUsize,
++    sync::{
++        Arc,
++        atomic::{AtomicBool, Ordering},
++    },
++    time::Duration,
++};
+
+ use bytes::Bytes;
+ use http::Response;
+-use mesh_http::{Body, ReceivedChunk};
++use mesh_http::{Body, BodyBudget, ReceivedChunk};
++use mesh_transport::admission::{AdmissionReservation, AdmissionResource};
+ use mesh_transport::flow::StreamLease;
+ use mesh_transport::isolation::IsolationPermit;
+-use tokio::time::{Instant, timeout};
++use tokio::{
++    sync::mpsc,
++    task::JoinHandle,
++    time::{Instant, timeout, timeout_at},
++};
+ #[cfg(feature = "http3")]
+ use tokio_util::sync::CancellationToken;
+
+ use super::{
+     ClientConnection, PeerBodyChunk, PeerTransportError,
+     refusal::{Refusal, RefusalEvidence},
+-    wire::{BodySender, ClientRx, ClientTx, ServerRx, ServerTx},
++    wire::{
++        BodySender, ClientRx, ClientRxPrefetch, ClientRxPrefetchControl, ClientTx, ServerRx,
++        ServerTx,
++    },
+ };
+
+ #[cfg(feature = "http3")]
+@@ -336,6 +351,7 @@ struct ClientStreamState {
+     connection: Arc<ClientConnection>,
+     refusal: RefusalEvidence,
+     _isolation: Option<IsolationPermit>,
++    prefetch_gate: Option<Arc<SendFinGate>>,
+ }
+
+ impl ClientStreamState {
+@@ -344,6 +360,212 @@ impl ClientStreamState {
+     }
+ }
+
++struct SendFinGate {
++    finished: AtomicBool,
++    notify: tokio::sync::Notify,
++}
++
++impl SendFinGate {
++    fn new() -> Self {
++        Self {
++            finished: AtomicBool::new(false),
++            notify: tokio::sync::Notify::new(),
++        }
++    }
++
++    fn mark_send_finished(&self) {
++        self.finished.store(true, Ordering::Release);
++        self.notify.notify_waiters();
++    }
++
++    fn is_finished(&self) -> bool {
++        self.finished.load(Ordering::Acquire)
++    }
++
++    async fn wait_for_send_finished(&self) {
++        loop {
++            let notified = self.notify.notified();
++            tokio::pin!(notified);
++            notified.as_mut().enable();
++            if self.finished.load(Ordering::Acquire) {
++                return;
++            }
++            notified.await;
++        }
++    }
++}
++
++enum ClientBodyBudget {
++    Ordinary(StreamLease),
++    BulkPrefetch {
++        body: Arc<BodyBudget>,
++        stream_lease: Option<StreamLease>,
++    },
++}
++
++impl ClientBodyBudget {
++    fn body(&self) -> &Arc<BodyBudget> {
++        match self {
++            Self::Ordinary(lease) => lease,
++            Self::BulkPrefetch { body, .. } => body,
++        }
++    }
++}
++
++enum ClientReceiveBudget {
++    Ordinary(StreamLease),
++    Bulk(Arc<BodyBudget>),
++}
++
++impl ClientReceiveBudget {
++    fn body(&self) -> &Arc<BodyBudget> {
++        match self {
++            Self::Ordinary(lease) => lease,
++            Self::Bulk(body) => body,
++        }
++    }
++}
++
++struct BulkLiveReceive {
++    inner: ClientRx,
++    stream_lease: StreamLease,
++    class_permit: Option<Arc<IsolationPermit>>,
++    max_chunks: Option<NonZeroUsize>,
++}
++
++enum ClientReceiveState {
++    Ordinary(ClientRx),
++    BulkLive(BulkLiveReceive),
++    Worker(ClientPrefetchSession),
++    Draining {
++        chunks: mpsc::Receiver<ReceivedChunk>,
++        after: PrefetchOutcome,
++    },
++    Failed(PeerTransportError),
++    Ended,
++}
++
++// A live receiver resumes after the prefix, and an absent receiver means EOF.
++type PrefetchOutcome = Result<Option<BulkLiveReceive>, PeerTransportError>;
++
++enum ClientReceiveEvent {
++    StartPrefetch {
++        body: Arc<BodyBudget>,
++        soft_idle: Duration,
++        gate: Arc<SendFinGate>,
++        work: AdmissionReservation,
++    },
++    WorkerFinished(PrefetchOutcome),
++    DrainFinished,
++    DirectFinished,
++    Cancel,
++    TakeFailure,
++}
++
++impl ClientReceiveState {
++    fn live_inner_mut(&mut self) -> Option<&mut ClientRx> {
++        match self {
++            Self::Ordinary(inner) => Some(inner),
++            Self::BulkLive(live) => Some(&mut live.inner),
++            Self::Worker(_) | Self::Draining { .. } | Self::Failed(_) | Self::Ended => None,
++        }
++    }
++
++    fn transition(self, event: ClientReceiveEvent) -> (Self, Option<PeerTransportError>) {
++        use ClientReceiveEvent as Event;
++        use ClientReceiveState as State;
++
++        match (self, event) {
++            (
++                State::BulkLive(BulkLiveReceive {
++                    inner,
++                    stream_lease,
++                    class_permit,
++                    max_chunks: Some(max_chunks),
++                    ..
++                }),
++                Event::StartPrefetch {
++                    body,
++                    soft_idle,
++                    gate,
++                    work,
++                },
++            ) => {
++                let (worker, chunks, control) =
++                    ClientRxPrefetch::channel(inner, body, max_chunks, soft_idle);
++                let task = tokio::spawn(run_client_prefetch(
++                    worker,
++                    stream_lease,
++                    class_permit,
++                    gate,
++                    work,
++                ));
++                (
++                    State::Worker(ClientPrefetchSession {
++                        chunks,
++                        control: Some(control),
++                        task,
++                    }),
++                    None,
++                )
++            }
++            (State::BulkLive(live), Event::StartPrefetch { .. }) => (State::BulkLive(live), None),
++            (State::Worker(session), Event::WorkerFinished(after)) => (
++                State::Draining {
++                    chunks: session.chunks,
++                    after,
++                },
++                None,
++            ),
++            (State::Draining { after, .. }, Event::DrainFinished) => (
++                match after {
++                    Ok(Some(live)) => State::BulkLive(live),
++                    Ok(None) => State::Ended,
++                    Err(error) => State::Failed(error),
++                },
++                None,
++            ),
++            (State::BulkLive(_), Event::DirectFinished) => (State::Ended, None),
++            (State::BulkLive(mut live), Event::Cancel) => {
++                live.inner.cancel();
++                (State::Failed(PeerTransportError::Cancelled), None)
++            }
++            (State::Worker(session), Event::Cancel) => {
++                session.task.abort();
++                (State::Failed(PeerTransportError::Cancelled), None)
++            }
++            (State::Draining { after, .. }, Event::Cancel) => {
++                if let Ok(Some(mut live)) = after {
++                    live.inner.cancel();
++                }
++                (State::Failed(PeerTransportError::Cancelled), None)
++            }
++            (State::Failed(error), Event::TakeFailure) => (State::Ended, Some(error)),
++            (state, Event::TakeFailure) => (state, None),
++            (State::Ended, Event::Cancel) => (State::Ended, None),
++            (state, _) => (state, None),
++        }
++    }
++}
++
++async fn run_client_prefetch(
++    worker: ClientRxPrefetch,
++    stream_lease: StreamLease,
++    class_permit: Option<Arc<IsolationPermit>>,
++    gate: Arc<SendFinGate>,
++    _work: AdmissionReservation,
++) -> PrefetchOutcome {
++    let receiver = worker
++        .run(async move { gate.wait_for_send_finished().await })
++        .await?;
++    Ok(receiver.map(|inner| BulkLiveReceive {
++        inner,
++        stream_lease,
++        class_permit,
++        max_chunks: None,
++    }))
++}
++
+ impl RefusalEvidence {
+     fn observe_response_head<T>(&self, result: &Result<T, PeerTransportError>) {
+         self.observe(match result {
+@@ -378,23 +600,62 @@ impl PeerClientStream {
+         budgets: (StreamLease, StreamLease),
+         connection: Arc<ClientConnection>,
+         isolation: Option<IsolationPermit>,
++        bulk_prefetch_chunks: Option<NonZeroUsize>,
+     ) -> Self {
++        let (isolation, send_class_permit, recv_class_permit) = if bulk_prefetch_chunks.is_some() {
++            match isolation {
++                Some(permit) => {
++                    let permit = Arc::new(permit);
++                    (None, Some(Arc::clone(&permit)), Some(permit))
++                }
++                None => (None, None, None),
++            }
++        } else {
++            (isolation, None, None)
++        };
++        let prefetch_gate = bulk_prefetch_chunks.map(|_| Arc::new(SendFinGate::new()));
+         let state = Arc::new(ClientStreamState {
+             connection,
+             refusal: RefusalEvidence::default(),
+             _isolation: isolation,
++            prefetch_gate,
+         });
++        let send_budget = if bulk_prefetch_chunks.is_some() {
++            ClientBodyBudget::BulkPrefetch {
++                body: Arc::clone(&*budgets.0),
++                stream_lease: Some(budgets.0),
++            }
++        } else {
++            ClientBodyBudget::Ordinary(budgets.0)
++        };
++        let (recv_budget, receive) = if let Some(max_chunks) = bulk_prefetch_chunks {
++            (
++                ClientReceiveBudget::Bulk(Arc::clone(&*budgets.1)),
++                ClientReceiveState::BulkLive(BulkLiveReceive {
++                    inner: recv,
++                    stream_lease: budgets.1,
++                    class_permit: recv_class_permit,
++                    max_chunks: Some(max_chunks),
++                }),
++            )
++        } else {
++            (
++                ClientReceiveBudget::Ordinary(budgets.1),
++                ClientReceiveState::Ordinary(recv),
++            )
++        };
+         Self {
+             send: PeerClientSend {
+                 inner: send,
+-                budget: budgets.0,
++                budget: send_budget,
++                class_permit: send_class_permit,
+                 state: Arc::clone(&state),
+                 locally_cancelled: false,
+             },
+             recv: PeerClientRecv {
+-                inner: recv,
+-                budget: budgets.1,
++                budget: recv_budget,
+                 state,
++                receive,
+             },
+         }
+     }
+@@ -460,7 +721,8 @@ impl PeerClientStream {
+ /// Client-side request sender returned by [`PeerClientStream::split`].
+ pub struct PeerClientSend {
+     inner: ClientTx,
+-    budget: StreamLease,
++    budget: ClientBodyBudget,
++    class_permit: Option<Arc<IsolationPermit>>,
+     state: Arc<ClientStreamState>,
+     locally_cancelled: bool,
+ }
+@@ -489,7 +751,7 @@ impl PeerClientSend {
+         let result = self
+             .inner
+             .send_chunk_until(
+-                &self.budget,
++                self.budget.body(),
+                 Instant::now() + self.state.idle_timeout(),
+                 chunk,
+             )
+@@ -534,7 +796,7 @@ impl PeerClientSend {
+     ) -> Result<(), PeerTransportError> {
+         let result = self
+             .inner
+-            .send_body_until(&self.budget, deadline, body)
++            .send_body_until(self.budget.body(), deadline, body)
+             .await;
+         self.observe_result(result)
+     }
+@@ -556,7 +818,17 @@ impl PeerClientSend {
+                 Err(PeerTransportError::Timeout)
+             }
+         };
+-        self.observe_result(result)
++        let result = self.observe_result(result);
++        if result.is_ok()
++            && let ClientBodyBudget::BulkPrefetch { stream_lease, .. } = &mut self.budget
++        {
++            drop(stream_lease.take());
++            drop(self.class_permit.take());
++            if let Some(gate) = self.state.prefetch_gate.as_ref() {
++                gate.mark_send_finished();
++            }
++        }
++        result
+     }
+
+     /// Cancel the request direction.
+@@ -568,9 +840,15 @@ impl PeerClientSend {
+
+ /// Client-side response receiver returned by [`PeerClientStream::split`].
+ pub struct PeerClientRecv {
+-    inner: ClientRx,
+-    budget: StreamLease,
++    budget: ClientReceiveBudget,
+     state: Arc<ClientStreamState>,
++    receive: ClientReceiveState,
++}
++
++struct ClientPrefetchSession {
++    chunks: mpsc::Receiver<ReceivedChunk>,
++    control: Option<ClientRxPrefetchControl>,
++    task: JoinHandle<PrefetchOutcome>,
+ }
+
+ impl PeerClientRecv {
+@@ -600,15 +878,24 @@ impl PeerClientRecv {
+
+     /// Receive response headers before request-end.
+     pub async fn recv_response(&mut self) -> Result<Response<()>, PeerTransportError> {
+-        let waiting = timeout(self.state.idle_timeout(), self.inner.recv_response());
++        let Some(inner) = self.receive.live_inner_mut() else {
++            return Err(PeerTransportError::Cancelled);
++        };
++        let waiting = timeout(self.state.idle_timeout(), inner.recv_response());
+         let result = match self.state.connection.unless_silent(waiting).await {
+             Some(Ok(result)) => result,
+             ended => {
+-                self.inner.cancel();
++                if let Some(inner) = self.receive.live_inner_mut() {
++                    inner.cancel();
++                }
+                 Err(ended.map_or(PeerTransportError::Silent, |_| PeerTransportError::Timeout))
+             }
+         };
+-        self.observe_response_result(result)
++        let result = self.observe_response_result(result);
++        if result.is_ok() {
++            self.start_prefetch();
++        }
++        result
+     }
+
+     /// Receive one bounded response body chunk.
+@@ -650,8 +937,106 @@ impl PeerClientRecv {
+         &mut self,
+         deadline: Instant,
+     ) -> Result<Option<ReceivedChunk>, PeerTransportError> {
+-        let result = self.inner.recv_chunk_until(&self.budget, deadline).await;
+-        self.observe_result(result)
++        loop {
++            if matches!(&self.receive, ClientReceiveState::Ordinary(_)) {
++                let result = match &mut self.receive {
++                    ClientReceiveState::Ordinary(inner) => {
++                        inner.recv_chunk_until(self.budget.body(), deadline).await
++                    }
++                    _ => unreachable!("ordinary receive state remains stable during its read"),
++                };
++                return self.observe_result(result);
++            }
++
++            if matches!(&self.receive, ClientReceiveState::BulkLive(_)) {
++                let result = match &mut self.receive {
++                    ClientReceiveState::BulkLive(live) => {
++                        live.inner
++                            .recv_chunk_until(self.budget.body(), deadline)
++                            .await
++                    }
++                    _ => unreachable!("Bulk live receive state remains stable during its read"),
++                };
++                match self.observe_result(result) {
++                    Ok(Some(chunk)) => {
++                        self.start_prefetch();
++                        return Ok(Some(chunk));
++                    }
++                    Ok(None) => {
++                        self.transition(ClientReceiveEvent::DirectFinished);
++                        return Ok(None);
++                    }
++                    Err(error) => {
++                        self.transition(ClientReceiveEvent::DirectFinished);
++                        return Err(error);
++                    }
++                }
++            }
++
++            if matches!(&self.receive, ClientReceiveState::Worker(_)) {
++                let send_finished = self
++                    .state
++                    .prefetch_gate
++                    .as_ref()
++                    .is_some_and(|gate| gate.is_finished());
++                if !send_finished {
++                    self.finish_prefetch(true, deadline).await?;
++                    continue;
++                }
++                let receive = {
++                    let ClientReceiveState::Worker(session) = &mut self.receive else {
++                        unreachable!("worker receive state remains stable during its read")
++                    };
++                    timeout_at(deadline, session.chunks.recv()).await
++                };
++                match receive {
++                    Ok(Some(chunk)) => return Ok(Some(chunk)),
++                    Ok(None) => {
++                        self.finish_prefetch(false, deadline).await?;
++                        continue;
++                    }
++                    Err(_) => {
++                        self.transition(ClientReceiveEvent::Cancel);
++                        return self.observe_result(Err(PeerTransportError::Timeout));
++                    }
++                }
++            }
++
++            if matches!(&self.receive, ClientReceiveState::Draining { .. }) {
++                let receive = {
++                    let ClientReceiveState::Draining { chunks, .. } = &mut self.receive else {
++                        unreachable!("draining receive state remains stable during its read")
++                    };
++                    timeout_at(deadline, chunks.recv()).await
++                };
++                match receive {
++                    Ok(Some(chunk)) => return Ok(Some(chunk)),
++                    Ok(None) => {
++                        self.transition(ClientReceiveEvent::DrainFinished);
++                        continue;
++                    }
++                    Err(_) => {
++                        self.transition(ClientReceiveEvent::Cancel);
++                        return self.observe_result(Err(PeerTransportError::Timeout));
++                    }
++                }
++            }
++
++            match &self.receive {
++                ClientReceiveState::Failed(_) => {
++                    return Err(self
++                        .transition(ClientReceiveEvent::TakeFailure)
++                        .unwrap_or(PeerTransportError::Cancelled));
++                }
++                ClientReceiveState::Ended => return Ok(None),
++                ClientReceiveState::Ordinary(_) | ClientReceiveState::BulkLive(_) => {
++                    unreachable!("live states were handled above")
++                }
++                ClientReceiveState::Worker(_) | ClientReceiveState::Draining { .. } => {
++                    unreachable!("prefetch receive states were handled above")
++                }
++            }
++        }
+     }
+
+     /// Ask the peer to stop sending the response body.
+@@ -659,7 +1044,94 @@ impl PeerClientRecv {
+         self.state
+             .refusal
+             .observe_response_head(&Err::<(), _>(PeerTransportError::Cancelled));
+-        self.inner.cancel();
++        if let ClientReceiveState::Ordinary(inner) = &mut self.receive {
++            inner.cancel();
++        } else {
++            self.transition(ClientReceiveEvent::Cancel);
++        }
++    }
++
++    fn start_prefetch(&mut self) {
++        if !matches!(
++            &self.receive,
++            ClientReceiveState::BulkLive(BulkLiveReceive {
++                max_chunks: Some(_),
++                ..
++            })
++        ) {
++            return;
++        }
++        let Some(gate) = self.state.prefetch_gate.as_ref().cloned() else {
++            return;
++        };
++        let Ok(work) = self
++            .state
++            .connection
++            .connection_admission
++            .budget()
++            .try_reserve(AdmissionResource::QueuedWork, 1)
++        else {
++            return;
++        };
++        let body = Arc::clone(self.budget.body());
++        self.transition(ClientReceiveEvent::StartPrefetch {
++            body,
++            soft_idle: self.state.idle_timeout(),
++            gate,
++            work,
++        });
++    }
++
++    async fn finish_prefetch(
++        &mut self,
++        request_return: bool,
++        deadline: Instant,
++    ) -> Result<(), PeerTransportError> {
++        let joined = {
++            let ClientReceiveState::Worker(session) = &mut self.receive else {
++                return Ok(());
++            };
++            if request_return && let Some(control) = session.control.take() {
++                control.return_to_foreground();
++            }
++            timeout_at(deadline, &mut session.task).await
++        };
++        let joined = match joined {
++            Ok(joined) => joined,
++            Err(_) => {
++                self.transition(ClientReceiveEvent::Cancel);
++                return self.observe_result(Err(PeerTransportError::Timeout));
++            }
++        };
++        let result = match joined {
++            Ok(result) => result,
++            Err(error) => Err(PeerTransportError::Task(error)),
++        };
++        let result = match result {
++            Ok(completion) => Ok(completion),
++            Err(error) => Err(self
++                .state
++                .connection
++                .observe_stream_result::<()>(Err(error))
++                .expect_err("a prefetch terminal error remains an error")),
++        };
++        self.transition(ClientReceiveEvent::WorkerFinished(result));
++        Ok(())
++    }
++
++    fn transition(&mut self, event: ClientReceiveEvent) -> Option<PeerTransportError> {
++        let state = std::mem::replace(&mut self.receive, ClientReceiveState::Ended);
++        let (state, result) = state.transition(event);
++        self.receive = state;
++        result
++    }
++}
++
++impl Drop for PeerClientRecv {
++    fn drop(&mut self) {
++        if let ClientReceiveState::Worker(session) = &self.receive {
++            session.task.abort();
++        }
+     }
+ }
+
+@@ -771,3 +1243,49 @@ mod refusal_tests {
+         ));
+     }
+ }
++
++#[cfg(test)]
++mod receive_state_tests {
++    use super::*;
++
++    #[test]
++    fn terminal_transition_table_delivers_once_and_cancel_closes_draining_receiver() {
++        let (_, chunks) = mpsc::channel(1);
++        let (state, error) = ClientReceiveState::Draining {
++            chunks,
++            after: Ok(None),
++        }
++        .transition(ClientReceiveEvent::DrainFinished);
++        assert!(error.is_none());
++        assert!(matches!(state, ClientReceiveState::Ended));
++
++        let (state, error) = ClientReceiveState::Draining {
++            chunks: mpsc::channel(1).1,
++            after: Err(PeerTransportError::Timeout),
++        }
++        .transition(ClientReceiveEvent::DrainFinished);
++        assert!(error.is_none());
++        let (state, error) = state.transition(ClientReceiveEvent::TakeFailure);
++        assert!(matches!(&state, ClientReceiveState::Ended));
++        assert!(matches!(error, Some(PeerTransportError::Timeout)));
++        let (state, error) = state.transition(ClientReceiveEvent::TakeFailure);
++        assert!(matches!(state, ClientReceiveState::Ended));
++        assert!(error.is_none());
++
++        let (sender, chunks) = mpsc::channel(1);
++        let (state, error) = ClientReceiveState::Draining {
++            chunks,
++            after: Ok(None),
++        }
++        .transition(ClientReceiveEvent::Cancel);
++        assert!(error.is_none());
++        assert!(matches!(
++            &state,
++            ClientReceiveState::Failed(PeerTransportError::Cancelled)
++        ));
++        assert!(sender.is_closed());
++        let (state, error) = state.transition(ClientReceiveEvent::TakeFailure);
++        assert!(matches!(state, ClientReceiveState::Ended));
++        assert!(matches!(error, Some(PeerTransportError::Cancelled)));
++    }
++}
+diff --git a/crates/tunnel-transport/src/peer/tcp_tests.rs b/crates/tunnel-transport/src/peer/tcp_tests.rs
+index b2ef56074..22d36033d 100644
+--- a/crates/tunnel-transport/src/peer/tcp_tests.rs
++++ b/crates/tunnel-transport/src/peer/tcp_tests.rs
+@@ -702,6 +702,177 @@ async fn a_stream_waiting_for_a_permit_rechecks_pins_before_sending_headers() {
+     assert_eq!(link.usage.streams().available_permits(), 1);
+ }
+
++#[tokio::test]
++async fn bulk_h2_prefetch_waits_for_fin_returns_slots_and_falls_back_at_queue_cap() {
++    use super::super::PeerPolicyId;
++    use mesh_transport::{
++        admission::AdmissionResource,
++        isolation::{IsolationLimits, WorkClass},
++        pool::Dial,
++    };
++    use tokio::sync::{Semaphore, mpsc};
++
++    const BODY: &[u8] = b"held-h2-prefetch";
++    let limits = PeerTransportLimits {
++        max_streams_per_connection: 4,
++        ..PeerTransportLimits::default()
++    };
++    let deadline = Instant::now() + Duration::from_secs(5);
++    let (near, far) = tokio::io::duplex(64 * 1024);
++    let (client, mut server) = tokio::try_join!(
++        shared_h2::client_handshake(
++            near,
++            test_peer_identity(),
++            shared_http2_limits(&limits),
++            deadline,
++        ),
++        shared_h2::server_handshake(
++            far,
++            test_peer_identity(),
++            shared_http2_limits(&limits),
++            deadline,
++        ),
++    )
++    .unwrap();
++    let client_driver = tokio::spawn(client.driver);
++    let (accepted, mut streams) = mpsc::channel(4);
++    let server_driver = tokio::spawn(async move {
++        loop {
++            match server.accept().await {
++                Ok(Some(pending)) => {
++                    let (_, stream) = pending.admit();
++                    if accepted.send(stream).await.is_err() {
++                        return Ok::<(), shared_h2::Error>(());
++                    }
++                }
++                Ok(None) => return Ok(()),
++                Err(error) => return Err(error),
++            }
++        }
++    });
++
++    let (identity, pins) = peer();
++    let destination = PeerDestination::new("127.0.0.1:7".parse().unwrap(), "peer.test");
++    let dial = Dial {
++        key: destination.into_key(PeerPolicyId::unique()),
++        epoch: 0,
++        begin_with: 0,
++        peer_closes: false,
++        deadline,
++        permit: Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
++    };
++    let link = test_pool_link(dial, 1, identity, pins, client.client, &limits);
++    let isolation = IsolationLimits::new(1, 1);
++    assert!(matches!(
++        link.configure_isolation_with_bulk_prefetch(
++            isolation,
++            Some(std::num::NonZeroUsize::new(65).unwrap()),
++        ),
++        Err(PeerTransportError::InvalidLimits)
++    ));
++    link.configure_isolation_with_bulk_prefetch(
++        isolation,
++        Some(std::num::NonZeroUsize::new(2).unwrap()),
++    )
++    .unwrap();
++
++    let request = || {
++        http::Request::builder()
++            .uri("https://peer.test/prefetch")
++            .body(())
++            .unwrap()
++    };
++    let stream = link
++        .open_with_class_until(request(), WorkClass::Bulk, deadline)
++        .await
++        .unwrap();
++    let (mut send, mut receive) = stream.split();
++    let stream = tokio::time::timeout_at(deadline, streams.recv())
++        .await
++        .unwrap()
++        .unwrap();
++    let (mut response, _request) = stream.split();
++    response
++        .send_response(http::Response::new(()))
++        .await
++        .unwrap();
++    assert!(receive.recv_response().await.unwrap().status().is_success());
++    response.send_chunk(Bytes::from_static(BODY)).await.unwrap();
++    response.finish().await.unwrap();
++
++    let admission = link.connection_admission.budget();
++    assert_eq!(link.connection_bytes.load(Ordering::Acquire), 0);
++    assert_eq!(link.isolation_usage().unwrap().bulk.active, 1);
++    assert_eq!(admission.usage().peer.active_streams.used, 1);
++    assert_eq!(admission.usage().global.active_streams.used, 1);
++    assert_eq!(admission.usage().peer.queued_work.used, 1);
++    send.finish().await.unwrap();
++
++    tokio::time::timeout_at(deadline, async {
++        loop {
++            let usage = admission.usage();
++            if usage.peer.active_streams.used == 0
++                && usage.global.active_streams.used == 0
++                && usage.peer.queued_work.used == 0
++                && link.isolation_usage().unwrap().bulk.active == 0
++                && link.connection_bytes.load(Ordering::Acquire) == BODY.len()
++            {
++                break;
++            }
++            tokio::task::yield_now().await;
++        }
++    })
++    .await
++    .expect("H2 prefetch did not finish after request FIN and response EOF");
++
++    // The queued chunk still owns body credit, but cancel drops that prefix
++    // and reports cancellation instead of turning it into a clean EOF.
++    assert_eq!(link.isolation_usage().unwrap().bulk.active, 0);
++    receive.cancel();
++    assert_eq!(link.connection_bytes.load(Ordering::Acquire), 0);
++    assert!(matches!(
++        receive.recv_owned_chunk().await,
++        Err(PeerTransportError::Cancelled)
++    ));
++    assert!(receive.recv_owned_chunk().await.unwrap().is_none());
++
++    let stream = link
++        .open_with_class_until(request(), WorkClass::Bulk, deadline)
++        .await
++        .unwrap();
++    let (mut send, mut receive) = stream.split();
++    let stream = tokio::time::timeout_at(deadline, streams.recv())
++        .await
++        .unwrap()
++        .unwrap();
++    let (mut response, _request) = stream.split();
++    response
++        .send_response(http::Response::new(()))
++        .await
++        .unwrap();
++    response.send_chunk(Bytes::from_static(BODY)).await.unwrap();
++    response.finish().await.unwrap();
++
++    let queued_work_maximum = admission.usage().peer.queued_work.maximum;
++    let held_work = admission
++        .try_reserve(AdmissionResource::QueuedWork, queued_work_maximum)
++        .unwrap();
++    assert!(receive.recv_response().await.unwrap().status().is_success());
++    send.finish().await.unwrap();
++    let body = receive.recv_owned_chunk().await.unwrap().unwrap();
++    assert_eq!(body.as_ref(), BODY);
++    assert_eq!(link.connection_bytes.load(Ordering::Acquire), BODY.len());
++    assert!(receive.recv_owned_chunk().await.unwrap().is_none());
++    assert_eq!(admission.usage().peer.active_streams.used, 0);
++    assert_eq!(admission.usage().global.active_streams.used, 0);
++    drop(held_work);
++    drop(body);
++    assert_eq!(link.connection_bytes.load(Ordering::Acquire), 0);
++
++    server_driver.abort();
++    client_driver.abort();
++}
++
+ #[tokio::test]
+ async fn dial_pool_checks_silence_on_the_requested_link_after_primary_lookup() {
+     use super::super::{PeerAdmission, PeerPolicyId, choice};
+diff --git a/crates/tunnel-transport/src/peer/wire.rs b/crates/tunnel-transport/src/peer/wire.rs
+index 47aa69530..2d40adb23 100644
+--- a/crates/tunnel-transport/src/peer/wire.rs
++++ b/crates/tunnel-transport/src/peer/wire.rs
+@@ -14,15 +14,18 @@
+ //!   capacity refusal. It was not dispatched either, and the connection stays
+ //!   good.
+
+-use std::sync::Arc;
++use std::{num::NonZeroUsize, sync::Arc, time::Duration};
+
+ use bytes::Bytes;
+ use http::Response;
+-use mesh_http::{Body, BodyBudget, LimitExceeded, ReceivedChunk};
++use mesh_http::{Body, BodyBudget, BodyCharge, LimitExceeded, ReceivedChunk};
+ #[cfg(feature = "http3")]
+ use mesh_transport::h3_body;
+ use mesh_transport::http2 as shared_h2;
+-use tokio::time::{Instant, error::Elapsed, timeout_at};
++use tokio::{
++    sync::{mpsc, oneshot},
++    time::{Instant, error::Elapsed, timeout_at},
++};
+
+ use super::PeerTransportError;
+ #[cfg(feature = "http3")]
+@@ -35,11 +38,14 @@ fn ended() -> PeerTransportError {
+     PeerTransportError::H3("the HTTP/2 stream has ended".to_owned())
+ }
+
+-fn finish_h2_receive<R>(
++fn finish_h2_receive<R, F>(
+     body: &mut Option<R>,
+-    budget: &Arc<BodyBudget>,
+     result: Result<Result<Option<Bytes>, PeerTransportError>, Elapsed>,
+-) -> Result<Option<ReceivedChunk>, PeerTransportError> {
++    convert: F,
++) -> Result<Option<ReceivedChunk>, PeerTransportError>
++where
++    F: FnOnce(Bytes) -> Result<ReceivedChunk, LimitExceeded>,
++{
+     let bytes = match result {
+         Ok(result) => result?,
+         Err(_) => {
+@@ -49,7 +55,7 @@ fn finish_h2_receive<R>(
+     };
+     bytes
+         .map(|chunk| {
+-            budget.receive_owned(chunk).inspect_err(|error| {
++            convert(chunk).inspect_err(|error| {
+                 if matches!(error, LimitExceeded::Chunk { .. }) {
+                     *body = None;
+                 }
+@@ -59,6 +65,14 @@ fn finish_h2_receive<R>(
+         .map_err(Into::into)
+ }
+
++fn reserve_prefetch(budget: &Arc<BodyBudget>) -> Result<Option<BodyCharge>, PeerTransportError> {
++    match budget.reserve(budget.max_chunk_bytes()) {
++        Ok(charge) => Ok(Some(charge)),
++        Err(LimitExceeded::Body { .. }) => Ok(None),
++        Err(error) => Err(error.into()),
++    }
++}
++
+ pub(super) fn map_shared_h2_error(error: shared_h2::Error) -> PeerTransportError {
+     match error {
+         shared_h2::Error::Timeout => PeerTransportError::Timeout,
+@@ -246,6 +260,14 @@ pub(super) enum ClientRx {
+     H2(Option<shared_h2::ClientRecv>),
+ }
+
++pub(super) enum PrefetchReceive {
++    /// No chunk was consumed. Credit refusal is returned before polling;
++    /// expiry of a soft idle deadline leaves the live body resumable.
++    Deferred,
++    /// A received chunk, or `None` for clean end of stream.
++    Received(Option<ReceivedChunk>),
++}
++
+ impl ClientRx {
+     pub(super) async fn recv_response(&mut self) -> Result<Response<()>, PeerTransportError> {
+         match self {
+@@ -278,7 +300,50 @@ impl ClientRx {
+                         .map_err(map_shared_h2_error)
+                 })
+                 .await;
+-                finish_h2_receive(body, budget, result)
++                finish_h2_receive(body, result, |chunk| budget.receive_owned(chunk))
++            }
++        }
++    }
++
++    /// Try to read into a full-size reservation. `Deferred` means no chunk
++    /// was consumed: credit refusal happens before transport polling, while a
++    /// soft deadline leaves the polled-but-pending body live for resumption.
++    pub(super) async fn prefetch_chunk_until(
++        &mut self,
++        budget: &Arc<BodyBudget>,
++        deadline: Instant,
++    ) -> Result<PrefetchReceive, PeerTransportError> {
++        if matches!(self, Self::H2(None)) {
++            return Err(ended());
++        }
++        let Some(charge) = reserve_prefetch(budget)? else {
++            return Ok(PrefetchReceive::Deferred);
++        };
++        match self {
++            #[cfg(feature = "http3")]
++            Self::H3(stream) => {
++                match h3_body::client::recv_owned_chunk_reserved_soft_until(
++                    stream, charge, deadline,
++                )
++                .await
++                {
++                    Ok(received) => Ok(PrefetchReceive::Received(received)),
++                    Err(h3_body::Error::Timeout) => Ok(PrefetchReceive::Deferred),
++                    Err(error) => Err(client_body_error(error)),
++                }
++            }
++            Self::H2(body) => {
++                let stream = body.as_mut().ok_or_else(ended)?;
++                let result = stream
++                    .recv_chunk_until(deadline)
++                    .await
++                    .map_err(map_shared_h2_error);
++                match finish_h2_receive(body, Ok(result), move |chunk| charge.into_received(chunk))
++                {
++                    Ok(received) => Ok(PrefetchReceive::Received(received)),
++                    Err(PeerTransportError::Timeout) => Ok(PrefetchReceive::Deferred),
++                    Err(error) => Err(error),
++                }
+             }
+         }
+     }
+@@ -292,6 +357,192 @@ impl ClientRx {
+     }
+ }
+
++/// A bounded reader that owns a client receive half until it reaches EOF,
++/// fails, or has to return the still-live body to a foreground caller.
++pub(super) struct ClientRxPrefetch {
++    receiver: Option<ClientRx>,
++    budget: Arc<BodyBudget>,
++    output: mpsc::Sender<ReceivedChunk>,
++    return_request: oneshot::Receiver<()>,
++    soft_idle: Duration,
++    cancel_on_drop: bool,
++}
++
++/// Ask an active worker to return its live receive half without cancelling
++/// the wire. Dropping the control handle also requests handback. The caller
++/// drains the queued prefix before resuming it.
++pub(super) struct ClientRxPrefetchControl {
++    return_request: Option<oneshot::Sender<()>>,
++}
++
++impl ClientRxPrefetchControl {
++    pub(super) fn return_to_foreground(mut self) {
++        if let Some(return_request) = self.return_request.take() {
++            let _ = return_request.send(());
++        }
++    }
++}
++
++impl ClientRxPrefetch {
++    /// Create a worker and its bounded `ReceivedChunk` queue after response
++    /// headers. The worker waits for the request FIN before reading.
++    pub(super) fn channel(
++        receiver: ClientRx,
++        budget: Arc<BodyBudget>,
++        queue_capacity: NonZeroUsize,
++        soft_idle: Duration,
++    ) -> (Self, mpsc::Receiver<ReceivedChunk>, ClientRxPrefetchControl) {
++        let (output, chunks) = mpsc::channel(queue_capacity.get());
++        let (control, return_request) = oneshot::channel();
++        (
++            Self {
++                receiver: Some(receiver),
++                budget,
++                output,
++                return_request,
++                soft_idle,
++                cancel_on_drop: true,
++            },
++            chunks,
++            ClientRxPrefetchControl {
++                return_request: Some(control),
++            },
++        )
++    }
++
++    /// Read until the queue applies backpressure, body credit is unavailable,
++    /// a soft idle deadline expires, or a terminal body result arrives.
++    /// Dropping the output receiver cancels a pending read and drops this
++    /// worker's wire; dropping the worker future has the same effect.
++    /// Return `None` at EOF or the still-live receiver on handback. Drain the
++    /// closed queue before reading directly from a returned receiver.
++    pub(super) async fn run<F>(
++        mut self,
++        start_gate: F,
++    ) -> Result<Option<ClientRx>, PeerTransportError>
++    where
++        F: std::future::Future<Output = ()> + Send,
++    {
++        tokio::pin!(start_gate);
++        let start = tokio::select! {
++            biased;
++            () = self.output.closed() => PrefetchStart::Cancelled,
++            _ = &mut self.return_request => PrefetchStart::Return,
++            () = &mut start_gate => PrefetchStart::Ready,
++        };
++        match start {
++            PrefetchStart::Ready => {}
++            PrefetchStart::Return => return self.return_receiver(),
++            PrefetchStart::Cancelled => return Err(PeerTransportError::Cancelled),
++        }
++        loop {
++            let slot = tokio::select! {
++                biased;
++                () = self.output.closed() => PrefetchSlot::Cancelled,
++                _ = &mut self.return_request => PrefetchSlot::Return,
++                permit = self.output.clone().reserve_owned() => match permit {
++                    Ok(permit) => PrefetchSlot::Permit(permit),
++                    Err(_) => PrefetchSlot::Cancelled,
++                },
++            };
++            let permit = match slot {
++                PrefetchSlot::Permit(permit) => permit,
++                PrefetchSlot::Return => return self.return_receiver(),
++                PrefetchSlot::Cancelled => return Err(PeerTransportError::Cancelled),
++            };
++            let deadline = Instant::now()
++                .checked_add(self.soft_idle)
++                .ok_or(PeerTransportError::InvalidLimits)?;
++            let output = &self.output;
++            let receiver = self
++                .receiver
++                .as_mut()
++                .expect("live prefetch owns its receive half");
++            let budget = &self.budget;
++            let read = tokio::select! {
++                biased;
++                () = output.closed() => PrefetchRead::Closed,
++                _ = &mut self.return_request => PrefetchRead::Return,
++                result = receiver.prefetch_chunk_until(budget, deadline) => {
++                    PrefetchRead::Read(result)
++                },
++            };
++            let result = match read {
++                PrefetchRead::Closed => return Err(PeerTransportError::Cancelled),
++                PrefetchRead::Return => {
++                    drop(permit);
++                    return self.return_receiver();
++                }
++                PrefetchRead::Read(result) => result,
++            };
++            let result = match result {
++                Ok(result) => result,
++                Err(error) => {
++                    self.cancel_on_drop = false;
++                    self.receiver.take();
++                    return Err(error);
++                }
++            };
++            match result {
++                PrefetchReceive::Deferred => {
++                    drop(permit);
++                    return self.return_receiver();
++                }
++                PrefetchReceive::Received(Some(chunk)) => {
++                    if self.output.is_closed() {
++                        drop((permit, chunk));
++                        return Err(PeerTransportError::Cancelled);
++                    }
++                    permit.send(chunk);
++                }
++                PrefetchReceive::Received(None) => {
++                    drop(permit);
++                    self.cancel_on_drop = false;
++                    self.receiver.take();
++                    return Ok(None);
++                }
++            }
++        }
++    }
++
++    fn return_receiver(&mut self) -> Result<Option<ClientRx>, PeerTransportError> {
++        self.cancel_on_drop = false;
++        let receiver = self
++            .receiver
++            .take()
++            .expect("deferred prefetch returns its live receive half");
++        Ok(Some(receiver))
++    }
++}
++
++enum PrefetchRead {
++    Closed,
++    Return,
++    Read(Result<PrefetchReceive, PeerTransportError>),
++}
++
++enum PrefetchStart {
++    Ready,
++    Return,
++    Cancelled,
++}
++
++enum PrefetchSlot {
++    Permit(mpsc::OwnedPermit<ReceivedChunk>),
++    Return,
++    Cancelled,
++}
++
++impl Drop for ClientRxPrefetch {
++    fn drop(&mut self) {
++        if self.cancel_on_drop
++            && let Some(receiver) = self.receiver.as_mut()
++        {
++            receiver.cancel();
++        }
++    }
++}
++
+ // As for `ClientTx`.
+ #[allow(clippy::large_enum_variant)]
+ pub(super) enum ServerTx {
+@@ -415,7 +666,7 @@ impl ServerRx {
+                         .map_err(server_h2_error)
+                 })
+                 .await;
+-                finish_h2_receive(body, budget, result)
++                finish_h2_receive(body, result, |chunk| budget.receive_owned(chunk))
+             }
+         }
+     }
+@@ -432,6 +683,26 @@ impl ServerRx {
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    use std::sync::atomic::AtomicUsize;
++
++    #[test]
++    fn prefetch_reservation_defers_when_full_chunk_credit_is_unavailable() {
++        let budget = BodyBudget::new(Arc::new(AtomicUsize::new(0)), 2, 2, 2);
++        let held = budget
++            .receive_owned(Bytes::from_static(b"ab"))
++            .expect("initial chunk fits");
++
++        assert!(reserve_prefetch(&budget).unwrap().is_none());
++        assert_eq!((budget.stream_bytes(), budget.connection_bytes()), (2, 2));
++
++        drop(held);
++        let charge = reserve_prefetch(&budget)
++            .unwrap()
++            .expect("released credit admits the full chunk");
++        assert_eq!((budget.stream_bytes(), budget.connection_bytes()), (2, 2));
++        drop(charge);
++        assert_eq!((budget.stream_bytes(), budget.connection_bytes()), (0, 0));
++    }
+
+     #[test]
+     fn shared_http2_outcomes_keep_the_peer_transport_result_typed() {
+diff --git a/crates/tunnel-transport/src/peer_resolver_lifecycle_tests.rs b/crates/tunnel-transport/src/peer_resolver_lifecycle_tests.rs
+index 3710f2c8e..fbc38baf5 100644
+--- a/crates/tunnel-transport/src/peer_resolver_lifecycle_tests.rs
++++ b/crates/tunnel-transport/src/peer_resolver_lifecycle_tests.rs
+@@ -231,6 +231,107 @@ async fn tiny_body_budget_preserves_http3_control_and_header_progress() -> TestR
+     result?
+ }
+
++#[tokio::test]
++async fn bulk_h3_prefetch_waits_for_fin_and_returns_slots_while_body_credit_is_held() -> TestResult
++{
++    use mesh_transport::isolation::{IsolationLimits, WorkClass};
++
++    let peer_limits = limits();
++    let Endpoints {
++        server,
++        client,
++        destination,
++        pins,
++    } = endpoints(&peer_limits)?;
++    let send_body = Arc::new(Notify::new());
++    let body_sent = Arc::new(Notify::new());
++    let body_gate = Arc::clone(&send_body);
++    let body_complete = Arc::clone(&body_sent);
++    let peer = PeerServer::new_with_pin_provider(
++        server,
++        pins,
++        peer_limits,
++        |_: &TlsIdentity, _: &Request<()>| true,
++        move |_: TlsIdentity, _: Request<()>, mut stream: PeerServerStream| {
++            let body_gate = Arc::clone(&body_gate);
++            let body_complete = Arc::clone(&body_complete);
++            async move {
++                stream.send_response(Response::new(())).await?;
++                body_gate.notified().await;
++                stream.send_chunk(Bytes::from_static(BODY)).await?;
++                stream.finish().await?;
++                body_complete.notify_one();
++                Ok(())
++            }
++        },
++    )?;
++    let stop = CancellationToken::new();
++    let task = tokio::spawn(peer.serve(stop.clone()));
++    let result = timeout(BOUND, async {
++        let connection = client.connect(destination).await?;
++        assert!(matches!(
++            connection.configure_isolation_with_bulk_prefetch(
++                IsolationLimits::new(1, 1),
++                std::num::NonZeroUsize::new(65).unwrap(),
++            ),
++            Err(PeerTransportError::InvalidLimits)
++        ));
++        connection.configure_isolation_with_bulk_prefetch(
++            IsolationLimits::new(1, 1),
++            std::num::NonZeroUsize::new(2).unwrap(),
++        )?;
++        let stream = connection
++            .open_with_class(request("bulk-prefetch"), WorkClass::Bulk)
++            .await?;
++        let (mut send, mut receive) = stream.split();
++
++        assert!(receive.recv_response().await?.status().is_success());
++        send_body.notify_one();
++        body_sent.notified().await;
++
++        // The response is on the wire, but the worker must still be parked
++        // behind the request FIN gate.
++        assert_eq!(connection.body_bytes_charged(), 0);
++        assert_eq!(connection.isolation_usage().unwrap().bulk.active, 1);
++        let admission = connection.inner.connection_admission.budget();
++        assert_eq!(admission.usage().peer.active_streams.used, 1);
++        assert_eq!(admission.usage().peer.queued_work.used, 1);
++
++        send.finish().await?;
++        timeout(BOUND, async {
++            loop {
++                let usage = admission.usage();
++                if usage.peer.active_streams.used == 0
++                    && usage.global.active_streams.used == 0
++                    && usage.peer.queued_work.used == 0
++                    && connection.isolation_usage().unwrap().bulk.active == 0
++                    && connection.body_bytes_charged() == BODY.len()
++                {
++                    break;
++                }
++                tokio::task::yield_now().await;
++            }
++        })
++        .await?;
++
++        let held = receive
++            .recv_owned_chunk()
++            .await?
++            .ok_or("prefetched H3 body was absent")?;
++        assert_eq!(held.as_ref(), BODY);
++        assert_eq!(connection.body_bytes_charged(), BODY.len());
++        assert!(receive.recv_owned_chunk().await?.is_none());
++        drop(held);
++        assert_eq!(connection.body_bytes_charged(), 0);
++        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
++    })
++    .await;
++    stop.cancel();
++    timeout(BOUND, client.shutdown()).await??;
++    timeout(BOUND, task).await???;
++    result?
++}
++
+ fn request(path: &str) -> Request<()> {
+     Request::builder()
+         .uri(format!("https://localhost/{path}"))
+diff --git a/scripts/mesh-mixed-load.py b/scripts/mesh-mixed-load.py
+index e1452c07a..d027b0a60 100755
+--- a/scripts/mesh-mixed-load.py
++++ b/scripts/mesh-mixed-load.py
+@@ -1016,6 +1016,9 @@ def run_loopback(args, binary, revision, phase, mode, isolation, work_dir):
+         })
+     fields = [field for key, value in options.items() for field in (f"--{key}", str(value))]
+     client_fields = ["--peer-measure", "1"] if peer_measure else []
++    prefetch_chunks = getattr(args, "candidate_bulk_prefetch_chunks", None)
++    if peer_measure and isolation and prefetch_chunks is not None:
++        client_fields += ["--bulk-prefetch-chunks", str(prefetch_chunks)]
+     row, client, server = runner["run_local"](
+         artifact, certs, phase, mode=native_mode, options=fields,
+         client_options=client_fields, timeout=args.trial_timeout_s,
+@@ -1024,6 +1027,8 @@ def run_loopback(args, binary, revision, phase, mode, isolation, work_dir):
+         row["failed"] = "missing process CPU or peak RSS"
+     attach_process_usage(row, client, server)
+     if peer_measure:
++        if prefetch_chunks is not None:
++            row["bulk_prefetch_chunks"] = prefetch_chunks if isolation else 0
+         row["native_mode"] = native_mode
+         row["mode"] = mode
+         row["actual_dials"] = row.get("dials")
+@@ -1249,6 +1254,8 @@ def parser() -> argparse.ArgumentParser:
+                         help="explicit peer charged-byte budget; requires --peer-measure")
+     result.add_argument("--peer-measure", action="store_true",
+                         help="opt in to real PeerClient admission measurements on loopback")
++    result.add_argument("--candidate-bulk-prefetch-chunks", type=positive_int,
++                        help="enable bounded Bulk prefetch on only the isolated peer candidate")
+     result.add_argument("--workers", type=positive_int, default=2)
+     result.add_argument("--call-c", type=positive_int, default=2)
+     result.add_argument("--call-in", type=nonnegative_int, default=256)
+@@ -1320,6 +1327,9 @@ def validate_args(args: argparse.Namespace) -> tuple[list[str], list[str]]:
+     for path in (args.baseline_out, args.candidate_out):
+         if os.path.lexists(path) or not path.parent.is_dir():
+             raise ValueError(f"choose a new output path in an existing directory: {path}")
++    prefetch_chunks = getattr(args, "candidate_bulk_prefetch_chunks", None)
++    if prefetch_chunks is not None and (not args.peer_measure or not 1 <= prefetch_chunks <= 64):
++        raise ValueError("--candidate-bulk-prefetch-chunks requires --peer-measure and 1..=64 chunks")
+     if args.peer_measure:
+         if args.link != "loopback":
+             raise ValueError("--peer-measure requires --link loopback; shaped namespace scheduling is not peer admission")
+@@ -1404,6 +1414,8 @@ def validate_args(args: argparse.Namespace) -> tuple[list[str], list[str]]:
+             "queue_slots": args.queue_slots,
+             "conn_window": args.conn_window,
+         })
++    if prefetch_chunks is not None:
++        settings["candidate_bulk_prefetch_chunks"] = prefetch_chunks
+     if args.link == "loopback":
+         settings["host"] = {"system": platform.system(), "release": platform.release(),
+                             "arch": platform.machine(), "cpus": os.cpu_count()}
+diff --git a/scripts/test_mesh_mixed_load.py b/scripts/test_mesh_mixed_load.py
+index a1da75852..3da2fc1a1 100644
+--- a/scripts/test_mesh_mixed_load.py
++++ b/scripts/test_mesh_mixed_load.py
+@@ -497,7 +497,18 @@ class MixedLoadReportTests(unittest.TestCase):
+                 "variant=unisolated,match=cccccccccccccccccccccccc,repeat=1",
+                 "h2", 0, work_dir,
+             )
+-        self.assertEqual(len(calls), 1)
++            args.candidate_bulk_prefetch_chunks = 32
++            baseline = mesh.run_loopback(
++                args, Path(mesh.sys.executable), self.REVISION, "phase", "h2", 0, work_dir,
++            )
++            candidate = mesh.run_loopback(
++                args, Path(mesh.sys.executable), self.REVISION, "phase", "h2", 1, work_dir,
++            )
++        self.assertEqual(len(calls), 3)
++        self.assertEqual(calls[1][5], ["--peer-measure", "1"])
++        self.assertEqual(calls[2][5], ["--peer-measure", "1", "--bulk-prefetch-chunks", "32"])
++        self.assertEqual(baseline["bulk_prefetch_chunks"], 0)
++        self.assertEqual(candidate["bulk_prefetch_chunks"], 32)
+         item, _certs, _phase, mode, argv_options, client_options, timeout = calls[0]
+         self.assertEqual(mode, "http2")
+         self.assertEqual(item[2], "relay")

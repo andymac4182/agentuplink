@@ -163,6 +163,30 @@ stream slot. The frozen gate still failed 10 of 48 throughput checks
 and 3 of 32 RPC p99 checks. Keep isolation opt-in.
 
 
+### Unpaused comparison with and without prefetch
+
+A [27-window diagnostic](evidence/mesh-mixed/bounded-prefetch-unpaused-attribution.json)
+ran shared admission, isolation alone, and isolation with prefetch on
+the same release binary. The comparison rotated arm order in each of
+three rounds. It reused the original H2 bulk upload, H2 bulk download,
+and H3 RPC-only phases.
+
+| Profile | Isolation / shared | Prefetch / shared | Prefetch / isolation |
+| --- | ---: | ---: | ---: |
+| H2 bulk upload | 91.27–93.08% | 91.58–92.87% | 99.39–100.35% |
+| H2 bulk download | 92.13–92.54% | 90.00–91.99% | 97.69–99.46% |
+
+Both isolated H2 arms missed the 95% floor in every repeat. The gap
+already occurs with prefetch off and seven bulk slots. H3 RPC-only never
+started a prefetch worker because it opened no bulk streams. One round
+still missed the RPC p99 limit in the arm configured for prefetch.
+
+The [experiment patch](experiments/bounded-bulk-prefetch.patch) applies
+to `8516c48e2`. Applying it reproduced the
+tracked tree of the pinned benchmark revision. This preserves the
+candidate for reproduction while the frozen gate stays open.
+
+
 ## Eight-stream holdout
 
 The split pool missed **1 of 32 latency limits** and
