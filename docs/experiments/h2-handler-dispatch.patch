@@ -1,0 +1,292 @@
+diff --git a/crates/tunnel-transport/examples/mesh_bench/carrier.rs b/crates/tunnel-transport/examples/mesh_bench/carrier.rs
+index ff0e8ff8f..2c8e475d0 100644
+--- a/crates/tunnel-transport/examples/mesh_bench/carrier.rs
++++ b/crates/tunnel-transport/examples/mesh_bench/carrier.rs
+@@ -15,0 +16,3 @@ use std::{
++#[cfg(unix)]
++use std::sync::OnceLock;
++
+@@ -42,0 +46,3 @@ use tunnel_transport::{
++#[cfg(unix)]
++use tunnel_transport::PeerServerDiagnostics;
++
+@@ -78,0 +85,4 @@ struct H2ServerPhaseReporter {
++    #[cfg(unix)]
++    dispatch_diagnostic: bool,
++    #[cfg(unix)]
++    server_diagnostics: OnceLock<Arc<PeerServerDiagnostics>>,
+@@ -92 +102 @@ impl H2ServerPhaseReporter {
+-    fn new() -> Self {
++    fn new(dispatch_diagnostic: bool) -> Self {
+@@ -93,0 +104,4 @@ impl H2ServerPhaseReporter {
++            #[cfg(unix)]
++            dispatch_diagnostic,
++            #[cfg(unix)]
++            server_diagnostics: OnceLock::new(),
+@@ -105,0 +120,6 @@ impl H2ServerPhaseReporter {
++    #[cfg(unix)]
++    fn set_server_diagnostics(&self, diagnostics: Arc<PeerServerDiagnostics>) {
++        diagnostics.enable_http2_dispatch_diagnostics();
++        let _ = self.server_diagnostics.set(diagnostics);
++    }
++
+@@ -183 +203,20 @@ impl H2ServerPhaseReporter {
+-        report.push_str("}}");
++        report.push('}');
++        if self.dispatch_diagnostic {
++            let dispatch = self
++                .server_diagnostics
++                .get()
++                .and_then(|diagnostics| diagnostics.http2_dispatch_snapshot())
++                .expect("enabled dispatch diagnostics were installed before readiness");
++            let _ = write!(
++                report,
++                ",\"h2_dispatch\":{{\"scheduled_handlers\":{},\
++                 \"sampled_handlers\":{},\"first_poll\":{{\"count\":{},\
++                 \"sum_ns\":{},\"max_ns\":{}}}}}",
++                dispatch.scheduled_handlers,
++                dispatch.sampled_handlers,
++                dispatch.first_poll.count,
++                dispatch.first_poll.sum_ns,
++                dispatch.first_poll.max_ns,
++            );
++        }
++        report.push('}');
+@@ -1375,0 +1415,15 @@ pub async fn serve(options: &Options, listen: SocketAddr) -> Result<(), Error> {
++    let dispatch_diagnostic = match options.0.get("h2-dispatch-diagnostic").map(String::as_str) {
++        None | Some("0") => false,
++        Some("1") => true,
++        Some(_) => return Err("--h2-dispatch-diagnostic must be 0 or 1".into()),
++    };
++    if dispatch_diagnostic
++        && (tuning.mode != "http2"
++            || tuning.adapter == "standalone"
++            || !options.0.contains_key("h2-server-phase-out"))
++    {
++        return Err(
++            "--h2-dispatch-diagnostic requires native --mode http2 and --h2-server-phase-out"
++                .into(),
++        );
++    }
+@@ -1412,5 +1466 @@ pub async fn serve(options: &Options, listen: SocketAddr) -> Result<(), Error> {
+-            .map(|_| Arc::new(H2ServerPhaseReporter::new()));
+-        #[cfg(unix)]
+-        if let (Some(path), Some(reporter)) = (&phase_report_path, &phase_reporter) {
+-            register_h2_phase_signal(path.clone(), Arc::clone(reporter))?;
+-        }
++            .map(|_| Arc::new(H2ServerPhaseReporter::new(dispatch_diagnostic)));
+@@ -1455,0 +1506,7 @@ pub async fn serve(options: &Options, listen: SocketAddr) -> Result<(), Error> {
++        #[cfg(unix)]
++        if let (Some(path), Some(reporter)) = (&phase_report_path, &phase_reporter) {
++            if dispatch_diagnostic {
++                reporter.set_server_diagnostics(server.diagnostics());
++            }
++            register_h2_phase_signal(path.clone(), Arc::clone(reporter))?;
++        }
+diff --git a/crates/tunnel-transport/examples/mesh_bench/main.rs b/crates/tunnel-transport/examples/mesh_bench/main.rs
+index 7472bf5cb..1e9c38a82 100644
+--- a/crates/tunnel-transport/examples/mesh_bench/main.rs
++++ b/crates/tunnel-transport/examples/mesh_bench/main.rs
+@@ -111,0 +112,16 @@ fn main() -> Result<(), Error> {
++    let dispatch_diagnostic = match options.0.get("h2-dispatch-diagnostic").map(String::as_str) {
++        None | Some("0") => false,
++        Some("1") => true,
++        Some(_) => return Err("--h2-dispatch-diagnostic must be 0 or 1".into()),
++    };
++    if dispatch_diagnostic {
++        if command != "server"
++            || options.text("mode", "h3") != "http2"
++            || options.text("adapter", "relay") != "relay"
++        {
++            return Err("--h2-dispatch-diagnostic requires the native HTTP/2 relay server".into());
++        }
++        if !options.0.contains_key("h2-server-phase-out") {
++            return Err("--h2-dispatch-diagnostic requires --h2-server-phase-out".into());
++        }
++    }
+diff --git a/crates/tunnel-transport/src/lib.rs b/crates/tunnel-transport/src/lib.rs
+index 47baec779..d09a033f3 100644
+--- a/crates/tunnel-transport/src/lib.rs
++++ b/crates/tunnel-transport/src/lib.rs
+@@ -44,4 +44,4 @@ pub use peer::{
+-    PeerServerRecv, PeerServerSend, PeerServerStats, PeerServerStream, PeerTcpListener,
+-    PeerTransportError, PeerTransportLimits, PeerTransportOpenStage, PeerTunnelConnectFuture,
+-    PeerTunnelConnector, PeerTunnelIo, PeerTunnelRoute, PeerTunnelStream, SharedPeerPins,
+-    UnknownPeerCarrier, connect_wss_peer_tunnel,
++    PeerServerHttp2DispatchStats, PeerServerHttp2FirstPollStats, PeerServerRecv, PeerServerSend,
++    PeerServerStats, PeerServerStream, PeerTcpListener, PeerTransportError, PeerTransportLimits,
++    PeerTransportOpenStage, PeerTunnelConnectFuture, PeerTunnelConnector, PeerTunnelIo,
++    PeerTunnelRoute, PeerTunnelStream, SharedPeerPins, UnknownPeerCarrier, connect_wss_peer_tunnel,
+diff --git a/crates/tunnel-transport/src/peer.rs b/crates/tunnel-transport/src/peer.rs
+index 2d0eaa673..d8bb44038 100644
+--- a/crates/tunnel-transport/src/peer.rs
++++ b/crates/tunnel-transport/src/peer.rs
+@@ -46 +46,4 @@ pub use connection::{
+-pub use drain::{PeerServerConnectionStats, PeerServerDiagnostics, PeerServerStats};
++pub use drain::{
++    PeerServerConnectionStats, PeerServerDiagnostics, PeerServerHttp2DispatchStats,
++    PeerServerHttp2FirstPollStats, PeerServerStats,
++};
+diff --git a/crates/tunnel-transport/src/peer/drain.rs b/crates/tunnel-transport/src/peer/drain.rs
+index 2b5ebc4bd..e4a83a82f 100644
+--- a/crates/tunnel-transport/src/peer/drain.rs
++++ b/crates/tunnel-transport/src/peer/drain.rs
+@@ -6,2 +6,2 @@ use std::{
+-        Arc,
+-        atomic::{AtomicUsize, Ordering},
++        Arc, OnceLock,
++        atomic::{AtomicU64, AtomicUsize, Ordering},
+@@ -193,0 +194,22 @@ pub struct PeerServerStats {
++/// Aggregate timing for the first poll of sampled native HTTP/2 handlers.
++#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
++pub struct PeerServerHttp2FirstPollStats {
++    /// Number of sampled handlers whose task was polled.
++    pub count: u64,
++    /// Sum of schedule-to-first-poll durations in nanoseconds.
++    pub sum_ns: u64,
++    /// Largest schedule-to-first-poll duration in nanoseconds.
++    pub max_ns: u64,
++}
++
++/// Bounded scheduling observations for native HTTP/2 server handlers.
++#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
++pub struct PeerServerHttp2DispatchStats {
++    /// Admitted requests whose existing handler future was scheduled.
++    pub scheduled_handlers: u64,
++    /// Every 64th scheduled request selected for timing.
++    pub sampled_handlers: u64,
++    /// First-poll timings observed for selected tasks.
++    pub first_poll: PeerServerHttp2FirstPollStats,
++}
++
+@@ -285,0 +308,66 @@ impl CloseMarker {
++/// Fixed-size first-poll aggregate for sampled handlers.
++#[derive(Default)]
++struct FirstPollCounter {
++    count: AtomicU64,
++    sum_ns: AtomicU64,
++    max_ns: AtomicU64,
++}
++
++impl FirstPollCounter {
++    fn record(&self, elapsed_ns: u64) {
++        self.count.fetch_add(1, Ordering::Relaxed);
++        self.sum_ns.fetch_add(elapsed_ns, Ordering::Relaxed);
++        self.max_ns.fetch_max(elapsed_ns, Ordering::Relaxed);
++    }
++
++    fn snapshot(&self) -> PeerServerHttp2FirstPollStats {
++        PeerServerHttp2FirstPollStats {
++            count: self.count.load(Ordering::Relaxed),
++            sum_ns: self.sum_ns.load(Ordering::Relaxed),
++            max_ns: self.max_ns.load(Ordering::Relaxed),
++        }
++    }
++}
++
++/// Fixed-size per-server counter used only when explicitly enabled.
++pub(super) struct PeerServerHttp2DispatchDiagnostics {
++    scheduled_handlers: AtomicU64,
++    sampled_handlers: AtomicU64,
++    first_poll: FirstPollCounter,
++}
++
++impl PeerServerHttp2DispatchDiagnostics {
++    fn new() -> Self {
++        Self {
++            scheduled_handlers: AtomicU64::new(0),
++            sampled_handlers: AtomicU64::new(0),
++            first_poll: FirstPollCounter::default(),
++        }
++    }
++
++    pub(super) fn schedule(&self) -> Option<std::time::Instant> {
++        let ordinal = self
++            .scheduled_handlers
++            .fetch_add(1, Ordering::Relaxed)
++            .saturating_add(1);
++        if !ordinal.is_multiple_of(64) {
++            return None;
++        }
++        self.sampled_handlers.fetch_add(1, Ordering::Relaxed);
++        Some(std::time::Instant::now())
++    }
++
++    pub(super) fn record_first_poll(&self, scheduled_at: std::time::Instant) {
++        let elapsed_ns = u64::try_from(scheduled_at.elapsed().as_nanos()).unwrap_or(u64::MAX);
++        self.first_poll.record(elapsed_ns);
++    }
++
++    fn snapshot(&self) -> PeerServerHttp2DispatchStats {
++        PeerServerHttp2DispatchStats {
++            scheduled_handlers: self.scheduled_handlers.load(Ordering::Relaxed),
++            sampled_handlers: self.sampled_handlers.load(Ordering::Relaxed),
++            first_poll: self.first_poll.snapshot(),
++        }
++    }
++}
++
+@@ -289 +377 @@ impl CloseMarker {
+-/// unauthenticated endpoint.  At most `max_connections` entries are retained:
++/// unauthenticated endpoint. At most `max_connections` entries are retained:
+@@ -292 +380,2 @@ impl CloseMarker {
+-/// registered.
++/// registered. Optional HTTP/2 dispatch diagnostics use a single fixed-size
++/// aggregate enabled explicitly with [`Self::enable_http2_dispatch_diagnostics`].
+@@ -294 +383 @@ impl CloseMarker {
+-/// Each cell is written only by the connection task that holds its
++/// Each connection cell is written only by the connection task that holds its
+@@ -298,0 +388 @@ pub struct PeerServerDiagnostics {
++    http2_dispatch: OnceLock<Arc<PeerServerHttp2DispatchDiagnostics>>,
+@@ -330,0 +421 @@ impl PeerServerDiagnostics {
++            http2_dispatch: OnceLock::new(),
+@@ -338,0 +430,17 @@ impl PeerServerDiagnostics {
++    /// Enable fixed-size native HTTP/2 handler scheduling counters.
++    ///
++    /// Counters are disabled by default and are intended for bounded
++    /// diagnostic runs rather than always-on telemetry. Enable before serving;
++    /// each TCP connection captures the optional reporter when it starts.
++    pub fn enable_http2_dispatch_diagnostics(&self) {
++        self.http2_dispatch
++            .get_or_init(|| Arc::new(PeerServerHttp2DispatchDiagnostics::new()));
++    }
++
++    /// Return native HTTP/2 handler scheduling counters when enabled.
++    pub fn http2_dispatch_snapshot(&self) -> Option<PeerServerHttp2DispatchStats> {
++        self.http2_dispatch
++            .get()
++            .map(|diagnostics| diagnostics.snapshot())
++    }
++
+@@ -381,0 +490,6 @@ impl DiagnosticsSlot {
++    pub(super) fn http2_dispatch_diagnostics(
++        &self,
++    ) -> Option<Arc<PeerServerHttp2DispatchDiagnostics>> {
++        self.diagnostics.http2_dispatch.get().cloned()
++    }
++
+diff --git a/crates/tunnel-transport/src/peer/tcp.rs b/crates/tunnel-transport/src/peer/tcp.rs
+index e3b359a38..fba0c1981 100644
+--- a/crates/tunnel-transport/src/peer/tcp.rs
++++ b/crates/tunnel-transport/src/peer/tcp.rs
+@@ -1440,0 +1441,7 @@ where
++    let h2_dispatch = if carrier == PeerCarrier::Http2 {
++        lease
++            .as_ref()
++            .and_then(DiagnosticsSlot::http2_dispatch_diagnostics)
++    } else {
++        None
++    };
+@@ -1526,0 +1534,8 @@ where
++                let dispatch_started = h2_dispatch
++                    .as_ref()
++                    .and_then(|dispatch| dispatch.schedule());
++                let dispatch_sample = dispatch_started.and_then(|scheduled_at| {
++                    h2_dispatch
++                        .as_ref()
++                        .map(|dispatch| (Arc::clone(dispatch), scheduled_at))
++                });
+@@ -1534,0 +1550,3 @@ where
++                        if let Some((dispatch, scheduled_at)) = dispatch_sample {
++                            dispatch.record_first_poll(scheduled_at);
++                        }

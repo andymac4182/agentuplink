@@ -787,6 +787,34 @@ The absolute throughput gains persisted with terminal DATA. Both
 builds still missed all eight original throughput floors. The
 composition remains a diagnostic experiment.
 
+### Time the first poll of the native H2 request task
+
+The [request dispatch patch](experiments/h2-handler-dispatch.patch)
+applies after restoring the [server phase probe](experiments/h2-server-phases.patch).
+With `--h2-dispatch-diagnostic 1`, the server samples every 64th
+request scheduled on its existing task set after the initial stream
+or queue reservation. A sample starts before the task is assembled
+and ends at its first poll, before any wait for a queued admission.
+The benchmark includes the aggregate in the existing server phase
+report.
+
+All [32 matched windows](evidence/mesh-mixed/h2-handler-dispatch.json)
+verified 2,466,987 in-window operations and 256 in drain. All 19,239
+sampled tasks reached their first poll. Both arms retained the phase
+probes and used the same binary. Formatting, strict focused Clippy,
+25 socketless tests and three CLI rejection checks passed.
+
+| Profile | Dispatch to first poll, shared / isolated | Probe off median isolated/shared rate | Probe on median isolated/shared rate |
+| --- | ---: | ---: | ---: |
+| Bulk upload | 12.94 / 11.59 µs | 92.73% | 94.05% |
+| Bulk download | 10.75 / 9.18 µs | 92.32% | 93.01% |
+
+Each time is the median of the four window means. The first poll
+arrived sooner in the isolated arm on both profiles, so this stage
+does not show a selective isolated-arm penalty. One of eight floors
+passed with the probe off and two with it on. These receipts leave
+the frozen holdout open.
+
 ## Eight-stream holdout
 
 The split pool missed **1 of 32 latency limits** and
