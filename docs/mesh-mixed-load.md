@@ -306,6 +306,26 @@ workloads, class limits and 95% throughput floors were unchanged.
 Each binary cleared two of eight floors. The receive change stays
 experimental and the complete holdout remains open.
 
+### Ready H2 send queue permits
+
+The [ready permit experiment](experiments/h2-ready-send-queue.patch) tries
+the private per-stream queue permit immediately. When permits are exhausted,
+the original deadline-bound acquisition still applies. The shared byte
+charge remains attached until the transport drops the queued data. Apply
+the patch with `git apply --unidiff-zero` at `9732adb07`.
+
+The [matched screen](evidence/mesh-mixed/h2-ready-send-queue.json) validated
+all 32 windows at the frozen offer, class limits and throughput floors.
+Formatting, strict Clippy, ten in-memory tests and nine H2 socket tests passed.
+
+| H2 workload | Lazy receive median ratio | Ready queue median ratio | Original floor |
+| --- | ---: | ---: | ---: |
+| Bulk upload | 93.2% | 93.8% | 95% |
+| Bulk download | 90.9% | 92.1% | 95% |
+
+Both builds cleared one of eight floors. The patch remains experimental,
+and the frozen holdout stays open.
+
 ## Eight-stream holdout
 
 The split pool missed **1 of 32 latency limits** and

@@ -1,0 +1,59 @@
+diff --git a/crates/mesh-transport/src/http2/queued.rs b/crates/mesh-transport/src/http2/queued.rs
+index 3aa563312..997a1cfa5 100644
+--- a/crates/mesh-transport/src/http2/queued.rs
++++ b/crates/mesh-transport/src/http2/queued.rs
+@@ -11 +11 @@ use tokio::{
+-    sync::{OwnedSemaphorePermit, Semaphore},
++    sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError},
+@@ -51,4 +51,14 @@ impl SendQueue {
+-        let permit = timeout_at(deadline, queue.clone().acquire_many_owned(units))
+-            .await
+-            .map_err(|_| Error::Timeout)?
+-            .map_err(|_| Error::StreamEnded)?;
++        // The deadline check above still precedes this attempt. This semaphore
++        // is private to one send half, and `charge` holds its exclusive mutable
++        // borrow while waiting. No FIFO waiter can coexist with this immediate
++        // attempt, so try-acquire cannot bypass one.
++        let permit = match queue.clone().try_acquire_many_owned(units) {
++            Ok(permit) => permit,
++            Err(TryAcquireError::NoPermits) => {
++                timeout_at(deadline, queue.clone().acquire_many_owned(units))
++                    .await
++                    .map_err(|_| Error::Timeout)?
++                    .map_err(|_| Error::StreamEnded)?
++            }
++            Err(TryAcquireError::Closed) => return Err(Error::StreamEnded),
++        };
+@@ -201,0 +212,32 @@ mod tests {
++
++    #[tokio::test(start_paused = true)]
++    async fn expired_deadline_wins_over_an_immediately_available_queue_permit() {
++        let budget = budget();
++        let semaphore = Arc::new(Semaphore::new(4));
++        let mut queue = SendQueue(Some(Arc::clone(&semaphore)));
++
++        assert_eq!(
++            queue
++                .charge(Bytes::from_static(b"abcd"), Instant::now(), &budget, 4)
++                .await,
++            Err(Error::Timeout)
++        );
++        assert_eq!(semaphore.available_permits(), 4);
++        assert_eq!((budget.stream_bytes(), budget.connection_bytes()), (0, 0));
++    }
++
++    #[tokio::test(start_paused = true)]
++    async fn closed_ready_queue_preserves_stream_ended_error() {
++        let budget = budget();
++        let semaphore = Arc::new(Semaphore::new(4));
++        semaphore.close();
++        let mut queue = SendQueue(Some(semaphore));
++
++        assert_eq!(
++            queue
++                .charge(Bytes::from_static(b"abcd"), deadline(), &budget, 4)
++                .await,
++            Err(Error::StreamEnded)
++        );
++        assert_eq!((budget.stream_bytes(), budget.connection_bytes()), (0, 0));
++    }

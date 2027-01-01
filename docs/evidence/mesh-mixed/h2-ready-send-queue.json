@@ -1,0 +1,185 @@
+{
+  "candidate_binary_sha256": "f1d5815fbb62ad6963651ebf2e754e1dc44cec91a751b455dacbcddb3ee755d5",
+  "candidate_revision": "0298dfd9d47a04d17443437228e20e8a6b6b1fd4",
+  "completed_at": "2027-01-01T15:10:38Z",
+  "host": {
+    "load_1m_end": 4.6,
+    "load_1m_start": 1.58,
+    "mbx_reserved_cpus": 8
+  },
+  "in_memory_tests_passed": 10,
+  "in_window_verified_bulk_operations": 2485671,
+  "log_sha256": "3985db0f2b058a02f285ccbdb99b7dbb5ec2c065ad8941dd6c8291c034cfd80f",
+  "median_isolated_over_shared": {
+    "prior": {
+      "bulk-down": 0.9089239663727215,
+      "bulk-up": 0.9317195872274526
+    },
+    "ready_queue": {
+      "bulk-down": 0.920982049316949,
+      "bulk-up": 0.9378656949614845
+    }
+  },
+  "patch_sha256": "27c81737dc379274b4aca79d87588fe3853b6886ef5d7bd5543f4ffd70b22591",
+  "policy_sha256": "77c66769c99bb97a83f8ccce9646ea39f0835c025c18251b4176d856aa4fc1e0",
+  "prior_binary_sha256": "551099bf1f6ddb7d9fa248349f0d8bbf918c78ede4c10ffa92ebe4bbc44f5cc8",
+  "prior_revision": "9732adb07999b4238df92809b9e72e9111d663eb",
+  "results": [
+    {
+      "floor": 0.95,
+      "profile": "bulk-up",
+      "rates": {
+        "prior": {
+          "baseline": 637616128.0,
+          "candidate": 615432192.0
+        },
+        "ready_queue": {
+          "baseline": 653516800.0,
+          "candidate": 626188288.0
+        }
+      },
+      "ratios": {
+        "prior": 0.9652080067836678,
+        "ready_queue": 0.9581823879661548
+      },
+      "repeat": 1
+    },
+    {
+      "floor": 0.95,
+      "profile": "bulk-down",
+      "rates": {
+        "prior": {
+          "baseline": 665026560.0,
+          "candidate": 610541568.0
+        },
+        "ready_queue": {
+          "baseline": 661110784.0,
+          "candidate": 612196352.0
+        }
+      },
+      "ratios": {
+        "prior": 0.9180709534368071,
+        "ready_queue": 0.9260117469207703
+      },
+      "repeat": 1
+    },
+    {
+      "floor": 0.95,
+      "profile": "bulk-up",
+      "rates": {
+        "prior": {
+          "baseline": 656252928.0,
+          "candidate": 610107392.0
+        },
+        "ready_queue": {
+          "baseline": 653697024.0,
+          "candidate": 614465536.0
+        }
+      },
+      "ratios": {
+        "prior": 0.9296833064949007,
+        "ready_queue": 0.9399852124766596
+      },
+      "repeat": 2
+    },
+    {
+      "floor": 0.95,
+      "profile": "bulk-down",
+      "rates": {
+        "prior": {
+          "baseline": 661176320.0,
+          "candidate": 594911232.0
+        },
+        "ready_queue": {
+          "baseline": 663552000.0,
+          "candidate": 600883200.0
+        }
+      },
+      "ratios": {
+        "prior": 0.8997769793086359,
+        "ready_queue": 0.9055555555555556
+      },
+      "repeat": 2
+    },
+    {
+      "floor": 0.95,
+      "profile": "bulk-up",
+      "rates": {
+        "prior": {
+          "baseline": 658087936.0,
+          "candidate": 610738176.0
+        },
+        "ready_queue": {
+          "baseline": 693035008.0,
+          "candidate": 610852864.0
+        }
+      },
+      "ratios": {
+        "prior": 0.9280494939813029,
+        "ready_queue": 0.8814170380264542
+      },
+      "repeat": 3
+    },
+    {
+      "floor": 0.95,
+      "profile": "bulk-down",
+      "rates": {
+        "prior": {
+          "baseline": 645292032.0,
+          "candidate": 600023040.0
+        },
+        "ready_queue": {
+          "baseline": 667074560.0,
+          "candidate": 611008512.0
+        }
+      },
+      "ratios": {
+        "prior": 0.9298472788208859,
+        "ready_queue": 0.9159523517131278
+      },
+      "repeat": 3
+    },
+    {
+      "floor": 0.95,
+      "profile": "bulk-up",
+      "rates": {
+        "prior": {
+          "baseline": 657891328.0,
+          "candidate": 614309888.0
+        },
+        "ready_queue": {
+          "baseline": 656850944.0,
+          "candidate": 614645760.0
+        }
+      },
+      "ratios": {
+        "prior": 0.9337558679600045,
+        "ready_queue": 0.9357461774463096
+      },
+      "repeat": 4
+    },
+    {
+      "floor": 0.95,
+      "profile": "bulk-down",
+      "rates": {
+        "prior": {
+          "baseline": 695091200.0,
+          "candidate": 610959360.0
+        },
+        "ready_queue": {
+          "baseline": 663732224.0,
+          "candidate": 616349696.0
+        }
+      },
+      "ratios": {
+        "prior": 0.8789628756629346,
+        "ready_queue": 0.9286119819308336
+      },
+      "repeat": 4
+    }
+  ],
+  "scope": "unpaused H2 bulk throughput screen",
+  "socket_tests_passed": 9,
+  "started_at": "2027-01-01T15:08:25Z",
+  "windows_verified": 32
+}
