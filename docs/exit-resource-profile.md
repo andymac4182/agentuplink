@@ -6057,3 +6057,29 @@ patch.
 cargo test -p tunnel-relay-engine --lib --locked --offline \
   consumer_future_storage_probe -- --nocapture
 ```
+
+### Allocate tracing shard slots in blocks
+
+The [sparse shard experiment](experiments/lazy-tracing-shard-blocks.patch)
+addresses the 48 KiB tracing allocation observed before opening
+consumer streams. The relay's tracing subscriber uses a
+`sharded-slab` pool. The pool normally reserves shard-pointer slots for
+all 4,096 possible thread indices when it starts. The candidate keeps
+the thread index bound and per-thread shard operations, and allocates
+each group of up to 64 slots on first use. A lookup of an unused group
+returns no shard without allocating it. Threads sharing a group can
+wait for its one-time initialization. Retaining the change would
+require addressing that difference from the upstream progress
+guarantee.
+
+The locked standalone library suite passed 60 tests, including the
+concurrent initialization test, with two doctests ignored. The locked
+relay dependency graph resolves the candidate through
+`tracing-subscriber` 0.3.24. The matched release measurement is pending.
+
+To reproduce, start at detached `fb2fc37fb`. Verify the published
+`sharded-slab` 0.1.7 registry archive against SHA-256
+`f40ca3c46823713e0d4209592e8d6e826aa57e928f09752619fc696c499637f6`.
+Extract `.cargo_vcs_info.json`, `Cargo.toml`, `LICENSE` and `src/`
+under `vendor/sharded-slab`, then apply the patch. Build the relay
+through MBX with `cargo build --release --locked --offline -p tunnel-relay`.

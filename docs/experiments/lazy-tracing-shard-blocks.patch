@@ -1,0 +1,234 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 45fa8ef6c..ea25adb1c 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -3400,8 +3400,6 @@ dependencies = [
+ [[package]]
+ name = "sharded-slab"
+ version = "0.1.7"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "f40ca3c46823713e0d4209592e8d6e826aa57e928f09752619fc696c499637f6"
+ dependencies = [
+  "lazy_static",
+ ]
+diff --git a/Cargo.toml b/Cargo.toml
+index 741bac660..89fe02866 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -1,6 +1,7 @@
+ [workspace]
+ # Run the patched protocol tests independently of the product feature graph.
+ exclude = [
++    "vendor/sharded-slab",
+     "vendor/eventsource-stream",
+     "vendor/quinn-proto",
+     "vendor/h3",
+@@ -201,6 +202,7 @@ rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs"
+
+ # A pending read must not defer cancellation until new bytes arrive.
+ [patch.crates-io]
++sharded-slab = { path = "vendor/sharded-slab" }
+ # Apply the upstream RUSTSEC-2026-0733 fix for the optional ACP interop client.
+ # Remove this pin when agent-client-protocol-http can resolve a fixed release.
+ eventsource-stream = { path = "vendor/eventsource-stream" }
+--- a/vendor/sharded-slab/Cargo.toml
++++ b/vendor/sharded-slab/Cargo.toml
+@@ -11,7 +11,7 @@
+
+ [package]
+ edition = "2018"
+-rust-version = "1.42.0"
++rust-version = "1.73.0"
+ name = "sharded-slab"
+ version = "0.1.7"
+ authors = ["Eliza Weisman <eliza@buoyant.io>"]
+--- a/vendor/sharded-slab/src/shard.rs
++++ b/vendor/sharded-slab/src/shard.rs
+@@ -13,7 +13,7 @@
+     Pack,
+ };
+
+-use std::{fmt, ptr, slice};
++use std::{fmt, ops::RangeInclusive, ptr, sync::OnceLock};
+
+ // ┌─────────────┐      ┌────────┐
+ // │ page 1      │      │        │
+@@ -50,8 +50,12 @@
+     shared: Box<[page::Shared<T, C>]>,
+ }
+
++const SHARDS_PER_BLOCK: usize = 64;
++
++type ShardBlock<T, C> = OnceLock<Box<[Ptr<T, C>]>>;
++
+ pub(crate) struct Array<T, C: cfg::Config> {
+-    shards: Box<[Ptr<T, C>]>,
++    blocks: Box<[ShardBlock<T, C>]>,
+     max: AtomicUsize,
+ }
+
+@@ -59,7 +63,10 @@
+ struct Ptr<T, C: cfg::Config>(AtomicPtr<alloc::Track<Shard<T, C>>>);
+
+ #[derive(Debug)]
+-pub(crate) struct IterMut<'a, T: 'a, C: cfg::Config + 'a>(slice::IterMut<'a, Ptr<T, C>>);
++pub(crate) struct IterMut<'a, T: 'a, C: cfg::Config + 'a> {
++    array: &'a Array<T, C>,
++    indices: RangeInclusive<usize>,
++}
+
+ // === impl Shard ===
+
+@@ -270,13 +277,10 @@
+     C: cfg::Config,
+ {
+     pub(crate) fn new() -> Self {
+-        let mut shards = Vec::with_capacity(C::MAX_SHARDS);
+-        for _ in 0..C::MAX_SHARDS {
+-            // XXX(eliza): T_T this could be avoided with maybeuninit or something...
+-            shards.push(Ptr::null());
+-        }
+         Self {
+-            shards: shards.into(),
++            blocks: (0..C::MAX_SHARDS.div_ceil(SHARDS_PER_BLOCK))
++                .map(|_| OnceLock::new())
++                .collect(),
+             max: AtomicUsize::new(0),
+         }
+     }
+@@ -284,7 +288,27 @@
+     #[inline]
+     pub(crate) fn get(&self, idx: usize) -> Option<&Shard<T, C>> {
+         test_println!("-> get shard={}", idx);
+-        self.shards.get(idx)?.load(Acquire)
++        self.slot(idx)?.load(Acquire)
++    }
++
++    #[inline]
++    fn slot(&self, idx: usize) -> Option<&Ptr<T, C>> {
++        self.blocks
++            .get(idx / SHARDS_PER_BLOCK)?
++            .get()?
++            .get(idx % SHARDS_PER_BLOCK)
++    }
++
++    #[inline]
++    fn prepare_slot(&self, idx: usize) -> &Ptr<T, C> {
++        let block = idx / SHARDS_PER_BLOCK;
++        let slots = self.blocks[block].get_or_init(|| {
++            let remaining = C::MAX_SHARDS - block * SHARDS_PER_BLOCK;
++            (0..remaining.min(SHARDS_PER_BLOCK))
++                .map(|_| Ptr::null())
++                .collect()
++        });
++        &slots[idx % SHARDS_PER_BLOCK]
+     }
+
+     #[inline]
+@@ -293,7 +317,7 @@
+         test_println!("current: {:?}", tid);
+         let idx = tid.as_usize();
+         assert!(
+-            idx < self.shards.len(),
++            idx < C::MAX_SHARDS,
+             "Thread count overflowed the configured max count. \
+             Thread index = {}, max threads = {}.",
+             idx,
+@@ -301,10 +325,11 @@
+         );
+         // It's okay for this to be relaxed. The value is only ever stored by
+         // the thread that corresponds to the index, and we are that thread.
+-        let shard = self.shards[idx].load(Relaxed).unwrap_or_else(|| {
++        let slot = self.prepare_slot(idx);
++        let shard = slot.load(Relaxed).unwrap_or_else(|| {
+             let ptr = Box::into_raw(Box::new(alloc::Track::new(Shard::new(idx))));
+             test_println!("-> allocated new shard for index {} at {:p}", idx, ptr);
+-            self.shards[idx].set(ptr);
++            slot.set(ptr);
+             let mut max = self.max.load(Acquire);
+             while max < idx {
+                 match self.max.compare_exchange(max, idx, AcqRel, Acquire) {
+@@ -326,15 +351,22 @@
+         test_println!("Array::iter_mut");
+         let max = self.max.load(Acquire);
+         test_println!("-> highest index={}", max);
+-        IterMut(self.shards[0..=max].iter_mut())
++        IterMut {
++            array: self,
++            indices: 0..=max,
++        }
+     }
+ }
+
+ impl<T, C: cfg::Config> Drop for Array<T, C> {
+     fn drop(&mut self) {
+         // XXX(eliza): this could be `with_mut` if we wanted to impl a wrapper for std atomics to change `get_mut` to `with_mut`...
+-        let max = self.max.load(Acquire);
+-        for shard in &self.shards[0..=max] {
++        for shard in self
++            .blocks
++            .iter()
++            .filter_map(OnceLock::get)
++            .flat_map(|slots| slots.iter())
++        {
+             // XXX(eliza): this could be `with_mut` if we wanted to impl a wrapper for std atomics to change `get_mut` to `with_mut`...
+             let ptr = shard.0.load(Acquire);
+             if ptr.is_null() {
+@@ -355,8 +387,10 @@
+     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+         let max = self.max.load(Acquire);
+         let mut set = f.debug_map();
+-        for shard in &self.shards[0..=max] {
+-            let ptr = shard.0.load(Acquire);
++        for idx in 0..=max {
++            let ptr = self
++                .slot(idx)
++                .map_or(ptr::null_mut(), |slot| slot.0.load(Acquire));
+             if let Some(shard) = ptr::NonNull::new(ptr) {
+                 set.entry(&format_args!("{:p}", ptr), unsafe { shard.as_ref() });
+             } else {
+@@ -415,18 +449,29 @@
+ {
+     type Item = &'a Shard<T, C>;
+     fn next(&mut self) -> Option<Self::Item> {
+-        test_println!("IterMut::next");
+-        loop {
+-            // Skip over empty indices if they are less than the highest
+-            // allocated shard. Some threads may have accessed the slab
+-            // (generating a thread ID) but never actually inserted data, so
+-            // they may have never allocated a shard.
+-            let next = self.0.next();
+-            test_println!("-> next.is_some={}", next.is_some());
+-            if let Some(shard) = next?.load(Acquire) {
+-                test_println!("-> done");
+-                return Some(shard);
+-            }
+-        }
+-    }
+-}
++        let array = self.array;
++        self.indices.find_map(|idx| array.get(idx))
++    }
++}
++
++#[cfg(all(test, not(loom)))]
++mod block_tests {
++    use super::*;
++
++    #[test]
++    fn concurrent_initialization_reuses_the_same_sparse_block() {
++        let array = Array::<usize, cfg::DefaultConfig>::new();
++        assert!(array.get(SHARDS_PER_BLOCK).is_none());
++        assert!(array.blocks.iter().all(|block| block.get().is_none()));
++        std::thread::scope(|threads| {
++            let racing = threads.spawn(|| array.prepare_slot(SHARDS_PER_BLOCK));
++            let local = array.prepare_slot(SHARDS_PER_BLOCK);
++            assert!(ptr::eq(local, racing.join().unwrap()));
++        });
++        assert!(array.blocks[0].get().is_none());
++        assert!(array.blocks[1].get().is_some());
++        assert!(array
++            .slot(<cfg::DefaultConfig as CfgPrivate>::MAX_SHARDS)
++            .is_none());
++    }
++}
