@@ -5496,8 +5496,7 @@ reports the effect relative to the qualified certificate control.
 Instructions fell in all eight pairs, by 0.28% and 0.69% at the
 median. The open heap difference was within 2 KiB on each workload.
 Small-message switches rose slightly and touched stack was identical
-in every arm. The patch remains experimental pending a repeat
-comparison and live rotation and recovery qualification.
+in every arm. The patch remains experimental.
 
 The [allocation traffic trace](evidence/mesh/inline-carrier-binary/allocations.jsonl)
 uses the same pinned binaries, two alternating pairs per workload
@@ -5521,6 +5520,24 @@ remain part of release qualification.
 Use one worker per server, the same pinned build directories, and
 `scripts/echo-benchmark.py --allocations 16` with the corresponding
 `--streams` and `--sizes` for each fresh fixture.
+
+The [repeat release comparison](evidence/mesh/inline-carrier-binary/current-paired.csv)
+uses `9e832629c` as control and `5cc601ab3` as candidate, sharing the
+pinned exit and MCP fixture. Four alternating pairs per workload with
+one worker per process verified all 393,216 exchanges with zero
+warm-up rechecks. The [host record](evidence/mesh/inline-carrier-binary/current-host.txt)
+pins the source and executable hashes. The exact integration passed
+Mac formatting, strict workspace Clippy and 7,291 locked tests.
+
+| Workload | Instructions/exchange | Switches/exchange | Open heap KiB | Touched stack KiB | Exchanges/s | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 × 16 KiB | 642,495 → 642,919 | 0.761 → 0.774 | 2,006.6 → 2,008.6 | 240 → 240 | 17,474 → 17,349 | 1.710 → 1.829 |
+| 64 × 1 KiB | 178,615 → 177,364 | 0.961 → 0.967 | 2,525.2 → 2,526.0 | 240 → 240 | 28,915 → 28,788 | 2.099 → 2.076 |
+
+Small-message instructions fell in all four pairs and by 0.70% at
+the median. Bulk instructions and switches rose at the median.
+The [matched summaries](evidence/mesh/inline-carrier-binary/current-summary.txt)
+support keeping the inline variant as an experiment.
 
 
 ### Confirmed exit stream lookup

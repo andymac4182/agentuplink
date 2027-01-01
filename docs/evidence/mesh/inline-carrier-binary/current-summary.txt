@@ -1,0 +1,15 @@
+Scored samples 16
+Verified exchanges 393216
+Warm-up queue rechecks 0
+32 streams, 16384 bytes, 512 rounds
+metric                control    candidate   ratio   lower pairs   candidate relay share
+instructions       642495.049  642919.404   1.00x    2/4              64.0%
+switches                0.761       0.774   0.98x    1/4              38.1%
+open_heap_bytes   2054720.000 2056800.000   1.00x    2/4              65.0%
+open_stack_kib        240.000     240.000   1.00x    0/4              73.3%
+64 streams, 1024 bytes, 512 rounds
+metric                control    candidate   ratio   lower pairs   candidate relay share
+instructions       178615.212  177364.043   1.01x    4/4              65.6%
+switches                0.961       0.967   0.99x    3/4              59.9%
+open_heap_bytes   2585776.000 2586656.000   1.00x    2/4              68.2%
+open_stack_kib        240.000     240.000   1.00x    0/4              73.3%
