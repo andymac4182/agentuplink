@@ -848,6 +848,35 @@ tests on arm64 macOS. The run had zero failures and 479 ignored tests.
 The production checks included native H2 byte accounting and GOAWAY
 handling, mutual TLS, and both caller-tunnel cases.
 
+### Recheck lazy H2 capacity deadlines with the TCP context
+
+The [same lazy send-capacity patch](experiments/lazy-h2-capacity-deadline.patch)
+applies to the qualified TCP context revision `b7008263d` with
+`git apply --unidiff-zero`. The candidate changes when the outbound
+H2 capacity wait creates its timer. The control and candidate used
+the same offer, limits and binary settings, with prefetch and phase
+probes off. Each profile ran four matched four-second windows per
+binary and admission mode. The pins predate the subsequent Wave 4
+pool and pin lookup changes.
+
+All [32 windows](evidence/mesh-mixed/h2-lazy-capacity-recheck.json)
+verified 2,393,579 operations in-window and 256 in drain. Formatting,
+focused strict Clippy and nine authenticated H2 socket tests passed,
+including the case where a stalled write times out and a sibling
+stream remains usable.
+
+| Profile | Median isolated/shared rate, stock → lazy | Floors passed, stock → lazy | Median absolute rate change, shared / isolated |
+| --- | ---: | ---: | ---: |
+| Bulk upload | 100.67% → 100.18% | 3/4 → 2/4 | +0.99% / +2.36% |
+| Bulk download | 92.66% → 96.93% | 0/4 → 2/4 | +0.08% / +2.94% |
+
+Upload results varied across the four matched blocks. Stock shared
+upload throughput ranged from 507.2 to 631.2 MB/s and stock upload
+ratios ranged from 92.54% to 116.45%. Lazy download ratios ranged
+from 94.38% to 101.82%, with two below the original 95% floor.
+Four of eight floors passed on the candidate overall. The frozen
+holdout requires every pair to pass.
+
 ## Eight-stream holdout
 
 The split pool missed **1 of 32 latency limits** and
