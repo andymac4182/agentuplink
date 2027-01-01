@@ -6006,8 +6006,33 @@ confirm that recent activity retains the receive buffer, an idle
 connection can release it and read again, and an incomplete record
 survives the idle period and completes with the expected plaintext.
 
-The matched release comparison is pending. In the current production
+In the current production
 measurements, combined authenticated-ready heap is about 1.33 MB at
 both workloads. The 5× open-heap limits are 1.21 MB and 1.23 MB.
 Reclaiming per-stream storage alone cannot reach either limit while
 the ready footprint stays at its current level.
+
+The [16 matched release runs](evidence/mesh/idle-consumer-tls-read/paired.csv)
+vary only the relay and reuse the pinned exit and MCP fixture. All
+393,216 exchanges verified with four alternating pairs per workload
+and one worker per process. One 32-stream warm-up saw 461 queued bytes
+and met the existing zero-queue recheck before counters began. The
+[host record](evidence/mesh/idle-consumer-tls-read/host.txt) includes
+the positive counter preflight. One-minute host load ranged from 5.96
+at the start to 5.71 at the end of the reservation.
+
+| Workload | Instructions/exchange | Switches/exchange | Open heap KiB | Touched stack KiB | Exchanges/s | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 × 16 KiB | 644,300 → 648,030 | 0.766 → 0.806 | 1,993.3 → 1,941.7 | 240 → 240 | 16,309 → 16,005 | 2.193 → 2.050 |
+| 64 × 1 KiB | 178,936 → 179,527 | 0.983 → 1.009 | 2,506.8 → 2,415.7 | 240 → 240 | 28,466 → 27,815 | 2.188 → 2.242 |
+
+The [checker output](evidence/mesh/idle-consumer-tls-read/comparison.txt)
+shows lower heap in all eight pairs, with median savings of 51.6 KiB
+and 91.1 KiB. Median instructions rose by 0.58% and 0.33%, and median
+switches rose by 5.24% and 2.60%. Touched stack held at 240 KiB. The
+patch remains experimental pending a lower-cost reclamation path.
+
+Apply the patch on detached `fb2fc37fb`, build the relay with
+`cargo build --release --locked --offline -p tunnel-relay` through MBX,
+and pair the two relays with the same pinned exit and fixture under the
+[standard matched runner](#checking-the-fivefold-goal).
