@@ -306,6 +306,11 @@ impl LiveFixture {
         let (issuer, _issuer_pkcs8) =
             MembershipIssuer::generate(PUBLISHER_KEY_ID).expect("membership issuer");
         let issuer = Arc::new(issuer);
+        // Key order is by activation, then ID. Consecutive wall clock
+        // reads can tie, which would put the overlap and old IDs last.
+        // Keep both keys active, with the intended predecessor first.
+        let now = Utc::now();
+        let earlier = now - ChronoDuration::milliseconds(1);
         let destination_record = signed_record(
             &issuer,
             DESTINATION_NODE,
@@ -320,12 +325,12 @@ impl LiveFixture {
                 membership_key(
                     "destination-overlap",
                     SpkiSha256::from_bytes([0; 32]),
-                    Utc::now(),
+                    earlier,
                 ),
-                membership_key("destination-key", destination_pin, Utc::now()),
+                membership_key("destination-key", destination_pin, now),
             ],
-            Utc::now(),
-            Utc::now() + ChronoDuration::seconds(30),
+            now,
+            now + ChronoDuration::seconds(30),
         );
         let source_record = signed_record(
             &issuer,
@@ -333,11 +338,11 @@ impl LiveFixture {
             1,
             old_address,
             vec![
-                membership_key("source-old-key", old_pin, Utc::now()),
-                membership_key("source-new-key", new_pin, Utc::now()),
+                membership_key("source-old-key", old_pin, earlier),
+                membership_key("source-new-key", new_pin, now),
             ],
-            Utc::now(),
-            Utc::now() + ChronoDuration::seconds(30),
+            now,
+            now + ChronoDuration::seconds(30),
         );
         let directory = SignedDirectory::new(vec![source_record, destination_record.clone()]);
         let endpoint_policy = PrivateEndpointPolicy::allowlisted(
