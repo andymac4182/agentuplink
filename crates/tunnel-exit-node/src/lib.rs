@@ -259,8 +259,13 @@ pub async fn connect_with_http_handlers(
     options: ConnectOptions,
     handlers: http_forward::HttpHandlers,
 ) -> Result<ConnectionHandle, ClientError> {
-    connect_and_note_hello(
-        options,
+    let ConnectOptions {
+        config,
+        cancellation,
+    } = options;
+    connect_and_note_hello_with_config(
+        &config,
+        cancellation,
         handlers,
         &ClientExtensions::default(),
         &AtomicBool::new(false),
@@ -269,27 +274,26 @@ pub async fn connect_with_http_handlers(
     .await
 }
 
-/// [`connect_with_http_handlers`], setting `hello_sent` just before the HELLO
-/// goes out: from then on the relay may register this attempt, however it ends.
-pub(crate) async fn connect_and_note_hello(
-    options: ConnectOptions,
+async fn connect_and_note_hello_with_config(
+    config: &RuntimeConfig,
+    cancellation: CancellationToken,
     handlers: http_forward::HttpHandlers,
     extensions: &ClientExtensions,
     hello_sent: &AtomicBool,
     pinned_viewer_transport: Option<&tunnel_exit_core::DeviceTransport>,
 ) -> Result<ConnectionHandle, ClientError> {
-    options.config.validate()?;
-    if options.cancellation.is_cancelled() {
+    config.validate()?;
+    if cancellation.is_cancelled() {
         return Err(ClientError::Cancelled);
     }
-    let session_config = options.config.to_session_config();
-    extensions.validate(&options.config)?;
+    let session_config = config.to_session_config();
+    extensions.validate(config)?;
     let mut transport = match pinned_viewer_transport {
         Some(transport) => transport.clone(),
-        None => build_device_transport(&options.config, &session_config, extensions)?,
+        None => build_device_transport(config, &session_config, extensions)?,
     };
     let credential_provider: Option<Arc<dyn GatewayCredentialProvider>> =
-        match &options.config.gateway_credential_file {
+        match &config.gateway_credential_file {
             Some(path) => Some(Arc::new(FileGatewayCredentialProvider::new(path.clone()))),
             None => extensions.gateway_provider.clone(),
         };
@@ -302,11 +306,11 @@ pub(crate) async fn connect_and_note_hello(
         transport = transport.with_gateway_credential_callback(callback.clone());
     }
     let handlers = extensions.handlers(handlers)?;
-    let registry = http_forward::SessionServiceRegistry::from_config(&options.config, handlers);
+    let registry = http_forward::SessionServiceRegistry::from_config(config, handlers);
     let core_options = tunnel_exit_core::SessionConnectOptions {
         config: session_config,
         transport,
-        cancellation: options.cancellation,
+        cancellation,
     };
     tunnel_exit_core::connect_session_noting_hello(
         core_options,
@@ -332,11 +336,16 @@ pub async fn connect_with_extensions(
     options: ConnectOptions,
     extensions: ClientExtensions,
 ) -> Result<ConnectionHandle, ClientError> {
+    let ConnectOptions {
+        config,
+        cancellation,
+    } = options;
     let handlers = http_forward::HttpHandlers::new()
-        .with_proxy_exports(&options.config)
+        .with_proxy_exports(&config)
         .map_err(|error| ClientError::Config(config::RuntimeConfigError::Invalid(error)))?;
-    connect_and_note_hello(
-        options,
+    connect_and_note_hello_with_config(
+        &config,
+        cancellation,
         handlers,
         &extensions,
         &AtomicBool::new(false),

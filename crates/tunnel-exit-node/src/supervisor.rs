@@ -34,8 +34,7 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    ClientError, ConnectConfig, ConnectOptions, GatewayCredentialProvider,
-    TRANSPORT_FAILURE_POLICY,
+    ClientError, ConnectConfig, GatewayCredentialProvider, TRANSPORT_FAILURE_POLICY,
     renewal::{self, RenewalError},
     supervisor_ipc::{SupervisorStatus, refreshed},
 };
@@ -1668,8 +1667,7 @@ async fn run_supervised<S: StopSource, O: Observer>(
     tolerance: Tolerance,
     inputs: &SessionInputs<'_>,
 ) -> Result<(), SupervisorError> {
-    let config = config.clone();
-    let stop_bound = stop_join_bound(&config);
+    let stop_bound = stop_join_bound(config);
     let policy = ReconnectPolicy::new(&config.reconnect, no_reconnect, tolerance);
     let mut state = ReconnectState {
         started: Some(tokio::time::Instant::now()),
@@ -1683,7 +1681,7 @@ async fn run_supervised<S: StopSource, O: Observer>(
         let before = follows.then(tunnel_protocol::network::here);
         let end = if inputs.extensions.device_credentials.is_none() {
             run_one_session(
-                &config,
+                config,
                 stop,
                 stop_bound,
                 inputs,
@@ -1694,7 +1692,7 @@ async fn run_supervised<S: StopSource, O: Observer>(
             )
             .await?
         } else {
-            match prepare_attempt_credentials(&config, inputs.extensions) {
+            match prepare_attempt_credentials(config, inputs.extensions) {
                 Ok((attempt_config, attempt_extensions)) => {
                     let attempt_services = SessionInputs {
                         viewer_transport: None,
@@ -1714,7 +1712,7 @@ async fn run_supervised<S: StopSource, O: Observer>(
                     .await?
                 }
                 Err(error) => SessionEnd::Failed {
-                    error: attempt_error(error, &config, unix_now()),
+                    error: attempt_error(error, config, unix_now()),
                     ready: None,
                     retry_after: None,
                     hello_sent: false,
@@ -1899,13 +1897,10 @@ async fn run_one_session<S: StopSource, O: Observer>(
     // children to be reaped (M6-C29).
     let mcp_children = handlers.mcp_diagnostics_source();
     let cancellation = CancellationToken::new();
-    let options = ConnectOptions {
-        config: config.clone(),
-        cancellation: cancellation.clone(),
-    };
     let hello_sent = AtomicBool::new(false);
-    let connect = crate::connect_and_note_hello(
-        options,
+    let connect = crate::connect_and_note_hello_with_config(
+        config,
+        cancellation.clone(),
         handlers,
         inputs.extensions,
         &hello_sent,

@@ -37,9 +37,8 @@ pub use oauth::SignIn;
 pub use sealed::Sealing;
 
 use crate::{
-    ClientError, ClientExtensions, ConnectConfig, ConnectOptions, ConnectionConfig,
-    CredentialConfig, DeviceAuth, HttpProxyConfig, LimitsConfig, LocalExport, LocalExportKind,
-    Readiness,
+    ClientError, ClientExtensions, ConnectConfig, ConnectionConfig, CredentialConfig, DeviceAuth,
+    HttpProxyConfig, LimitsConfig, LocalExport, LocalExportKind, Readiness,
     connect::{Opener, Places, follow},
     credentials::PinnedCredentials,
     http_forward::{HttpExport, HttpHandlers},
@@ -472,8 +471,7 @@ impl Connector {
         if let Some(sealed) = &shared.sealed {
             sealed.at(&configuration.hostname).await.map_err(failed)?;
         }
-        let mut options = ConnectOptions::new(self.config(&configuration, connection)?);
-        options.cancellation = stop.child_token();
+        let config = self.config(&configuration, connection)?;
         let export = HttpExport {
             profile: Arc::new(profile().map_err(|_| failed("stream profile"))?),
             config: bridge_config().map_err(|_| failed("stream limits"))?,
@@ -494,10 +492,16 @@ impl Connector {
             handlers = handlers.with_export(service.service_id.to_string(), export);
         }
         let hello_sent = AtomicBool::new(false);
-        let mut connection =
-            crate::connect_and_note_hello(options, handlers, &self.extensions, &hello_sent, None)
-                .await
-                .map_err(refused)?;
+        let mut connection = crate::connect_and_note_hello_with_config(
+            &config,
+            stop.child_token(),
+            handlers,
+            &self.extensions,
+            &hello_sent,
+            None,
+        )
+        .await
+        .map_err(refused)?;
         tokio::select! {
             () = stop.cancelled() => {
                 let _ = tokio::time::timeout(STOP_BUDGET, connection.stop()).await;
