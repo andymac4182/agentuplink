@@ -1,0 +1,20 @@
+Source 8eb5d1dd0a1619eac7dccccb8e438f41c1f21998
+7245 passed, 479 ignored, 306 suites
+m7 started
+m7 passed
+m1 started
+m1 passed
+m1-durable started
+m1-durable passed
+m2-accelerated-and-faults started
+m2-accelerated-and-faults passed
+m2-default started
+m2-default passed
+M2 continuous traffic passed: plan=default rotations=3 records=109111 records_during_freeze=2 records_during_held_freeze=1 handover_phases={"draining", "preparing", "quiescing"} relay_emitted_delta=109111 relay_received_delta=109111 replayed_frames=0
+M2 fault sequence passed: plan=faults stages=data_loss_replay,candidate_abort,candidate_dial_failure,quiescing_data_loss,control_loss,cancellation,revocation,consumer_rejections faults_injected=7 sessions_recovered=4 sessions_ended=3 revocation_outcome_ms=1007 consumer_rejections=4
+Owned fixture Docker inventories matched before and after
+
+Current main integration 3748f8e45a6fb7d520422673c8f656bad83e6508
+Formatting and strict workspace Clippy passed
+test result: ok. 27 passed; 0 failed; 0 ignored; 0 measured; 61 filtered out; finished in 0.24s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s

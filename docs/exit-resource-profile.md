@@ -5220,6 +5220,44 @@ at that site. This attributes the removal of the resumed-chain
 copies. The measured combined open-heap savings come from the
 separate release comparisons.
 
+#### Qualified certificate release against clean baseline
+
+The [16 physical Mac trials](evidence/mesh/shared-tls-peer-certificates/qualified-clean-paired.csv)
+compare clean `1b1c6975b` with the qualified certificate snapshot `8eb5d1dd0`.
+Four alternating pairs per workload used the same fixture and verified all 393,216
+exchanges. Both servers used one configured worker.
+The [host and binary hashes](evidence/mesh/shared-tls-peer-certificates/qualified-clean-host.txt) pin the builds.
+This snapshot precedes the embedded peer-tunnel change on main.
+
+| Workload | Metric | Clean baseline | Qualified snapshot | Reduction | Lower pairs |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 32 × 16 KiB | Retired instructions per exchange | 766,552 | 644,358 | 1.19× | 4/4 |
+| 32 × 16 KiB | Kernel context switches per exchange | 1.589 | 0.722 | 2.20× | 4/4 |
+| 32 × 16 KiB | Open heap KiB | 5,886.4 | 2,025.5 | 2.91× | 4/4 |
+| 32 × 16 KiB | Touched stack KiB | 544 | 240 | 2.27× | 4/4 |
+| 64 × 1 KiB | Retired instructions per exchange | 210,883 | 179,371 | 1.18× | 4/4 |
+| 64 × 1 KiB | Kernel context switches per exchange | 1.057 | 0.949 | 1.11× | 4/4 |
+| 64 × 1 KiB | Open heap KiB | 5,993.3 | 2,546.6 | 2.35× | 4/4 |
+| 64 × 1 KiB | Touched stack KiB | 544 | 240 | 2.27× | 4/4 |
+
+| Workload | Exchanges/s, clean → snapshot | p99 ms, clean → snapshot |
+| --- | ---: | ---: |
+| 32 × 16 KiB | 2,261 → 17,204 | 80.43 → 2.11 |
+| 64 × 1 KiB | 26,760 → 28,979 | 2.06 → 2.13 |
+
+The fivefold checker passed 0 of its eight independent metric comparisons.
+The same [checker command](#checking-the-fivefold-goal) reproduces the result.
+
+The [qualification receipt](evidence/mesh/shared-tls-peer-certificates/qualified-acceptance.txt)
+records all 92 M7 gates, M1 authentication and AOF restart, the seven M2
+faults, and three actual 300-second rotations. The default rotation run
+verified 109,111 records, with matching send and receive counts and no
+replay. Both Docker inventories matched after fixture cleanup. On the
+newer embedded peer-tunnel integration, formatting, strict workspace
+Clippy, 27 focused TLS tests and three HTTP/2 integration tests passed.
+That integration still needs the full workspace and applicable live
+checks before publication of the certificate change.
+
 ### Reuse the local consumer cancellation future
 
 The [isolated relay patch](experiments/local-consumer-close-future.patch)

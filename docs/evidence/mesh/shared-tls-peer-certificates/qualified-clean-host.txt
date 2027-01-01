@@ -1,0 +1,25 @@
+Fri Jan  1 10:34:24 UTC 2027
+Qualified release executable source 8eb5d1dd0a1619eac7dccccb8e438f41c1f21998
+arm64
+27.0
+20:34  up 58 days,  5:26, 1 user, load averages: 2.09 2.21 2.51
+OpenSSL 3.6.4 25 Aug 2026 (Library: OpenSSL 3.6.4 25 Aug 2026)
+Redis server v=8.10.3 sha=00000000:1 malloc=libc bits=64 build=8322dd68b29d6d09
+OpenSSL 3.5.8 25 Aug 2026 16.1.1
+{"instructions": 228013105, "mach_calls": 0, "switches": 1, "threads": 1, "unix_calls": 2}
+Fri Jan  1 10:38:40 UTC 2027
+20:38  up 58 days,  5:30, 1 user, load averages: 2.49 2.14 2.38
+
+Clean baseline source 1b1c6975bbc033f16440bd6552bf8f170c7e2607
+1bf35151c299b8f39f9734485a08a750b64aa283c725ec5674f1f5e44723dd81  /private/tmp/uplink-  baseline/tunnel-exit-node
+fd4c3ee2704121ccb900972907389f2bf13e5680bec2f71733308e5a6421d81e  /private/tmp/uplink-  baseline/tunnel-mcp-fixture
+0f4bb8a592b6d0c205f12dfb93ba822e8af0ec8d703f52810f0bf9bc5fc801e7  /private/tmp/uplink-  baseline/tunnel-relay
+
+Qualified certificate source 8eb5d1dd0a1619eac7dccccb8e438f41c1f21998
+1f0d5362fe431fbcd5fb95fb5e91769a00c4882e89082bbeaf6fc24d9a747aa2  /private/tmp/uplink-main-re  qualified/tunnel-exit-node
+fd4c3ee2704121ccb900972907389f2bf13e5680bec2f71733308e5a6421d81e  /private/tmp/uplink-main-re  qualified/tunnel-mcp-fixture
+36e32adc3a06bc97ce7d47fda9f4ff439671563ee9bb1e19069aa3e98c32afe4  /private/tmp/uplink-main-re  qualified/tunnel-relay
+
+Scored samples 16
+Verified exchanges 393216
+Warm-up queue rechecks 0
