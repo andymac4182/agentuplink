@@ -4535,13 +4535,24 @@ process had 10,981 hardware counter samples with no exported stacks.
 The Time Profiler capture therefore reports running-stack time
 weights independently of the retired-instruction count.
 
+Four [published-binary recordings](evidence/mesh/auth-running-stacks-2e0aef37.json) verified 429,504 exchanges. Each recording sampled one fixture process for four seconds. Only running samples from that PID contribute to the table. The table omits the other leaf sites.
+
+| Workload | Process | Running samples | `writev` | `recvfrom` | `memmove` | AWS-LC GCM | `kevent` |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 × 16 KiB | relay | 3,159 | 729 | 486 | 442 | 677 | 53 |
+| 32 × 16 KiB | exit | 1,879 | 444 | 179 | 237 | 337 | 55 |
+| 64 × 1 KiB | relay | 2,110 | 567 | 479 | 41 | 90 | 159 |
+| 64 × 1 KiB | exit | 1,147 | 188 | 150 | 41 | 49 | 71 |
+
+In the 64-stream relay capture, `writev` and `recvfrom` account for 49.6% of running samples. They account for 29.5% on the exit. The 16 KiB captures also spend substantial running time in copying and AWS-LC GCM. The sampled socket read and write stacks pass through rustls. These counts describe running-time samples, while each hardware metric for acceptance is evaluated separately.
+
 Run the existing authenticated fixture with the Time Profiler
 template. Each workload records the relay and exit separately while
 verifying the same application exchanges. Export and summarize only
 the PID recorded by that fixture.
 
 ```sh
-PYTHONPATH=scripts mbx reserve --cpus 2 -- python3 -B \
+PATH="/opt/homebrew/opt/openssl@3/bin:$PATH" PYTHONPATH=scripts mbx reserve --cpus 2 -- python3 -B \
   docs/experiments/capture-auth-scheduler.py PINNED_BINARIES /tmp/auth-running \
   --template 'Time Profiler'
 capture=/tmp/auth-running/64x1024-relay

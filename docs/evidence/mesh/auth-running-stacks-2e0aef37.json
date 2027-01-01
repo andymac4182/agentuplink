@@ -1,0 +1,90 @@
+{
+  "binary_sha256": {
+    "tunnel-exit-node": "9ed68528a188c67f1ed0ef6a0d8497b2ffb8e3633e9b817f3927c1524f332098",
+    "tunnel-mcp-fixture": "fd4c3ee2704121ccb900972907389f2bf13e5680bec2f71733308e5a6421d81e",
+    "tunnel-relay": "9209b92f0f969329404117dc6b990e02ce4ec7825024e881cd3f666553971693"
+  },
+  "capture_runner_revision": "5fd9b5ee6fdd516b4e5f71f9c48bd37edd33ae0f",
+  "capture_seconds_per_endpoint": 4,
+  "captures": [
+    {
+      "export_sha256": "ec6f9d3973ea1ef35f7f2c1fd2d5dc92cd865496efce7be14f95edc8506c215c",
+      "leaf_sample_counts": {
+        "__recvfrom": 179,
+        "_platform_memmove": 237,
+        "aws_lc_gcm": 337,
+        "kevent": 55,
+        "other": 627,
+        "writev": 444
+      },
+      "named_running_samples": 1879,
+      "process_role": "exit",
+      "running_sample_weight_ns": 1879000000,
+      "running_samples": 1879,
+      "verified_exchanges": 81472,
+      "workload_payload_bytes": 16384,
+      "workload_streams": 32
+    },
+    {
+      "export_sha256": "edf53cdb9e0b79e0080ecc280bc14a3fd8837fa4936039364d8f0ddea2c6bb1f",
+      "leaf_sample_counts": {
+        "__recvfrom": 486,
+        "_platform_memmove": 442,
+        "aws_lc_gcm": 677,
+        "kevent": 53,
+        "other": 772,
+        "writev": 729
+      },
+      "named_running_samples": 3159,
+      "process_role": "relay",
+      "running_sample_weight_ns": 3159000000,
+      "running_samples": 3159,
+      "verified_exchanges": 82176,
+      "workload_payload_bytes": 16384,
+      "workload_streams": 32
+    },
+    {
+      "export_sha256": "77fc4acfd3b6a59ff462e11a72dc4739c0b909da6ed3d5f2b3e55b4cd3868f31",
+      "leaf_sample_counts": {
+        "__recvfrom": 150,
+        "_platform_memmove": 41,
+        "aws_lc_gcm": 49,
+        "kevent": 71,
+        "other": 648,
+        "writev": 188
+      },
+      "named_running_samples": 1147,
+      "process_role": "exit",
+      "running_sample_weight_ns": 1147000000,
+      "running_samples": 1147,
+      "verified_exchanges": 132096,
+      "workload_payload_bytes": 1024,
+      "workload_streams": 64
+    },
+    {
+      "export_sha256": "3fe5e8da719a34168a3e6436e670c769a71c553b672ddaffe53f3bcd636d5960",
+      "leaf_sample_counts": {
+        "__recvfrom": 479,
+        "_platform_memmove": 41,
+        "aws_lc_gcm": 90,
+        "kevent": 159,
+        "other": 774,
+        "writev": 567
+      },
+      "named_running_samples": 2110,
+      "process_role": "relay",
+      "running_sample_weight_ns": 2110000000,
+      "running_samples": 2110,
+      "verified_exchanges": 133760,
+      "workload_payload_bytes": 1024,
+      "workload_streams": 64
+    }
+  ],
+  "completed_at": "2027-01-01T05:09:24Z",
+  "schema_version": 1,
+  "source_revision": "2e0aef37da7ee74adb7cbe999849a42c696078b5",
+  "started_at": "2027-01-01T05:08:35Z",
+  "tokio_worker_threads_per_server": 1,
+  "trace_template": "Time Profiler",
+  "verified_exchanges": 429504
+}
