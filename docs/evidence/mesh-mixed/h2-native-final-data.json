@@ -1,0 +1,179 @@
+{
+  "base_revision": "ccb4c6b2178401c0af593768651b5550b3ee1f5a",
+  "binary_sha256": "0aeff6546dab18a23468bfef9e6e00b8d096a1640651e34a70c100e49a40855b",
+  "completed_at": "2027-01-01T17:11:01Z",
+  "frozen_policy_sha256": "77c66769c99bb97a83f8ccce9646ea39f0835c025c18251b4176d856aa4fc1e0",
+  "in_window_verified_bulk_operations": 2499187,
+  "mbx_reserved_cpus": 8,
+  "median_isolated_over_shared": {
+    "final_data": {
+      "bulk-down": 0.9262302643822504,
+      "bulk-up": 0.9311053188556593
+    },
+    "separate_end": {
+      "bulk-down": 0.9277011151639365,
+      "bulk-up": 0.9330567154338634
+    }
+  },
+  "patch_sha256": "d265fc410e81df23322a34a35c56d13577eaf05d1200953c539a4bfdd2d3e5a0",
+  "raw_log_sha256": "d8d7a78150bd7b2538c1b199b0ebea4a6a76ba61836757069f13bd813902ba0a",
+  "results": [
+    {
+      "floor": 0.95,
+      "profile": "bulk-up",
+      "rates": {
+        "final_data": {
+          "isolated": 596557824.0,
+          "shared": 654811136.0
+        },
+        "separate_end": {
+          "isolated": 614440960.0,
+          "shared": 640434176.0
+        }
+      },
+      "ratios": {
+        "final_data": 0.9110379943202432,
+        "separate_end": 0.9594131341298063
+      },
+      "repeat": 1
+    },
+    {
+      "floor": 0.95,
+      "profile": "bulk-down",
+      "rates": {
+        "final_data": {
+          "isolated": 639352832.0,
+          "shared": 685916160.0
+        },
+        "separate_end": {
+          "isolated": 618422272.0,
+          "shared": 666501120.0
+        }
+      },
+      "ratios": {
+        "final_data": 0.9321151319718142,
+        "separate_end": 0.9278638151425762
+      },
+      "repeat": 1
+    },
+    {
+      "floor": 0.95,
+      "profile": "bulk-up",
+      "rates": {
+        "final_data": {
+          "isolated": 614367232.0,
+          "shared": 658096128.0
+        },
+        "separate_end": {
+          "isolated": 613834752.0,
+          "shared": 660627456.0
+        }
+      },
+      "ratios": {
+        "final_data": 0.9335524186521273,
+        "separate_end": 0.9291693017372865
+      },
+      "repeat": 2
+    },
+    {
+      "floor": 0.95,
+      "profile": "bulk-down",
+      "rates": {
+        "final_data": {
+          "isolated": 633708544.0,
+          "shared": 687996928.0
+        },
+        "separate_end": {
+          "isolated": 605257728.0,
+          "shared": 652541952.0
+        }
+      },
+      "ratios": {
+        "final_data": 0.9210921127833873,
+        "separate_end": 0.9275384151852968
+      },
+      "repeat": 2
+    },
+    {
+      "floor": 0.95,
+      "profile": "bulk-up",
+      "rates": {
+        "final_data": {
+          "isolated": 613580800.0,
+          "shared": 660717568.0
+        },
+        "separate_end": {
+          "isolated": 615317504.0,
+          "shared": 656728064.0
+        }
+      },
+      "ratios": {
+        "final_data": 0.9286582190591911,
+        "separate_end": 0.9369441291304402
+      },
+      "repeat": 3
+    },
+    {
+      "floor": 0.95,
+      "profile": "bulk-down",
+      "rates": {
+        "final_data": {
+          "isolated": 613752832.0,
+          "shared": 673849344.0
+        },
+        "separate_end": {
+          "isolated": 618471424.0,
+          "shared": 659898368.0
+        }
+      },
+      "ratios": {
+        "final_data": 0.9108161007573824,
+        "separate_end": 0.9372222360155921
+      },
+      "repeat": 3
+    },
+    {
+      "floor": 0.95,
+      "profile": "bulk-up",
+      "rates": {
+        "final_data": {
+          "isolated": 615661568.0,
+          "shared": 657006592.0
+        },
+        "separate_end": {
+          "isolated": 612278272.0,
+          "shared": 659628032.0
+        }
+      },
+      "ratios": {
+        "final_data": 0.9370706100921435,
+        "separate_end": 0.9282174836378088
+      },
+      "repeat": 4
+    },
+    {
+      "floor": 0.95,
+      "profile": "bulk-down",
+      "rates": {
+        "final_data": {
+          "isolated": 633446400.0,
+          "shared": 680124416.0
+        },
+        "separate_end": {
+          "isolated": 593723392.0,
+          "shared": 666288128.0
+        }
+      },
+      "ratios": {
+        "final_data": 0.9313684159811136,
+        "separate_end": 0.8910910566306833
+      },
+      "repeat": 4
+    }
+  ],
+  "scope": "synthetic H2 final DATA positive control",
+  "source_revision": "94acd5048489f8b1bd1229839a741724bd4ef338",
+  "started_at": "2027-01-01T17:08:49Z",
+  "superseded_attempt": "The first raw-H2-only binary rejected the flag on the authenticated peer fixture. Its partial results were excluded.",
+  "windows_verified": 32
+}

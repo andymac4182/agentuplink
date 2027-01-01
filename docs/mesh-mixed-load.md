@@ -370,6 +370,32 @@ the observed end-ready indication would therefore leave these downloads
 on their original release path. The results motivate testing whether
 ending the final DATA write removes the separate body-end wait.
 
+### End the final DATA write on native H2
+
+The [synthetic final-DATA control](experiments/h2-native-final-data.patch)
+lets the authenticated H2 peer benchmark set `END_STREAM` on the final
+nonempty DATA fragment of a known-length response. The experiment uses
+the peer server's normal byte budget and send queue. The flag is off by
+default. Apply with `git apply --unidiff-zero` at `ccb4c6b21`.
+
+The [32-window comparison](evidence/mesh-mixed/h2-native-final-data.json)
+alternated the flag on and off in one binary with the same workload and
+slot limits. It verified 2,499,187 in-window operations. The first raw-H2
+prototype stopped before completing a pair because the authenticated
+fixture used the native peer adapter. Its partial result is excluded.
+
+| H2 workload | Separate end median isolated/shared | Final DATA median isolated/shared | Original floor |
+| --- | ---: | ---: | ---: |
+| Bulk upload | 93.3% | 93.1% | 95% |
+| Bulk download | 92.8% | 92.6% | 95% |
+
+With final DATA enabled, median download throughput rose 3.0% in the
+shared arm and 3.6% in the isolated arm. The paired ratio remained
+below the floor in every download pair. The upload has no response DATA
+and serves as a control. The ordinary wire ending cleared one of eight
+floors. The final-DATA arm cleared zero. The product finish path and
+its separate peer admission check remain in use.
+
 ## Eight-stream holdout
 
 The split pool missed **1 of 32 latency limits** and

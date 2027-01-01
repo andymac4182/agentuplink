@@ -1,0 +1,187 @@
+diff --git a/crates/mesh-transport/src/http2.rs b/crates/mesh-transport/src/http2.rs
+index 5dc119ead..4bfb2141b 100644
+--- a/crates/mesh-transport/src/http2.rs
++++ b/crates/mesh-transport/src/http2.rs
+@@ -577,0 +578 @@ impl ClientSend {
++            false,
+@@ -867 +868 @@ impl ServerSend {
+-        self.send_inner(chunk, deadline, None).await
++        self.send_inner(chunk, deadline, None, false).await
+@@ -880 +881,19 @@ impl ServerSend {
+-        self.send_inner(chunk, deadline, Some(budget)).await
++        self.send_inner(chunk, deadline, Some(budget), false).await
++    }
++
++    /// Benchmark-only positive control: send this budgeted final response
++    /// chunk with END_STREAM on its last nonempty DATA fragment.
++    #[doc(hidden)]
++    pub async fn send_final_budgeted_chunk_until(
++        &mut self,
++        chunk: Bytes,
++        deadline: Instant,
++        budget: &Arc<BodyBudget>,
++    ) -> Result<bool, Error> {
++        if chunk.is_empty() {
++            self.send_inner(chunk, deadline, Some(budget), false)
++                .await?;
++            return Ok(false);
++        }
++        self.send_inner(chunk, deadline, Some(budget), true).await?;
++        Ok(true)
+@@ -887,0 +907 @@ impl ServerSend {
++        end_stream_last: bool,
+@@ -915,0 +936 @@ impl ServerSend {
++            end_stream_last,
+@@ -917,0 +939,5 @@ impl ServerSend {
++        if end_stream_last && result.is_ok() {
++            // Keep the Body state so poll_reset and explicit cancellation can
++            // still observe the stream after its terminal DATA was accepted.
++            write.send.ended = true;
++        }
+@@ -1066,0 +1093 @@ async fn send_h2_chunk(
++    end_stream_last: bool,
+@@ -1072,0 +1100,3 @@ async fn send_h2_chunk(
++    if chunk.is_empty() {
++        return Ok(());
++    }
+@@ -1100 +1130 @@ async fn send_h2_chunk(
+-                .send_data(part, false)
++                .send_data(part, end_stream_last && chunk.is_empty())
+diff --git a/crates/tunnel-transport/examples/mesh_bench/carrier.rs b/crates/tunnel-transport/examples/mesh_bench/carrier.rs
+index cb98b2be2..1d43d3e75 100644
+--- a/crates/tunnel-transport/examples/mesh_bench/carrier.rs
++++ b/crates/tunnel-transport/examples/mesh_bench/carrier.rs
+@@ -63,0 +64,3 @@ pub struct Tuning {
++    /// Benchmark-only native H2 server control: put END_STREAM on finite
++    /// response DATA's final nonempty fragment.
++    pub h2_final_data: bool,
+@@ -88,0 +92,8 @@ impl Tuning {
++        let h2_final_data = match options.number("h2-final-data", 0) {
++            0 => false,
++            1 => true,
++            _ => return Err("--h2-final-data must be 0 or 1".into()),
++        };
++        if h2_final_data && mode != "http2" {
++            return Err("--h2-final-data requires --mode http2".into());
++        }
+@@ -110,0 +122 @@ impl Tuning {
++            h2_final_data,
+@@ -397 +409,4 @@ pub enum Send {
+-    H3Server(PeerServerSend),
++    H3Server {
++        stream: PeerServerSend,
++        final_data: bool,
++    },
+@@ -408 +423 @@ impl Send {
+-            Self::H3Server(stream) => timeout(OPERATION, stream.send_chunk(chunk)).await??,
++            Self::H3Server { stream, .. } => timeout(OPERATION, stream.send_chunk(chunk)).await??,
+@@ -426,0 +442,15 @@ impl Send {
++    /// Send a known-final body fragment. The native H2 peer sender can place
++    /// END_STREAM on its last nonempty DATA fragment; other carriers keep
++    /// their existing send then finish sequence and return false.
++    pub async fn send_final_chunk(&mut self, chunk: Bytes) -> Result<bool, Error> {
++        if let Self::H3Server {
++            stream,
++            final_data: true,
++        } = self
++        {
++            return Ok(timeout(OPERATION, stream.send_final_chunk(chunk)).await??);
++        }
++        self.send(chunk).await?;
++        Ok(false)
++    }
++
+@@ -430 +460 @@ impl Send {
+-            Self::H3Server(stream) => timeout(OPERATION, stream.finish()).await??,
++            Self::H3Server { stream, .. } => timeout(OPERATION, stream.finish()).await??,
+@@ -445 +475,3 @@ impl Send {
+-            Self::H3Server(stream) => timeout(OPERATION, stream.send_response(response)).await??,
++            Self::H3Server { stream, .. } => {
++                timeout(OPERATION, stream.send_response(response)).await??
++            }
+@@ -1188,0 +1221 @@ pub async fn serve(options: &Options, listen: SocketAddr) -> Result<(), Error> {
++        let h2_final_data = tuning.h2_final_data;
+@@ -1194 +1227 @@ pub async fn serve(options: &Options, listen: SocketAddr) -> Result<(), Error> {
+-            |_: TlsIdentity, request: Request<()>, stream: PeerServerStream| async move {
++            move |_: TlsIdentity, request: Request<()>, stream: PeerServerStream| async move {
+@@ -1197,6 +1230,13 @@ pub async fn serve(options: &Options, listen: SocketAddr) -> Result<(), Error> {
+-                serve_h3_request(uri, Send::H3Server(send), Receive::H3Server(receive))
+-                    .await
+-                    .map_err(|error| match error.downcast::<PeerTransportError>() {
+-                        Ok(error) => *error,
+-                        Err(error) => PeerTransportError::H3(error.to_string()),
+-                    })
++                serve_h3_request(
++                    uri,
++                    Send::H3Server {
++                        stream: send,
++                        final_data: h2_final_data,
++                    },
++                    Receive::H3Server(receive),
++                )
++                .await
++                .map_err(|error| match error.downcast::<PeerTransportError>() {
++                    Ok(error) => *error,
++                    Err(error) => PeerTransportError::H3(error.to_string()),
++                })
+diff --git a/crates/tunnel-transport/examples/mesh_bench/load.rs b/crates/tunnel-transport/examples/mesh_bench/load.rs
+index 84f47dff4..d17fbe9f5 100644
+--- a/crates/tunnel-transport/examples/mesh_bench/load.rs
++++ b/crates/tunnel-transport/examples/mesh_bench/load.rs
+@@ -116,0 +117 @@ pub async fn answer(
++            let mut response_ended = false;
+@@ -119 +120,5 @@ pub async fn answer(
+-                send.send(record.slice(..part)).await?;
++                if part == left {
++                    response_ended = send.send_final_chunk(record.slice(..part)).await?;
++                } else {
++                    send.send(record.slice(..part)).await?;
++                }
+@@ -122 +127,5 @@ pub async fn answer(
+-            send.finish().await
++            if response_ended {
++                Ok(())
++            } else {
++                send.finish().await
++            }
+diff --git a/crates/tunnel-transport/src/peer/streams.rs b/crates/tunnel-transport/src/peer/streams.rs
+index dc23bfae0..d9a57447b 100644
+--- a/crates/tunnel-transport/src/peer/streams.rs
++++ b/crates/tunnel-transport/src/peer/streams.rs
+@@ -207,0 +208,10 @@ impl PeerServerSend {
++    /// Benchmark-only positive control for a known-final response fragment.
++    /// Returns true only when native H2 placed END_STREAM on the final DATA;
++    /// other carriers keep their existing separate finish operation.
++    #[doc(hidden)]
++    pub async fn send_final_chunk(&mut self, chunk: Bytes) -> Result<bool, PeerTransportError> {
++        self.inner
++            .send_final_chunk_until(&self.budget, Instant::now() + self.idle_timeout, chunk)
++            .await
++    }
++
+diff --git a/crates/tunnel-transport/src/peer/wire.rs b/crates/tunnel-transport/src/peer/wire.rs
+index 47aa69530..8b929e7af 100644
+--- a/crates/tunnel-transport/src/peer/wire.rs
++++ b/crates/tunnel-transport/src/peer/wire.rs
+@@ -343,0 +344,21 @@ impl ServerTx {
++    pub(super) async fn send_final_chunk_until(
++        &mut self,
++        budget: &Arc<BodyBudget>,
++        deadline: Instant,
++        chunk: Bytes,
++    ) -> Result<bool, PeerTransportError> {
++        if chunk.is_empty() || !matches!(self, Self::H2(_)) {
++            self.send_chunk_until(budget, deadline, chunk)
++                .await
++                .map(|()| false)
++        } else {
++            let Self::H2(body) = self else {
++                unreachable!("the native H2 sender was just matched")
++            };
++            body.send_final_budgeted_chunk_until(chunk, deadline, budget)
++                .await
++                .map_err(map_shared_h2_error)
++                .map_err(server_h2_error)
++        }
++    }
++
