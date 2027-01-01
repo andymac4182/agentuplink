@@ -1,0 +1,55 @@
+diff --git a/crates/tunnel-relay-engine/src/http/consumer.rs b/crates/tunnel-relay-engine/src/http/consumer.rs
+index 2d7633011..234f45f28 100644
+--- a/crates/tunnel-relay-engine/src/http/consumer.rs
++++ b/crates/tunnel-relay-engine/src/http/consumer.rs
+@@ -718,27 +718,29 @@ pub(super) async fn echo_stream_with_place(
+     // registration here and borrow the socket and guard in the loop.
+     let local = local.map(|(registration, cleanup)| (Arc::new(registration), cleanup));
+     upgrade
+-        .on_upgrade(move |mut socket| async move {
+-            if dispatch_peer.as_ref().is_some_and(|peer| !peer.is_ready()) {
+-                let _ = send_socket(&mut socket, Message::Close(None)).await;
+-                return;
+-            }
+-            if let Some((registration, mut cleanup)) = local {
+-                registration.claim_admission();
+-                handle_consumer_stream(
+-                    &mut socket,
+-                    &handle,
+-                    registration,
+-                    &mut cleanup,
+-                    device_id,
+-                    service_id,
+-                    consumer_expires_at,
+-                )
+-                .await;
+-            }
+-            // Keep both permits in the captured state for the lifetime of
+-            // the stream. Moving them into a local duplicates future storage.
+-            drop((permit, scope_permit));
++        .on_upgrade(move |mut socket| {
++            Box::into_pin(Box::write(Box::new_uninit(), async move {
++                if dispatch_peer.as_ref().is_some_and(|peer| !peer.is_ready()) {
++                    let _ = send_socket(&mut socket, Message::Close(None)).await;
++                    return;
++                }
++                if let Some((registration, mut cleanup)) = local {
++                    registration.claim_admission();
++                    handle_consumer_stream(
++                        &mut socket,
++                        &handle,
++                        registration,
++                        &mut cleanup,
++                        device_id,
++                        service_id,
++                        consumer_expires_at,
++                    )
++                    .await;
++                }
++                // Keep both permits in the captured state for the lifetime of
++                // the stream. Moving them into a local duplicates future storage.
++                drop((permit, scope_permit));
++            }))
+         })
+         .into_response()
+ }

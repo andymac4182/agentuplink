@@ -6548,3 +6548,49 @@ exit alone provided no measured stack saving.
 [Phase records](evidence/mesh/relay-idle-stack/phases.jsonl)
 [Host and revisions](evidence/mesh/relay-idle-stack/host.txt)
 [Reproducer](experiments/relay-idle-stack-phases.py)
+
+#### Construct the local WebSocket upgrade callback in place
+
+The [local relay patch](experiments/local-upgrade-in-place.patch)
+initializes the callback in a pinned heap allocation inside Axum's
+existing task. The task still owns the same readiness check, claim,
+cleanup guard and permits. The remote callback is unchanged.
+Formatting, strict focused Clippy and all 19 task-closure tests
+passed on `8cabd49ef`, based on the compact relay `dd9eebd90`.
+
+The local Axum poll prologue reserves 4,128 bytes in the control
+and 1,984 bytes in the candidate. The remote poll reserves 2,928
+bytes in both. Across 12 phase fixtures and 9,216 verified exchanges,
+the arms matched in all phases. Both measured 192 KiB at ready and
+208 KiB with streams open. The separate callback allocation provides
+no observed touched-stack saving when used with the compact relay.
+[Disassembly](evidence/mesh/local-upgrade-in-place/prologues.txt)
+[Phase records](evidence/mesh/local-upgrade-in-place/region-phases.jsonl)
+[Host and executable pins](evidence/mesh/local-upgrade-in-place/host-and-pins.txt)
+
+The [phase driver](experiments/local-upgrade-in-place-phases.py)
+takes the repository and two pinned binary directories. Use the
+[prologue reader](experiments/local-upgrade-in-place-prologues.py)
+to read the named Axum task frames from those directories.
+
+#### Attribute the extra startup stack mapping to Redis address lookup
+
+The standard fixture configures a Redis TLS endpoint at `localhost`.
+The Redis transport uses a blocking Tokio lookup for the hostname and
+constructs the socket address directly for a literal IP. A diagnostic
+paired both forms against the same pinned production relay and
+identical exit and MCP binaries. It changed only the disposable
+fixture's Redis hostname. The fixture certificate includes both SANs,
+and each arm verified its configured TLS identity.
+
+All six fixtures verified 6,144 exchanges. At listening the hostname
+arms had two relay threads and 144 KiB in dirtied stack-tagged pages.
+The IP arms had one relay thread and 128 KiB. The hostname arms had
+an additional 2.03 MiB stack-tagged mapping with one dirtied 16 KiB
+page. That mapping was absent in all IP arms. The combined open stack
+was 240 KiB for the hostname and 224 KiB for the IP. This independently
+attributes the extra stack page to the hostname path in this fixture.
+The standard scored workload still uses its original hostname.
+[Phase records](evidence/mesh/relay-redis-address-stack/phases.jsonl)
+[Host and executable pins](evidence/mesh/relay-redis-address-stack/host-and-pins.txt)
+[Reproducer](experiments/relay-redis-address-stack.py)

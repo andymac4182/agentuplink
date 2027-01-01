@@ -1,0 +1,100 @@
+control 0x1014c8aa4 __RNCINvMs_NtNtCs4mNKEsyUxbP_4axum7extract2wsNtB7_16WebSocketUpgrade10on_upgradeNCNCNvNtNtCs5MFrn5g21PP_19tunnel_relay_engine4http8consumer22echo_stream_with_place0s1_0NCNCB1g_s1_00E0B1o_
+1014c8aa4: a9ba6ffc    	stp	x28, x27, [sp, #-0x60]!
+1014c8aa8: a90167fa    	stp	x26, x25, [sp, #0x10]
+1014c8aac: a9025ff8    	stp	x24, x23, [sp, #0x20]
+1014c8ab0: a90357f6    	stp	x22, x21, [sp, #0x30]
+1014c8ab4: a9044ff4    	stp	x20, x19, [sp, #0x40]
+1014c8ab8: a9057bfd    	stp	x29, x30, [sp, #0x50]
+1014c8abc: 910143fd    	add	x29, sp, #0x50
+1014c8ac0: d13f03ff    	sub	sp, sp, #0xfc0
+1014c8ac4: f94003ff    	ldr	xzr, [sp]
+1014c8ac8: aa0103f6    	mov	x22, x1
+1014c8acc: aa0003f3    	mov	x19, x0
+1014c8ad0: 9124c3f7    	add	x23, sp, #0x930
+1014c8ad4: 91060418    	add	x24, x0, #0x181
+1014c8ad8: 39460008    	ldrb	w8, [x0, #0x180]
+1014c8adc: 7100091f    	cmp	w8, #0x2
+1014c8ae0: 5400010c    	b.gt	0x1014c8b00 <__RNCINvMs_NtNtCs4mNKEsyUxbP_4axum7extract2wsNtB7_16WebSocketUpgrade10on_upgradeNCNCNvNtNtCs5MFrn5g21PP_19tunnel_relay_engine4http8consumer22echo_stream_with_place0s1_0NCNCB1g_s1_00E0B1o_+0x5c>
+1014c8ae4: 35003f48    	cbnz	w8, 0x1014c92cc <__RNCINvMs_NtNtCs4mNKEsyUxbP_4axum7extract2wsNtB7_16WebSocketUpgrade10on_upgradeNCNCNvNtNtCs5MFrn5g21PP_19tunnel_relay_engine4http8consumer22echo_stream_with_place0s1_0NCNCB1g_s1_00E0B1o_+0x828>
+1014c8ae8: 52802028    	mov	w8, #0x101              ; =257
+1014c8aec: 72a02008    	movk	w8, #0x100, lsl #16
+1014c8af0: b9000308    	str	w8, [x24]
+1014c8af4: f940be68    	ldr	x8, [x19, #0x178]
+1014c8af8: f900c668    	str	x8, [x19, #0x188]
+1014c8afc: 14000014    	b	0x1014c8b4c <__RNCINvMs_NtNtCs4mNKEsyUxbP_4axum7extract2wsNtB7_16WebSocketUpgrade10on_upgradeNCNCNvNtNtCs5MFrn5g21PP_19tunnel_relay_engine4http8consumer22echo_stream_with_place0s1_0NCNCB1g_s1_00E0B1o_+0xa8>
+1014c8b00: 71000d1f    	cmp	w8, #0x3
+control 0x1014cb118 __RNCINvMs_NtNtCs4mNKEsyUxbP_4axum7extract2wsNtB7_16WebSocketUpgrade10on_upgradeNCNCNvNtNtCs5MFrn5g21PP_19tunnel_relay_engine4http8consumer22echo_stream_with_place0s_0NCNCB1g_s_00E0B1o_
+1014cb118: a9bb67fa    	stp	x26, x25, [sp, #-0x50]!
+1014cb11c: a9015ff8    	stp	x24, x23, [sp, #0x10]
+1014cb120: a90257f6    	stp	x22, x21, [sp, #0x20]
+1014cb124: a9034ff4    	stp	x20, x19, [sp, #0x30]
+1014cb128: a9047bfd    	stp	x29, x30, [sp, #0x40]
+1014cb12c: 910103fd    	add	x29, sp, #0x40
+1014cb130: d12c83ff    	sub	sp, sp, #0xb20
+1014cb134: f94003ff    	ldr	xzr, [sp]
+1014cb138: aa0103f4    	mov	x20, x1
+1014cb13c: aa0003f3    	mov	x19, x0
+1014cb140: 91120416    	add	x22, x0, #0x481
+1014cb144: 39520008    	ldrb	w8, [x0, #0x480]
+1014cb148: 7100091f    	cmp	w8, #0x2
+1014cb14c: 5400010c    	b.gt	0x1014cb16c <__RNCINvMs_NtNtCs4mNKEsyUxbP_4axum7extract2wsNtB7_16WebSocketUpgrade10on_upgradeNCNCNvNtNtCs5MFrn5g21PP_19tunnel_relay_engine4http8consumer22echo_stream_with_place0s_0NCNCB1g_s_00E0B1o_+0x54>
+1014cb150: 35001988    	cbnz	w8, 0x1014cb480 <__RNCINvMs_NtNtCs4mNKEsyUxbP_4axum7extract2wsNtB7_16WebSocketUpgrade10on_upgradeNCNCNvNtNtCs5MFrn5g21PP_19tunnel_relay_engine4http8consumer22echo_stream_with_place0s_0NCNCB1g_s_00E0B1o_+0x368>
+1014cb154: 52802028    	mov	w8, #0x101              ; =257
+1014cb158: 72a02008    	movk	w8, #0x100, lsl #16
+1014cb15c: b90002c8    	str	w8, [x22]
+1014cb160: f9423e68    	ldr	x8, [x19, #0x478]
+1014cb164: f9024668    	str	x8, [x19, #0x488]
+1014cb168: 14000006    	b	0x1014cb180 <__RNCINvMs_NtNtCs4mNKEsyUxbP_4axum7extract2wsNtB7_16WebSocketUpgrade10on_upgradeNCNCNvNtNtCs5MFrn5g21PP_19tunnel_relay_engine4http8consumer22echo_stream_with_place0s_0NCNCB1g_s_00E0B1o_+0x68>
+1014cb16c: 71000d1f    	cmp	w8, #0x3
+1014cb170: 54000080    	b.eq	0x1014cb180 <__RNCINvMs_NtNtCs4mNKEsyUxbP_4axum7extract2wsNtB7_16WebSocketUpgrade10on_upgradeNCNCNvNtNtCs5MFrn5g21PP_19tunnel_relay_engine4http8consumer22echo_stream_with_place0s_0NCNCB1g_s_00E0B1o_+0x68>
+1014cb174: 7100111f    	cmp	w8, #0x4
+in_place 0x101402ce4 __RNCINvMs_NtNtCs4mNKEsyUxbP_4axum7extract2wsNtB7_16WebSocketUpgrade10on_upgradeNCNCNvNtNtCs5MFrn5g21PP_19tunnel_relay_engine4http8consumer22echo_stream_with_place0s1_0INtNtCsaHfKWZq67oM_4core3pin3PinINtNtCsknDr5v74dwp_5alloc5boxed3BoxNCNCB1g_s1_00EEE0B1o_
+101402ce4: a9bc5ff8    	stp	x24, x23, [sp, #-0x40]!
+101402ce8: a90157f6    	stp	x22, x21, [sp, #0x10]
+101402cec: a9024ff4    	stp	x20, x19, [sp, #0x20]
+101402cf0: a9037bfd    	stp	x29, x30, [sp, #0x30]
+101402cf4: 9100c3fd    	add	x29, sp, #0x30
+101402cf8: d11e03ff    	sub	sp, sp, #0x780
+101402cfc: f94003ff    	ldr	xzr, [sp]
+101402d00: aa0103f4    	mov	x20, x1
+101402d04: aa0003f3    	mov	x19, x0
+101402d08: 39460008    	ldrb	w8, [x0, #0x180]
+101402d0c: 7100091f    	cmp	w8, #0x2
+101402d10: 5400012c    	b.gt	0x101402d34 <__RNCINvMs_NtNtCs4mNKEsyUxbP_4axum7extract2wsNtB7_16WebSocketUpgrade10on_upgradeNCNCNvNtNtCs5MFrn5g21PP_19tunnel_relay_engine4http8consumer22echo_stream_with_place0s1_0INtNtCsaHfKWZq67oM_4core3pin3PinINtNtCsknDr5v74dwp_5alloc5boxed3BoxNCNCB1g_s1_00EEE0B1o_+0x50>
+101402d14: 35001b08    	cbnz	w8, 0x101403074 <__RNCINvMs_NtNtCs4mNKEsyUxbP_4axum7extract2wsNtB7_16WebSocketUpgrade10on_upgradeNCNCNvNtNtCs5MFrn5g21PP_19tunnel_relay_engine4http8consumer22echo_stream_with_place0s1_0INtNtCsaHfKWZq67oM_4core3pin3PinINtNtCsknDr5v74dwp_5alloc5boxed3BoxNCNCB1g_s1_00EEE0B1o_+0x390>
+101402d18: 91060668    	add	x8, x19, #0x181
+101402d1c: 52802029    	mov	w9, #0x101              ; =257
+101402d20: 72a02009    	movk	w9, #0x100, lsl #16
+101402d24: b9000109    	str	w9, [x8]
+101402d28: f940be68    	ldr	x8, [x19, #0x178]
+101402d2c: f900c668    	str	x8, [x19, #0x188]
+101402d30: 14000006    	b	0x101402d48 <__RNCINvMs_NtNtCs4mNKEsyUxbP_4axum7extract2wsNtB7_16WebSocketUpgrade10on_upgradeNCNCNvNtNtCs5MFrn5g21PP_19tunnel_relay_engine4http8consumer22echo_stream_with_place0s1_0INtNtCsaHfKWZq67oM_4core3pin3PinINtNtCsknDr5v74dwp_5alloc5boxed3BoxNCNCB1g_s1_00EEE0B1o_+0x64>
+101402d34: 71000d1f    	cmp	w8, #0x3
+101402d38: 54000080    	b.eq	0x101402d48 <__RNCINvMs_NtNtCs4mNKEsyUxbP_4axum7extract2wsNtB7_16WebSocketUpgrade10on_upgradeNCNCNvNtNtCs5MFrn5g21PP_19tunnel_relay_engine4http8consumer22echo_stream_with_place0s1_0INtNtCsaHfKWZq67oM_4core3pin3PinINtNtCsknDr5v74dwp_5alloc5boxed3BoxNCNCB1g_s1_00EEE0B1o_+0x64>
+101402d3c: 7100111f    	cmp	w8, #0x4
+101402d40: 54000640    	b.eq	0x101402e08 <__RNCINvMs_NtNtCs4mNKEsyUxbP_4axum7extract2wsNtB7_16WebSocketUpgrade10on_upgradeNCNCNvNtNtCs5MFrn5g21PP_19tunnel_relay_engine4http8consumer22echo_stream_with_place0s1_0INtNtCsaHfKWZq67oM_4core3pin3PinINtNtCsknDr5v74dwp_5alloc5boxed3BoxNCNCB1g_s1_00EEE0B1o_+0x124>
+in_place 0x10140320c __RNCINvMs_NtNtCs4mNKEsyUxbP_4axum7extract2wsNtB7_16WebSocketUpgrade10on_upgradeNCNCNvNtNtCs5MFrn5g21PP_19tunnel_relay_engine4http8consumer22echo_stream_with_place0s_0NCNCB1g_s_00E0B1o_
+10140320c: a9bb67fa    	stp	x26, x25, [sp, #-0x50]!
+101403210: a9015ff8    	stp	x24, x23, [sp, #0x10]
+101403214: a90257f6    	stp	x22, x21, [sp, #0x20]
+101403218: a9034ff4    	stp	x20, x19, [sp, #0x30]
+10140321c: a9047bfd    	stp	x29, x30, [sp, #0x40]
+101403220: 910103fd    	add	x29, sp, #0x40
+101403224: d12c83ff    	sub	sp, sp, #0xb20
+101403228: f94003ff    	ldr	xzr, [sp]
+10140322c: aa0103f4    	mov	x20, x1
+101403230: aa0003f3    	mov	x19, x0
+101403234: 91120416    	add	x22, x0, #0x481
+101403238: 39520008    	ldrb	w8, [x0, #0x480]
+10140323c: 7100091f    	cmp	w8, #0x2
+101403240: 5400010c    	b.gt	0x101403260 <__RNCINvMs_NtNtCs4mNKEsyUxbP_4axum7extract2wsNtB7_16WebSocketUpgrade10on_upgradeNCNCNvNtNtCs5MFrn5g21PP_19tunnel_relay_engine4http8consumer22echo_stream_with_place0s_0NCNCB1g_s_00E0B1o_+0x54>
+101403244: 35001988    	cbnz	w8, 0x101403574 <__RNCINvMs_NtNtCs4mNKEsyUxbP_4axum7extract2wsNtB7_16WebSocketUpgrade10on_upgradeNCNCNvNtNtCs5MFrn5g21PP_19tunnel_relay_engine4http8consumer22echo_stream_with_place0s_0NCNCB1g_s_00E0B1o_+0x368>
+101403248: 52802028    	mov	w8, #0x101              ; =257
+10140324c: 72a02008    	movk	w8, #0x100, lsl #16
+101403250: b90002c8    	str	w8, [x22]
+101403254: f9423e68    	ldr	x8, [x19, #0x478]
+101403258: f9024668    	str	x8, [x19, #0x488]
+10140325c: 14000006    	b	0x101403274 <__RNCINvMs_NtNtCs4mNKEsyUxbP_4axum7extract2wsNtB7_16WebSocketUpgrade10on_upgradeNCNCNvNtNtCs5MFrn5g21PP_19tunnel_relay_engine4http8consumer22echo_stream_with_place0s_0NCNCB1g_s_00E0B1o_+0x68>
+101403260: 71000d1f    	cmp	w8, #0x3
+101403264: 54000080    	b.eq	0x101403274 <__RNCINvMs_NtNtCs4mNKEsyUxbP_4axum7extract2wsNtB7_16WebSocketUpgrade10on_upgradeNCNCNvNtNtCs5MFrn5g21PP_19tunnel_relay_engine4http8consumer22echo_stream_with_place0s_0NCNCB1g_s_00E0B1o_+0x68>
+101403268: 7100111f    	cmp	w8, #0x4
