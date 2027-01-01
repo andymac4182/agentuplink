@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2027-01-01T20:05:10+10:00
+Last updated: 2027-01-01T20:27:43+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -7520,3 +7520,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2027-01-01T18:55:22+10:00 | M3-56 | Hosted M3 acceptance with pressure logging (open) | Linux Redis acceptance passed at `81170ad33`. Both early-response cases passed and the job emitted zero owner pressure or actor write refusal warnings. The historical reset remains unexplained. [Hosted check](https://github.com/andymac4182/agentuplink/actions/runs/53113872234/job/164473614279) and [receipt](evidence/mesh/m3-owner-pressure-control.json) |
 | 2027-01-01T19:16:09+10:00 | M3-56 | Full hosted CI passed for the pressure witness (open) | All 24 hosted CI jobs passed at `81170ad33`, including the Linux, macOS and Windows Rust jobs and Linux Redis M7. This qualifies the diagnostic revision and leaves the historical reset investigation open. [CI run](https://github.com/andymac4182/agentuplink/actions/runs/53113872234) |
 | 2027-01-01T20:05:10+10:00 | M7-C232 | Embedded carrier implementation (open) | Added explicit cluster-aware routing, authenticated WebSocket upgrades, verified local target selection and managed warmup. Rerun cross-cluster consumer and full gates before closure. |
+| 2027-01-01T20:27:43+10:00 | M7-C232 | External carrier regression (open) | At `00f0f402` formatting, strict Clippy and the workspace suite passed locally. Boxing physical connection setup fixed a full-listener stack overflow. The [external consumers](../scripts/consumer-smoke/README.md) exercised authenticated WSS to an owner via a different landing relay, bad bearer refusal, remote GET and POST, withdrawal and handoff. Registry 0.2.0 passed separately with its original startup API and without the new carrier. Hosted and wider acceptance remain open. |

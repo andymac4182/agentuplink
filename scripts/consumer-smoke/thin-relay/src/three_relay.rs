@@ -14,6 +14,10 @@ use chrono::{Duration as ChronoDuration, Utc};
 use hyper_util::rt::TokioIo;
 use rcgen::ExtendedKeyUsagePurpose;
 use rustls::pki_types::ServerName;
+#[cfg(feature = "peer-tunnel-smoke")]
+use std::sync::atomic::AtomicUsize;
+#[cfg(feature = "peer-tunnel-smoke")]
+use tokio::time::Instant;
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::TcpListener,
@@ -29,11 +33,18 @@ use tunnel_catalog::{
     ServiceSpec, TenantRecord, UserRecord,
 };
 use tunnel_exit_node::oauth::{AccessTokenProvider, AuthError, DeviceCodeClient};
+#[cfg(feature = "peer-tunnel-smoke")]
+use tunnel_relay::startup::PeerCluster;
 use tunnel_relay::{
     EmbeddedHttpMount, EmbeddedIngress, HttpForwardServeConfig, RelayOptions, ServeConfig,
-    startup::{ClusterRelay, start_embedded_cluster},
+    startup::ClusterRelay,
 };
 use tunnel_transport::{AcceptedSocketOptions, KeyProofVerifier, SpkiSha256, VerifiedOrigin};
+#[cfg(feature = "peer-tunnel-smoke")]
+use tunnel_transport::{
+    PeerDestination, PeerTransportError, PeerTunnelConnectFuture, PeerTunnelConnector,
+    PeerTunnelRoute,
+};
 use uuid::Uuid;
 
 use super::{
@@ -44,6 +55,57 @@ use super::{
 use crate::redis_cluster::RedisCluster;
 
 const GROUP_MOUNT_PATH: &str = "/group";
+#[cfg(feature = "peer-tunnel-smoke")]
+const PEER_TUNNEL_BEARER: &str = "Bearer synthetic-peer-tunnel";
+
+#[cfg(feature = "peer-tunnel-smoke")]
+struct SyntheticHostPeerTunnel {
+    local_cluster: PeerCluster,
+    owner_node_id: String,
+    landing_node_id: String,
+    landing_host: String,
+    landing_port: u16,
+    tls: Arc<rustls::ClientConfig>,
+    owner_tunnel_attempts: Arc<AtomicUsize>,
+    landing_tunnel_attempts: Arc<AtomicUsize>,
+}
+
+#[cfg(feature = "peer-tunnel-smoke")]
+impl PeerTunnelConnector for SyntheticHostPeerTunnel {
+    fn connect<'a>(&'a self, destination: &'a PeerDestination) -> PeerTunnelConnectFuture<'a> {
+        Box::pin(async move {
+            let Some(target_node_id) = destination.peer_id() else {
+                return Err(PeerTransportError::InvalidLimits);
+            };
+            match self.local_cluster.remote(target_node_id) {
+                Ok(None) => Ok(PeerTunnelRoute::Direct),
+                Ok(Some("blue"))
+                    if target_node_id == self.landing_node_id
+                        || target_node_id == self.owner_node_id =>
+                {
+                    if target_node_id == self.owner_node_id {
+                        self.owner_tunnel_attempts.fetch_add(1, Ordering::SeqCst);
+                    } else {
+                        self.landing_tunnel_attempts.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let authorization = axum::http::HeaderValue::from_static(PEER_TUNNEL_BEARER);
+                    let stream = tunnel_relay::connect_wss_peer_tunnel(
+                        &self.landing_host,
+                        self.landing_port,
+                        target_node_id,
+                        Some(authorization),
+                        Arc::clone(&self.tls),
+                        Instant::now() + DEADLINE,
+                    )
+                    .await?;
+                    Ok(PeerTunnelRoute::Tunnel(stream))
+                }
+                Ok(Some(_)) => Err(PeerTransportError::PolicyRejected),
+                Err(_) => Err(PeerTransportError::InvalidLimits),
+            }
+        })
+    }
+}
 
 pub(super) async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
     let args = std::env::args_os().collect::<Vec<_>>();
@@ -219,16 +281,27 @@ pub(super) async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
             redis.tls.clone(),
         )
     };
-    let (bootstrap_a, bootstrap_b, bootstrap_c) =
-        tokio::try_join!(open_bootstrap(), open_bootstrap(), open_bootstrap())?;
-    let (ready_a, ready_b, ready_c) = tokio::join!(
-        bootstrap_catalog(bootstrap_a, fixture.clone()),
-        bootstrap_catalog(bootstrap_b, fixture.clone()),
-        bootstrap_catalog(bootstrap_c, fixture.clone()),
-    );
-    ready_a?;
-    ready_b?;
-    ready_c?;
+    // The published API provisions once. Current sources must additionally
+    // handle three hosts racing during their first activation.
+    #[cfg(not(feature = "peer-tunnel-smoke"))]
+    {
+        let catalog = open_bootstrap().await?;
+        catalog.activate_first_deployment_incarnation().await?;
+        catalog.provision_initial_catalog(&fixture).await?;
+    }
+    #[cfg(feature = "peer-tunnel-smoke")]
+    {
+        let (bootstrap_a, bootstrap_b, bootstrap_c) =
+            tokio::try_join!(open_bootstrap(), open_bootstrap(), open_bootstrap())?;
+        let (ready_a, ready_b, ready_c) = tokio::join!(
+            bootstrap_catalog(bootstrap_a, fixture.clone()),
+            bootstrap_catalog(bootstrap_b, fixture.clone()),
+            bootstrap_catalog(bootstrap_c, fixture.clone()),
+        );
+        ready_a?;
+        ready_b?;
+        ready_c?;
+    }
 
     let catalog_a = connect_catalog(&redis, &namespace, &incarnation).await?;
     let catalog_b = connect_catalog(&redis, &namespace, &incarnation).await?;
@@ -250,8 +323,60 @@ pub(super) async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
     let files = tempfile::tempdir()?;
     let device_ca_file = write_credential(&files, "device-ca.pem", &device_ca.certificate.pem());
     let node_ports = free_peer_ports(3).await?;
+    #[cfg(feature = "peer-tunnel-smoke")]
+    let owner_cluster = PeerCluster::new("blue")?;
+    #[cfg(feature = "peer-tunnel-smoke")]
+    let ingress_cluster = PeerCluster::new("red")?;
+    #[cfg(feature = "peer-tunnel-smoke")]
+    let owner_node_id = owner_cluster.node_id("owner")?;
+    #[cfg(feature = "peer-tunnel-smoke")]
+    let ingress_node_id = ingress_cluster.node_id("edge")?;
+    #[cfg(feature = "peer-tunnel-smoke")]
+    let landing_node_id = owner_cluster.node_id("landing")?;
+    #[cfg(not(feature = "peer-tunnel-smoke"))]
+    let owner_node_id = "relay-a".to_owned();
+    #[cfg(not(feature = "peer-tunnel-smoke"))]
+    let ingress_node_id = "relay-b".to_owned();
+    #[cfg(not(feature = "peer-tunnel-smoke"))]
+    let landing_node_id = "relay-c".to_owned();
+    let host_c_listener = TcpListener::bind("127.0.0.1:0").await?;
+    #[cfg(feature = "peer-tunnel-smoke")]
+    let host_c_address = host_c_listener.local_addr()?;
+    let viewer_tls = tunnel_transport::load_client_config_from_pem_with_alpn(
+        viewer.certificate.pem().as_bytes(),
+        viewer.key.serialize_pem().as_bytes(),
+        server_ca.certificate.pem().as_bytes(),
+        &[b"http/1.1"],
+    )?;
+    let host_tls = tunnel_transport::load_server_config_from_pem_with_alpn(
+        server.certificate.pem().as_bytes(),
+        server.key.serialize_pem().as_bytes(),
+        Some(viewer_ca.certificate.pem().as_bytes()),
+        &[b"http/1.1"],
+    )?;
+    #[cfg(feature = "peer-tunnel-smoke")]
+    let peer_tunnel_auth_attempts = Arc::new(AtomicUsize::new(0));
+    #[cfg(feature = "peer-tunnel-smoke")]
+    let peer_tunnel_auth_successes = Arc::new(AtomicUsize::new(0));
+    #[cfg(feature = "peer-tunnel-smoke")]
+    let peer_tunnel_auth_rejections = Arc::new(AtomicUsize::new(0));
+    #[cfg(feature = "peer-tunnel-smoke")]
+    let owner_tunnel_attempts = Arc::new(AtomicUsize::new(0));
+    #[cfg(feature = "peer-tunnel-smoke")]
+    let landing_tunnel_attempts = Arc::new(AtomicUsize::new(0));
+    #[cfg(feature = "peer-tunnel-smoke")]
+    let peer_tunnel_connector: Arc<dyn PeerTunnelConnector> = Arc::new(SyntheticHostPeerTunnel {
+        local_cluster: ingress_cluster.clone(),
+        owner_node_id: owner_node_id.clone(),
+        landing_node_id: landing_node_id.clone(),
+        landing_host: "localhost".to_owned(),
+        landing_port: host_c_address.port(),
+        tls: Arc::clone(&viewer_tls),
+        owner_tunnel_attempts: Arc::clone(&owner_tunnel_attempts),
+        landing_tunnel_attempts: Arc::clone(&landing_tunnel_attempts),
+    });
     let relay_a_config = relay_config(
-        "relay-a",
+        &owner_node_id,
         node_ports[0],
         &node_ports,
         &redis.owner_url,
@@ -259,17 +384,20 @@ pub(super) async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
         &incarnation,
         &device_ca_file,
     )?;
-    let relay_b_config = relay_config(
-        "relay-b",
+    let ingress_builder = relay_config_builder(
+        &ingress_node_id,
         node_ports[1],
         &node_ports,
         &redis.owner_url,
         &namespace,
         &incarnation,
         &device_ca_file,
-    )?;
+    );
+    #[cfg(feature = "peer-tunnel-smoke")]
+    let ingress_builder = ingress_builder.with_peer_tunnel_connector(peer_tunnel_connector);
+    let relay_b_config = ingress_builder.build()?;
     let relay_c_config = relay_config(
-        "relay-c",
+        &landing_node_id,
         node_ports[2],
         &node_ports,
         &redis.owner_url,
@@ -287,15 +415,6 @@ pub(super) async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
         group_id,
     )
     .await?;
-    let (relay_b, ingress_b) = start_relay(
-        &relay_b_config,
-        catalog_b,
-        Arc::clone(&caller_verifier),
-        device_id,
-        service_id,
-        group_id,
-    )
-    .await?;
     let (relay_c, ingress_c) = start_relay(
         &relay_c_config,
         catalog_c,
@@ -306,17 +425,118 @@ pub(super) async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
     )
     .await?;
 
+    let viewer_verifier = Arc::new(KeyProofVerifier::from_client_ca_pem(
+        viewer_ca.certificate.pem().as_bytes(),
+    )?);
+    let viewer_pin = tunnel_transport::spki_sha256_from_der(viewer.certificate.der())?;
+    let viewer_header = format!(":{}:", STANDARD.encode(viewer.certificate.der()));
+    let ingress_a =
+        ingress_a.with_request_filter(viewer_filter(Arc::clone(&viewer_verifier), device_id));
+    let ingress_c =
+        ingress_c.with_request_filter(viewer_filter(Arc::clone(&viewer_verifier), device_id));
+    #[cfg(feature = "peer-tunnel-smoke")]
+    let ingress_c = {
+        let auth_attempts = Arc::clone(&peer_tunnel_auth_attempts);
+        let auth_successes = Arc::clone(&peer_tunnel_auth_successes);
+        let auth_rejections = Arc::clone(&peer_tunnel_auth_rejections);
+        let expected_owner = owner_node_id.clone();
+        let expected_landing = landing_node_id.clone();
+        let peer_tunnel = relay_c.cluster_peer_tunnel(move |parts| {
+            auth_attempts.fetch_add(1, Ordering::SeqCst);
+            let authorization = parts
+                .headers
+                .get(axum::http::header::AUTHORIZATION)
+                .and_then(|value| value.to_str().ok());
+            let target = parts
+                .headers
+                .get("x-agentuplink-peer-target")
+                .and_then(|value| value.to_str().ok());
+            if parts.extensions.get::<VerifiedOrigin>().is_none()
+                || authorization != Some(PEER_TUNNEL_BEARER)
+                || (target != Some(expected_owner.as_str())
+                    && target != Some(expected_landing.as_str()))
+            {
+                auth_rejections.fetch_add(1, Ordering::SeqCst);
+                return Err(StatusCode::FORBIDDEN);
+            }
+            auth_successes.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })?;
+        ingress_c.with_peer_tunnel(peer_tunnel)
+    };
+    let (host_a_address, host_a_cancel, host_a_task) = start_host(
+        ingress_a.router(),
+        &viewer_header,
+        Arc::clone(&host_tls),
+        viewer_pin,
+    )
+    .await?;
+    let (host_c_address, host_c_cancel, host_c_task) = start_host_on(
+        host_c_listener,
+        ingress_c.router(),
+        &viewer_header,
+        Arc::clone(&host_tls),
+        viewer_pin,
+    )
+    .await?;
+
+    #[cfg(feature = "peer-tunnel-smoke")]
+    {
+        let rejected_tunnel = tunnel_relay::connect_wss_peer_tunnel(
+            "localhost",
+            host_c_address.port(),
+            &owner_node_id,
+            Some(axum::http::HeaderValue::from_static(
+                "Bearer wrong-peer-fixture",
+            )),
+            Arc::clone(&viewer_tls),
+            Instant::now() + DEADLINE,
+        )
+        .await;
+        assert!(
+            rejected_tunnel.is_err(),
+            "the synthetic host verifier refuses an invalid bearer"
+        );
+        assert_eq!(peer_tunnel_auth_attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(peer_tunnel_auth_rejections.load(Ordering::SeqCst), 1);
+        assert_eq!(peer_tunnel_auth_successes.load(Ordering::SeqCst), 0);
+    }
+
+    let (relay_b, ingress_b) = start_relay(
+        &relay_b_config,
+        catalog_b,
+        Arc::clone(&caller_verifier),
+        device_id,
+        service_id,
+        group_id,
+    )
+    .await?;
+    let ingress_b =
+        ingress_b.with_request_filter(viewer_filter(Arc::clone(&viewer_verifier), device_id));
+    let (host_b_address, host_b_cancel, host_b_task) = start_host(
+        ingress_b.router().merge(oauth_issuer()),
+        &viewer_header,
+        Arc::clone(&host_tls),
+        viewer_pin,
+    )
+    .await?;
     // A replacement fleet has a separate private network and port policy.
     // Both fleets use the same partition and incarnation throughout.
     let other_ports = free_peer_ports(3).await?;
     let other_catalog = Arc::new((*catalog_queries).clone().with_peer_lease_scope("green")?);
     let mut replacements = Vec::new();
-    for (name, port) in ["relay-d", "relay-e", "relay-f"]
+    #[cfg(feature = "peer-tunnel-smoke")]
+    let replacement_cluster = PeerCluster::new("green")?;
+    for (instance, port) in ["relay-d", "relay-e", "relay-f"]
         .into_iter()
         .zip(&other_ports)
     {
+        #[cfg(feature = "peer-tunnel-smoke")]
+        let node_id = replacement_cluster.node_id(instance)?;
+        #[cfg(not(feature = "peer-tunnel-smoke"))]
+        let node_id = instance.to_owned();
         let config = relay_config(
-            name,
+            &node_id,
             *port,
             &other_ports,
             &redis.owner_url,
@@ -361,43 +581,23 @@ pub(super) async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
         .await
         .map_err(|_| format!("peer routes did not converge: {:?}", evidence.snapshot()))?;
     }
+    #[cfg(feature = "peer-tunnel-smoke")]
+    {
+        assert!(owner_tunnel_attempts.load(Ordering::SeqCst) > 0);
+        assert!(landing_tunnel_attempts.load(Ordering::SeqCst) > 0);
+        assert!(peer_tunnel_auth_successes.load(Ordering::SeqCst) > 0);
+        assert!(
+            peer_tunnel_auth_attempts.load(Ordering::SeqCst)
+                > peer_tunnel_auth_successes.load(Ordering::SeqCst)
+        );
+        assert_eq!(peer_tunnel_auth_rejections.load(Ordering::SeqCst), 1);
+        println!(
+            "WSS reached both the owner and landing peers and rejected the invalid synthetic bearer"
+        );
+    }
     assert_eq!(catalog_queries.live_peer_leases().await?.len(), 3);
     assert_eq!(other_catalog.live_peer_leases().await?.len(), 3);
     println!("All six directed private peer routes are reachable in each isolated network");
-
-    let viewer_verifier = Arc::new(KeyProofVerifier::from_client_ca_pem(
-        viewer_ca.certificate.pem().as_bytes(),
-    )?);
-    let viewer_pin = tunnel_transport::spki_sha256_from_der(viewer.certificate.der())?;
-    let viewer_header = format!(":{}:", STANDARD.encode(viewer.certificate.der()));
-    let ingress_a =
-        ingress_a.with_request_filter(viewer_filter(Arc::clone(&viewer_verifier), device_id));
-    let ingress_b =
-        ingress_b.with_request_filter(viewer_filter(Arc::clone(&viewer_verifier), device_id));
-    let ingress_c = ingress_c.with_request_filter(viewer_filter(viewer_verifier, device_id));
-
-    let host_tls = tunnel_transport::load_server_config_from_pem_with_alpn(
-        server.certificate.pem().as_bytes(),
-        server.key.serialize_pem().as_bytes(),
-        Some(viewer_ca.certificate.pem().as_bytes()),
-        &[b"http/1.1"],
-    )?;
-    let (host_a_address, host_a_cancel, host_a_task) = start_host(
-        ingress_a.router(),
-        &viewer_header,
-        Arc::clone(&host_tls),
-        viewer_pin,
-    )
-    .await?;
-    let (host_b_address, host_b_cancel, host_b_task) = start_host(
-        ingress_b.router().merge(oauth_issuer()),
-        &viewer_header,
-        Arc::clone(&host_tls),
-        viewer_pin,
-    )
-    .await?;
-    let (host_c_address, host_c_cancel, host_c_task) =
-        start_host(ingress_c.router(), &viewer_header, host_tls, viewer_pin).await?;
 
     let device_certificate = write_credential(&files, "device.pem", &device.certificate.pem());
     let device_key = write_credential(&files, "device-key.pem", &device.key.serialize_pem());
@@ -434,12 +634,6 @@ pub(super) async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
         &origin_config,
     )?;
 
-    let viewer_tls = tunnel_transport::load_client_config_from_pem_with_alpn(
-        viewer.certificate.pem().as_bytes(),
-        viewer.key.serialize_pem().as_bytes(),
-        server_ca.certificate.pem().as_bytes(),
-        &[b"http/1.1"],
-    )?;
     let tcp = tokio::net::TcpStream::connect(host_b_address).await?;
     let tls = TlsConnector::from(Arc::clone(&viewer_tls))
         .connect(ServerName::try_from("localhost")?, tcp)
@@ -501,8 +695,8 @@ pub(super) async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
     assert_eq!(response.0, StatusCode::CREATED);
     assert_eq!(response.1, early.as_bytes());
     assert_eq!(origin_state.requests.load(Ordering::SeqCst), 1);
-    wait_for_owner(&*catalog_queries, tenant_id, device_id, "relay-a").await?;
-    wait_for_owner(&*other_catalog, tenant_id, device_id, "relay-a").await?;
+    wait_for_owner(&*catalog_queries, tenant_id, device_id, &owner_node_id).await?;
+    wait_for_owner(&*other_catalog, tenant_id, device_id, &owner_node_id).await?;
     for relay in replacements {
         relay.shutdown().await?;
     }
@@ -700,7 +894,7 @@ pub(super) async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
         "Agent handoff: one idle release, zero forced cuts in {:?}",
         report.elapsed
     );
-    wait_for_owner(&*catalog_queries, tenant_id, device_id, "relay-c").await?;
+    wait_for_owner(&*catalog_queries, tenant_id, device_id, &landing_node_id).await?;
     let switched_nonce = Uuid::new_v4();
     let (status, body) = request(
         &mut sender,
@@ -766,7 +960,7 @@ pub(super) async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
     // Keep the original negative tests with a live, reachable device.
     target.send(host_b_address)?;
     drop(hold);
-    wait_for_owner(&*catalog_queries, tenant_id, device_id, "relay-b").await?;
+    wait_for_owner(&*catalog_queries, tenant_id, device_id, &ingress_node_id).await?;
     assert!(
         catalog_queries
             .authorize(&principal, device_id, service_id, Utc::now(), Utc::now())
@@ -844,6 +1038,7 @@ async fn connect_catalog(
     ))
 }
 
+#[cfg(feature = "peer-tunnel-smoke")]
 async fn bootstrap_catalog(
     catalog: RedisCatalog,
     records: CatalogFixture,
@@ -864,20 +1059,38 @@ fn relay_config(
     incarnation: &str,
     device_ca_path: &str,
 ) -> Result<ServeConfig, Box<dyn Error + Send + Sync>> {
-    let address = SocketAddr::from(([127, 0, 0, 1], peer_port));
-    Ok(
-        tunnel_relay::EmbeddedRedisClusterBuilder::new(redis_url, namespace, incarnation, node_id)
-            .with_deployment_id("consumer-smoke-deployment")
-            .with_peer_bind(address)
-            .with_peer_advertise(address)
-            .with_allowed_peer_ports(all_peer_ports.to_vec())
-            .with_membership_timing(30, 10, 3)
-            .with_leave_seconds(5)
-            .with_relay_hostnames(vec!["localhost".into()])
-            .with_device_ca_path(device_ca_path)
-            .with_path_prefix("/tunnel")
-            .build()?,
+    Ok(relay_config_builder(
+        node_id,
+        peer_port,
+        all_peer_ports,
+        redis_url,
+        namespace,
+        incarnation,
+        device_ca_path,
     )
+    .build()?)
+}
+
+fn relay_config_builder(
+    node_id: &str,
+    peer_port: u16,
+    all_peer_ports: &[u16],
+    redis_url: &str,
+    namespace: &str,
+    incarnation: &str,
+    device_ca_path: &str,
+) -> tunnel_relay::EmbeddedRedisClusterBuilder {
+    let address = SocketAddr::from(([127, 0, 0, 1], peer_port));
+    tunnel_relay::EmbeddedRedisClusterBuilder::new(redis_url, namespace, incarnation, node_id)
+        .with_deployment_id("consumer-smoke-deployment")
+        .with_peer_bind(address)
+        .with_peer_advertise(address)
+        .with_allowed_peer_ports(all_peer_ports.to_vec())
+        .with_membership_timing(30, 10, 3)
+        .with_leave_seconds(5)
+        .with_relay_hostnames(vec!["localhost".into()])
+        .with_device_ca_path(device_ca_path)
+        .with_path_prefix("/tunnel")
 }
 
 async fn start_relay(
@@ -912,7 +1125,16 @@ async fn start_relay(
     }
     .exports()?
     .with_embedded_http_mounts(vec![mount, group_mount])?;
-    let relay = start_embedded_cluster(
+    #[cfg(not(feature = "peer-tunnel-smoke"))]
+    let (relay, _credentials) = tunnel_relay::startup::start_embedded_with_inputs(
+        config,
+        RelayOptions::new_with_caller_auth(caller_auth),
+        catalog,
+        exports,
+    )
+    .await?;
+    #[cfg(feature = "peer-tunnel-smoke")]
+    let relay = tunnel_relay::startup::start_embedded_cluster(
         config,
         RelayOptions::new_with_caller_auth(caller_auth),
         catalog,
@@ -969,11 +1191,28 @@ async fn start_host(
     ),
     Box<dyn Error + Send + Sync>,
 > {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    start_host_on(listener, ingress, viewer_header, tls, viewer_pin).await
+}
+
+async fn start_host_on(
+    listener: TcpListener,
+    ingress: Router,
+    viewer_header: &str,
+    tls: Arc<rustls::ServerConfig>,
+    viewer_pin: SpkiSha256,
+) -> Result<
+    (
+        SocketAddr,
+        CancellationToken,
+        JoinHandle<Result<(), tunnel_transport::TransportError>>,
+    ),
+    Box<dyn Error + Send + Sync>,
+> {
     let router = ingress.layer(middleware::from_fn_with_state(
         ForwardedViewerCertificate(viewer_header.to_owned()),
         inject_viewer_certificate,
     ));
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     let cancel = CancellationToken::new();
     let task = tokio::spawn(tunnel_transport::serve_with_pinned_origin(

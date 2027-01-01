@@ -7,6 +7,7 @@ publish = false
 
 [features]
 early-handoff = []
+peer-tunnel-smoke = []
 
 [dependencies]
 axum = { version = "0.8.9", features = ["ws"] }

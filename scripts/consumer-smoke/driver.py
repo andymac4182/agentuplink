@@ -65,6 +65,12 @@ def render_template(source: Path, checkout: Path, mode: str) -> str:
         placeholder = f"@{package_name.upper().replace('-', '_')}_DEP@"
         if placeholder in result:
             result = result.replace(placeholder, dependency_value(checkout, package_name, mode))
+    # Even unused features referencing a missing dependency feature prevent
+    # resolution. Registry 0.2.0 does not yet expose exit HTTP measurements.
+    result = result.replace(
+        "@HTTP_OBSERVATION_DEP@",
+        '"tunnel-exit-node/http-observation"' if mode == "checkout" else "",
+    )
     if "@" in result:
         raise RuntimeError(f"unexpanded template placeholder in {source}")
     return result
@@ -254,7 +260,15 @@ def main() -> int:
                 "build",
                 "--locked",
                 "--workspace",
-                *(["--features", "consumer-smoke-thin-relay/early-handoff"] if args.mode == "checkout" else []),
+                *(
+                    [
+                        "--features",
+                        "consumer-smoke-thin-relay/early-handoff,consumer-smoke-thin-relay/peer-tunnel-smoke,"
+                        "consumer-smoke-exit-cli/http-observation",
+                    ]
+                    if args.mode == "checkout"
+                    else []
+                ),
                 "--manifest-path",
                 str(outer / "Cargo.toml"),
                 "--target-dir",

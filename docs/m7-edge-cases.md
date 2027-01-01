@@ -1185,3 +1185,5 @@ re-verification event times must match the row's `Completed at` timestamp.
 - 2027-01-01T15:56:58+10:00 — [M6-C243-INT](tasks.md) reverified. After source-port exclusion, both [dedicated](https://github.com/andymac4182/agentuplink/actions/runs/53089231851/job/164396662523) and [push](https://github.com/andymac4182/agentuplink/actions/runs/53089232624/job/164399683643) Linux M7 jobs at 0bd870155 passed. [All 24 jobs at 69cb38547](https://github.com/andymac4182/agentuplink/actions/runs/53092613065) also passed, including M7 and MASQUE revocation.
 
 - 2027-01-01T20:05:10+10:00 — [M7-C232](tasks.md) additional coverage (open). Exercise both the outer authenticated carrier and the original inner peer checks.
+
+- 2027-01-01T20:27:43+10:00 — [M7-C232](tasks.md) local external consumer coverage. Count a bad upgrade before starting the valid peer. Require both the landing node and another owner to be reachable through WSS. Confirm the actual owner can execute one write and the old owner loses access after handoff. Broader qualification remains open.

@@ -35,7 +35,14 @@ keeps a second group member's lease live outside the relay directory while
 a binary POST reaches the active exit through a peer. The call has four
 seconds to finish and must leave exactly one receipt before the synthetic
 lease is released. The relay must also refuse early handoff when the only
-reserve belongs to that other directory. Registry 0.2.0 predates these checks.
+reserve belongs to that other directory. With `peer-tunnel-smoke` enabled,
+a red ingress tunnels both blue peer targets
+(owner and landing) over authenticated WSS, and the landing forwards the
+inner peer mTLS and HTTP/2 stream to the approved private listener. The host
+verifier rejects a bad synthetic bearer. Checkout mode also checks simultaneous first activation
+and exit HTTP measurements. Registry 0.2.0 uses single-host provisioning
+and the original embedded startup API. That release predates the new
+transport and measurement hooks.
 
 Checkout mode carries the workspace's vendored h3, h3-quinn, quinn-proto
 and tungstenite overrides in the disposable manifest. It never modifies

@@ -5,6 +5,9 @@ edition = "2024"
 rust-version = "1.100"
 publish = false
 
+[features]
+http-observation = [@HTTP_OBSERVATION_DEP@]
+
 [dependencies]
 tokio = { version = "1.55.1", features = ["full"] }
-tunnel-exit-node = { @TUNNEL_EXIT_NODE_DEP@, default-features = false, features = ["rolling-update", "http-observation"] }
+tunnel-exit-node = { @TUNNEL_EXIT_NODE_DEP@, default-features = false, features = ["rolling-update"] }

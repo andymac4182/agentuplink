@@ -1,11 +1,11 @@
-use std::{
-    error::Error,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+use std::error::Error;
+#[cfg(feature = "http-observation")]
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
 };
 use tokio::io::{AsyncBufReadExt, BufReader};
+#[cfg(feature = "http-observation")]
 use tunnel_exit_node::observation::{Measurement, Operation, Outcome, Recorder};
 use tunnel_exit_node::{
     ClientExtensions, ConnectCancellation, ConnectConfig,
@@ -37,13 +37,21 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let cancellation = ConnectCancellation::new();
     let stop = TokenStop::new(cancellation.clone());
     let mut sessions = Sessions::default();
+    #[cfg(feature = "http-observation")]
     let exchanged = Arc::new(AtomicBool::new(false));
-    let observed = Arc::clone(&exchanged);
-    let extensions = ClientExtensions::default().with_http_measurements(Recorder(move |sample| {
-        if matches!(sample, Measurement::Event(Operation::Http, Outcome::Success, _, bytes) if bytes > 0) {
-            observed.store(true, Ordering::Relaxed);
-        }
-    }));
+    let extensions = ClientExtensions::default();
+    #[cfg(feature = "http-observation")]
+    let extensions = {
+        let observed = Arc::clone(&exchanged);
+        extensions.with_http_measurements(Recorder(move |sample| {
+            if matches!(
+                sample,
+                Measurement::Event(Operation::Http, Outcome::Success, _, bytes) if bytes > 0
+            ) {
+                observed.store(true, Ordering::Relaxed);
+            }
+        }))
+    };
     {
         let run = supervisor::run_managed(
             options,
@@ -70,6 +78,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         cancellation.cancel();
         run.await?;
     }
+    #[cfg(feature = "http-observation")]
     if !exchanged.load(Ordering::Relaxed) {
         return Err("no successful exit HTTP measurement".into());
     }
