@@ -6455,7 +6455,30 @@ mbx reserve --cpus 2 -- python3 -IB docs/experiments/combined-tls-accept-helper-
   "$PWD" PINNED_PRODUCTION PINNED_HELPER PINNED_COMBINED
 ```
 
-#### Reduce stack reservations in relay command dispatch
+##### Measure the live heap of the combined TLS stack candidate
+
+The [instrumented comparison](evidence/mesh/combined-relay-stack-heap/paired.jsonl)
+reused the published `fb2fc37fb` relay and the combined `bd165e3f9`
+relay with the helper enabled. The exit and MCP fixture binaries were
+identical. Sixteen fixtures verified 393,216 exchanges with zero
+warm-up rechecks.
+
+| Workload | Phase | Published live bytes | Helper live bytes | Lower pairs |
+| --- | --- | ---: | ---: | ---: |
+| 32 × 16 KiB | Ready | 1,328,432 | 1,329,872 | 0/4 |
+| 32 × 16 KiB | Open | 2,039,760 | 2,041,232 | 0/4 |
+| 64 × 1 KiB | Ready | 1,328,432 | 1,329,872 | 0/4 |
+| 64 × 1 KiB | Open | 2,566,992 | 2,565,200 | 2/4 |
+
+The helper raised median ready heap by 1,440 bytes on each workload.
+Median open heap moved less than 0.1% at both sizes. Reproduce with the
+[process-local heap driver](experiments/process-local-heap/compare-auth-heap.py)
+and `--enable-tls-helper`. These allocations are independent of the
+previous stack region captures and remain outside the official score.
+[Host and reporter pin](evidence/mesh/combined-relay-stack-heap/host.txt)
+[Summary](evidence/mesh/combined-relay-stack-heap/summary.csv)
+
+### Reduce stack reservations in relay command dispatch
 
 The [compact command patch](experiments/compact-relay-command-stack.patch)
 separates the normal `serve --config` path from administrative commands
