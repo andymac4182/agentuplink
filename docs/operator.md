@@ -2034,7 +2034,7 @@ New since 69a34bf1:
 | relay | `proxy_terminated` | Opt-in stock process behind an HTTPS-terminating reverse proxy. |
 | relay | `recovery.deployment_id` | For a single relay with a Redis Cluster partition, the independent deployment identity used by the recovery approver. |
 | relay | `redis_cluster` | Explicitly select one operator-provisioned Redis Cluster catalog partition. |
-| relay | `redis_transport` | Deprecated configuration key accepted during upgrades. All connections use `redis-transport`. |
+| relay | `redis_transport` | Legacy configuration accepted for upgrades. |
 | relay | `share_exit_between_callers` | Keep places on an exit free for callers with few calls open there. |
 <!-- settings-since: end -->
 
