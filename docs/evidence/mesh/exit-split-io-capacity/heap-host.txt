@@ -1,0 +1,13 @@
+Fri Jan  1 21:02:08 UTC 2027
+arm64
+27.0
+ 7:02  up 58 days, 15:54, 1 user, load averages: 3.00 3.47 3.40
+OpenSSL 3.6.4 25 Aug 2026 (Library: OpenSSL 3.6.4 25 Aug 2026)
+Redis server v=8.10.3 sha=00000000:1 malloc=libc bits=64 build=8322dd68b29d6d09
+/private/tmp/uplink-main-resource-next.kVTs0d3I/relay-split-io-capacity.kBaWQdr1/exit-event-capacity.7rHKbvSn/pinned.rPjiCMJ5/tunnel-exit-node: OK
+/private/tmp/uplink-main-resource-next.kVTs0d3I/relay-split-io-capacity.kBaWQdr1/exit-event-capacity.7rHKbvSn/pinned.rPjiCMJ5/tunnel-relay: OK
+/private/tmp/uplink-main-resource-next.kVTs0d3I/relay-split-io-capacity.kBaWQdr1/exit-event-capacity.7rHKbvSn/pinned.rPjiCMJ5/tunnel-mcp-fixture: OK
+ad656fc02f6c1112e8bd76e0e050a8dcb83c85bc829a6441e68bb8eb3a0ac285  /private/tmp/uplink-main-resource-next.kVTs0d3I/process-local-heap-probe.sLPuCIpF/zone-reporter.dylib
+50edde9187fc64792bbb84bed73af289018d3a1d823a0addc0ce449d15935b98  docs/experiments/process-local-heap/compare-auth-heap.py
+ffe3378b6d9f74bbe5c3726951a46068a81d9c5d
+Fri Jan  1 21:03:17 UTC 2027

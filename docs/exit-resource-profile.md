@@ -6877,3 +6877,25 @@ remain experimental. This comparison collected counters and latency.
 [Host and binary checks](evidence/mesh/exit-split-io-capacity/host.txt)
 [CLI checks](evidence/mesh/exit-split-io-capacity/cli-checks.txt)
 [Summary](evidence/mesh/exit-split-io-capacity/summary.csv)
+
+The [independent heap comparison](evidence/mesh/exit-split-io-capacity/heap-paired.jsonl)
+held the relay at 512/32 events and used the same pinned binaries
+and reporter in both arms. All 16 fixtures verified 393,216
+exchanges with zero warm-up rechecks.
+
+| Workload | Phase | Default exit limit live bytes | Exit 64/8 live bytes |
+| --- | --- | ---: | ---: |
+| 32 × 16 KiB | Ready | 1,312,336 | 1,281,840 |
+| 32 × 16 KiB | Open | 2,024,944 | 1,992,432 |
+| 64 × 1 KiB | Ready | 1,312,336 | 1,281,872 |
+| 64 × 1 KiB | Open | 2,553,504 | 2,525,232 |
+
+Every matched pair had lower open heap with the split exit limit.
+Median open heap fell 31.8 KiB and 27.6 KiB. With the
+[process-local driver](experiments/process-local-heap/compare-auth-heap.py),
+pass the same pinned binaries for both arms and
+`--common-relay-io-events 512 32 --candidate-exit-io-events 64 8`.
+The reporter adds a thread and these samples remain outside the
+official memory score.
+[Host and reporter pin](evidence/mesh/exit-split-io-capacity/heap-host.txt)
+[Summary](evidence/mesh/exit-split-io-capacity/heap-summary.csv)
