@@ -6309,3 +6309,32 @@ directories.
 mbx reserve --cpus 2 -- python3 -IB docs/experiments/current-tls-helper-region-phases.py \
   "$PWD" PINNED_PRODUCTION PINNED_HELPER
 ```
+
+### Construct boxed startup futures directly in their allocations
+
+The [in-place startup patch](experiments/in-place-main-future.patch)
+uses safe `Box::write` and `Box::into_pin` for the relay main future
+and the exit supervisor command. Both still use one pinned heap
+allocation each and retain the existing command and runtime behavior.
+
+The [arm64 release disassembly](evidence/mesh/startup-future-allocation/prologues.txt)
+compares `fb2fc37fb` with `ee10640cd`. The control constructors touch
+their large stack temporaries in a page-probing loop before moving the
+futures. The candidate initializes the coroutine state in its heap
+allocation. The exit still copies the captured arguments directly
+into that allocation.
+
+| Constructor | Control stack reservation bytes | Candidate stack reservation bytes |
+| --- | ---: | ---: |
+| Relay main future | 27,824 | 16 |
+| Exit connect supervisor future | 26,992 | 32 |
+
+These are local stack reservations in named functions, including
+their saved registers. They do not establish the persistent stack
+pages touched by each process. The release build and workspace
+formatting passed. The [pin record](evidence/mesh/startup-future-allocation/pins.txt)
+identifies both releases. The page observations remain pending.
+
+Apply the patch to detached `fb2fc37fb`, build the relay and exit
+through MBX, and run
+`python3 -IB docs/experiments/startup-future-prologues.py PINNED_CONTROL PINNED_CANDIDATE`.

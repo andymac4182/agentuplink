@@ -1,0 +1,15 @@
+Production source
+fb2fc37fbfa0dfc06ee04a564ad1cbd61d3a9b5d
+
+Candidate source
+ee10640cd7201f6b3133250e4eab700e7c68c498
+
+Production SHA-256
+677b39da710acbf53e55da0b1c6e2cca74aa448a4e6c0f1cf041b07162ed03dd  tunnel-exit-node
+fd4c3ee2704121ccb900972907389f2bf13e5680bec2f71733308e5a6421d81e  tunnel-mcp-fixture
+2164dd2c5e7d6fdec21225a81d8e4aaa81a8ba787cf866d8ba61314956976328  tunnel-relay
+
+Candidate SHA-256
+f71f744f6f62ba480dd95a807333ada2afbb41723dfc9d6a4d3a44aca1a2ca7f  tunnel-exit-node
+fd4c3ee2704121ccb900972907389f2bf13e5680bec2f71733308e5a6421d81e  tunnel-mcp-fixture
+64d70ec3c01faf28f62afe69a832d7d40ce4d632fdd27a0339bb08b1c78428f0  tunnel-relay

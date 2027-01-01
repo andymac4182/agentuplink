@@ -1,0 +1,37 @@
+diff --git a/crates/tunnel-exit-node/src/main.rs b/crates/tunnel-exit-node/src/main.rs
+index 71f483333..d58433ed9 100644
+--- a/crates/tunnel-exit-node/src/main.rs
++++ b/crates/tunnel-exit-node/src/main.rs
+@@ -348,11 +348,11 @@ fn run_async<F: Future<Output = Result<(), CliError>>>(
+     }
+ }
+
+-// Drop the construction frame before polling a large command. Otherwise
+-// its temporary stays on the stack through the first connection handshake.
++// Construct the large command future in its final allocation before
++// polling it through the first connection handshake.
+ #[inline(never)]
+ fn box_command<F: Future>(start: impl FnOnce() -> F) -> std::pin::Pin<Box<F>> {
+-    Box::pin(start())
++    Box::into_pin(Box::write(Box::new_uninit(), start()))
+ }
+
+ #[inline(never)]
+diff --git a/crates/tunnel-relay/src/main.rs b/crates/tunnel-relay/src/main.rs
+index cae206ab0..80ecc09c7 100644
+--- a/crates/tunnel-relay/src/main.rs
++++ b/crates/tunnel-relay/src/main.rs
+@@ -112,11 +112,11 @@ fn run_on_unix() -> ExitCode {
+     status
+ }
+
+-// Release the temporary used to construct the command before polling it.
++// Build the command future in its final allocation before polling it.
+ #[cfg(unix)]
+ #[inline(never)]
+ fn main_task() -> impl Future<Output = ExitCode> {
+-    Box::pin(async_main())
++    Box::into_pin(Box::write(Box::new_uninit(), async_main()))
+ }
+
+ async fn async_main() -> ExitCode {
