@@ -463,6 +463,14 @@ conditions. The instrumentation shifted the ratios slightly, so its
 estimates apply to the instrumented pairs. The uninstrumented arm
 cleared one of eight floors. The frozen gate stays open.
 
+At the measured occupancy and shared rate, reaching 95% would require
+about 7–11 µs less measured hold time per upload and 7–12 µs per
+download across the four instrumented pairs. This follows by scaling
+each window's mean isolated hold time by its ratio divided by 0.95.
+Even the full-occupancy estimate still needs up to 3.4 µs less hold time
+for upload and 4.6 µs for download. These are fixed-rate estimates
+from the recorded occupancy, with no credit toward acceptance.
+
 ### End the final request DATA write on native H2
 
 The [upload experiment](experiments/h2-upload-final-data.patch) asks the
