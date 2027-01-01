@@ -4213,6 +4213,70 @@ after the driver drains preserves RESP framing, pipelined replies
 and burst performance. Compare it with the same post-consolidation
 revision before considering a default change.
 
+#### Release promoted Redis scratch at a drained pipeline
+
+The [candidate patch](experiments/redis-promoted-input.patch) releases
+the shared driver's promoted input scratch after its current work
+drains. A driver keeps the promoted scratch while it owes a reply,
+has a parcel waiting, or still holds outbound bytes. Its next ordinary
+read starts with the existing small scratch. RESP parsing, lease and
+authorization rules, deadlines and reply budgets are unchanged.
+
+The regression test fills the small scratch with the first fragment
+of a bulk reply. It verifies the full payload, checks that the
+connection keeps promoted scratch while a second reply is due, then
+checks the second reply and releases the scratch. The final assertion
+failed on the control. The candidate passed all 181 Redis transport
+library tests, workspace formatting and strict Clippy for the crate's
+targets.
+
+The [16 paired trials](redis-promoted-input-resource-samples.csv)
+vary only the optimized relay at source `76865805e`. Both arms use the
+same pinned exit and fixture and one worker per server on the
+[physical Mac](redis-promoted-input-resource-host.txt). They verified
+393,216 exchanges.
+
+| Workload | Instructions/exchange | Switches/exchange | Ready heap KiB | Open heap KiB | Touched stack KiB | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 × 16 KiB | 647,313 → 647,710 | 0.887 → 0.888 | 1,409.4 → 1,409.3 | 2,225.9 → 2,104.9 | 240 → 240 | 2.17 → 2.10 |
+| 64 × 1 KiB | 179,123 → 178,737 | 1.022 → 1.002 | 1,408.8 → 1,409.3 | 2,743.0 → 2,620.9 | 240 → 240 | 3.13 → 2.29 |
+
+Open heap fell in every pair, by 121.0 and 122.2 KiB at the
+median. Steady-state instructions changed by less than 0.3%.
+Median throughput rose from 15,564 to 15,616 exchanges/s at 32
+streams and from 26,387 to 26,841 exchanges/s at 64. The stack was
+identical in all arms. The ready heap still exceeds the fivefold
+open-heap limit on both workloads.
+
+The [admission follow-up](redis-promoted-input-admission-samples.csv)
+uses four alternating fresh-fixture pairs. Each fixture admits and
+verifies a first echo on three consecutive bursts of 64 authenticated
+streams at 1 KiB, closing all streams and waiting for zero before the
+next burst. This verifies 1,536 opens. Measure until all first echoes
+are verified, excluding the close and settle interval. The following
+medians aggregate both servers per burst and take the median of the
+two reopening bursts per fixture before summarizing reopening pairs.
+
+| Burst | Elapsed ms | Instructions per verified open | Switches per verified open |
+| --- | ---: | ---: | ---: |
+| First | 89.82 → 83.44 | 4,292,073 → 4,167,218 | 13.82 → 13.15 |
+| Reopened | 92.62 → 92.64 | 4,233,010 → 4,206,662 | 14.85 → 13.89 |
+
+For reproduction, build stock and patched release relays through
+MBX at `76865805e`, with `--locked`. Give the standard paired
+profiler the two pinned binary directories. Use the same exit and
+MCP fixture in each. Run repeated admission separately under its
+own two-CPU MBX reservation:
+
+```sh
+PYTHONPATH=scripts mbx reserve --cpus 2 -- python3 -B \
+  docs/experiments/compare-authenticated-admission.py BASE_BINARIES CANDIDATE_BINARIES
+```
+
+The paired evidence supports qualifying the candidate. Workspace
+and live recovery acceptance are still pending at this measurement
+revision.
+
 ### Checking the fivefold goal
 
 Before building or reserving a runner for the full comparison, verify

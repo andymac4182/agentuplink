@@ -1,0 +1,31 @@
+Fri Jan  1 01:14:18 UTC 2027
+arm64
+27.0
+11:14  up 57 days, 20:06, 1 user, load averages: 5.47 9.08 9.42
+OpenSSL 3.6.4 25 Aug 2026 (Library: OpenSSL 3.6.4 25 Aug 2026)
+Redis server v=8.10.3 sha=00000000:1 malloc=libc bits=64 build=8322dd68b29d6d09
+Fri Jan  1 01:18:16 UTC 2027
+11:18  up 57 days, 20:10, 1 user, load averages: 4.13 6.06 7.98
+
+Admission timing window
+Fri Jan  1 01:18:16 UTC 2027
+11:18  up 57 days, 20:10, 1 user, load averages: 4.13 6.06 7.98
+Fri Jan  1 01:18:39 UTC 2027
+11:18  up 57 days, 20:10, 1 user, load averages: 3.60 5.81 7.85
+
+Counter preflight
+{"instructions": 224171586, "mach_calls": 0, "switches": 12, "threads": 1, "unix_calls": 2}
+
+Shared source 76865805e2beb2687f782ca4a7a49b6f95cc8ac9
+Candidate relay applies the recorded patch. Exit and fixture bytes are shared.
+ecd432ed94c6a372d3fc9be1cb8a12cf749185fa083aa3e31df9120408eae15c  docs/experiments/redis-promoted-input.patch
+
+Control executable SHA256
+9ed68528a188c67f1ed0ef6a0d8497b2ffb8e3633e9b817f3927c1524f332098 tunnel-exit-node
+fd4c3ee2704121ccb900972907389f2bf13e5680bec2f71733308e5a6421d81e tunnel-mcp-fixture
+c8b66b8e9348796f44741831023c3ed8d15158589e04aaf7851b021a6c872075 tunnel-relay
+
+Candidate executable SHA256
+9ed68528a188c67f1ed0ef6a0d8497b2ffb8e3633e9b817f3927c1524f332098 tunnel-exit-node
+fd4c3ee2704121ccb900972907389f2bf13e5680bec2f71733308e5a6421d81e tunnel-mcp-fixture
+b9d1b91e1c0ae3d825223a71b90ef0f95d5d2a0a57efe04da8cd7f47b00c4620 tunnel-relay
