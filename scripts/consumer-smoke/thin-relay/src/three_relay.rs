@@ -1008,12 +1008,21 @@ pub(super) async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
     wait_for_no_owner(&*catalog_queries, tenant_id, device_id).await?;
     front_task.abort();
     connection_task.abort();
-    stop_host(host_a_cancel, host_a_task).await?;
+    // B still needs the landing host on C to finish peer shutdown. Retire
+    // the caller first, then its owner, and the landing service last.
+    for (role, relay) in [
+        ("ingress", relay_b),
+        ("owner", relay_a),
+        ("landing", relay_c),
+    ] {
+        relay
+            .shutdown()
+            .await
+            .map_err(|error| format!("{role} shutdown failed: {error}"))?;
+    }
     stop_host(host_b_cancel, host_b_task).await?;
+    stop_host(host_a_cancel, host_a_task).await?;
     stop_host(host_c_cancel, host_c_task).await?;
-    relay_a.shutdown().await?;
-    relay_b.shutdown().await?;
-    relay_c.shutdown().await?;
     origin_task.abort();
 
     println!(
