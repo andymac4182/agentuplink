@@ -1,0 +1,23 @@
+Same control, candidate and fixture hashes as host.txt. Both control labels use the same executable directory.
+
+Timing-only arm configuration
+Fri Jan  1 08:01:38 UTC 2027
+arm64
+27.0
+18:01  up 58 days,  2:53, 1 user, load averages: 2.32 2.42 2.67
+OpenSSL 3.6.4 25 Aug 2026 (Library: OpenSSL 3.6.4 25 Aug 2026)
+Redis server v=8.10.3 sha=00000000:1 malloc=libc bits=64 build=8322dd68b29d6d09
+Fri Jan  1 08:02:51 UTC 2027
+18:02  up 58 days,  2:54, 1 user, load averages: 2.33 2.44 2.65
+{"instructions": 228128259, "mach_calls": 0, "switches": 1, "threads": 1, "unix_calls": 2}
+
+Normal-sampling arm configuration
+Fri Jan  1 08:03:57 UTC 2027
+arm64
+27.0
+18:03  up 58 days,  2:55, 1 user, load averages: 1.77 2.26 2.57
+OpenSSL 3.6.4 25 Aug 2026 (Library: OpenSSL 3.6.4 25 Aug 2026)
+Redis server v=8.10.3 sha=00000000:1 malloc=libc bits=64 build=8322dd68b29d6d09
+Fri Jan  1 08:08:15 UTC 2027
+18:08  up 58 days, 3 hrs, 1 user, load averages: 2.13 2.61 2.70
+{"instructions": 224007966, "mach_calls": 0, "switches": 1, "threads": 1, "unix_calls": 2}

@@ -5143,9 +5143,47 @@ Open heap fell in every repeat pair. The 1 KiB p99 rose about
 15.6%, while p99 fell slightly in the first series. Across both
 series, the 1 KiB p99 medians were 2.166 and 2.228 ms and open
 heap fell in all eight 1 KiB pairs. The certificate patch is
-still experimental. A timing-only follow-up uses two identical
-control arms to quantify fixture variation at 64 streams before
-any runtime promotion.
+still experimental. The follow-up uses two identical control arms
+to measure fixture variation at 64 streams.
+
+#### Balanced three-arm latency follow-up
+
+Both control labels use the same published release binaries. The
+candidate uses the pinned certificate-sharing relay, with the same
+exit and fixture as both controls. Each experiment runs all six
+orders of those three arms at 64 × 1 KiB and 512 rounds, with one
+worker per server. All 18 arms per experiment passed, totaling
+589,824 verified exchanges in each. Both experiments used the
+bounded readiness check and recorded zero rechecks. The
+[host record](evidence/mesh/shared-tls-peer-certificates/latency-host.txt)
+identifies the arm configurations.
+
+| Sampling | Stock A p99 ms | Stock B p99 ms | Candidate p99 ms | Within-block stock p99 spread |
+| --- | ---: | ---: | ---: | ---: |
+| [Timing only](evidence/mesh/shared-tls-peer-certificates/timing-only-latency.csv) | 2.186 | 2.254 | 2.215 | 3.2–29.5% |
+| [Ready, open and drained memory](evidence/mesh/shared-tls-peer-certificates/memory-sampled-latency.csv) | 2.119 | 2.132 | 2.048 | 0.6–7.2% |
+
+In the normal-sampling run, candidate p99 was below both controls
+in three blocks, between them in one, and above them in two.
+The highest candidate p99 was 2.712 ms in the first block, when
+the controls were 2.210 and 2.126 ms. Median open heap was
+2,620.5 and 2,616.4 KiB on the controls and 2,545.5 KiB on the
+candidate. It was lower than both controls in all six blocks.
+The earlier repeat with a 15.6% p99 increase remains part of the
+release evidence. The balanced follow-up supports starting
+workspace and live qualification for the heap improvement.
+These single-workload runs do not enter the two-workload fivefold
+comparison.
+
+Use the [three-arm driver](experiments/compare-authenticated-latency-controls.py)
+with the current profiler and the two pinned binary directories.
+Pass `--sample-memory` for the standard ready, open and drained
+sampling.
+
+```sh
+mbx reserve --cpus 2 -- python3 -IB docs/experiments/compare-authenticated-latency-controls.py \
+  --sample-memory scripts/auth_resource_profile.py PINNED_CONTROL PINNED_CANDIDATE
+```
 
 ### Reuse the local consumer cancellation future
 
