@@ -12,6 +12,14 @@
     "upload_chunks": 4
   },
   "ingress_exchange": {
+    "buffer_and_peer_counters_bytes": {
+      "peer_receive_queue_high_water": 112,
+      "peer_send_in_flight_high_water": 50217,
+      "peer_window": 196608,
+      "request_handoff_high_water": 25438,
+      "response_body_high_water": 10,
+      "response_handoff_high_water": 112
+    },
     "error_code": "HTTP_STREAM_INTERRUPTED",
     "execution": "dispatched",
     "matched_to_owner_request": true,
@@ -30,7 +38,15 @@
     "reset_reason": 4004,
     "reset_sequence": 5,
     "response_body_bytes": 10,
-    "response_head_records": 1
+    "response_head_records": 1,
+    "window_and_buffer_counters_bytes": {
+      "delivered_bytes": 130,
+      "parked_bytes_high_water": 0,
+      "receive_buffer_high_water": 112,
+      "receive_window": 1048576,
+      "replay_bytes_high_water": 50181,
+      "sent_bytes": 50181
+    }
   },
   "revision": "b6967e341d4b8d9c5b70108b438c5e9636748235",
   "rotation_observation": {

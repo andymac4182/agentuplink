@@ -4448,8 +4448,17 @@ The fixture's signed membership records live 60 s. A newer record version invali
 ### Replaying the original M3-56 reset
 
 The [archived failure](evidence/mesh/m3-early-response-original.json)
-occurred at `b6967e341` in the negotiated-credit rotation case. The
-[diagnostic patch](experiments/m3-original-reset-diagnostics.patch)
+occurred at `b6967e341` in the negotiated-credit rotation case.
+The matched owner record peaked at 112 response-buffer bytes against
+a 1 MiB advertised stream window. It held at most 50,181 replay bytes
+and recorded zero parked request bytes. The matching ingress record
+peaked at 50,217 bytes in flight and 112 bytes queued for receipt,
+each below the 192 KiB per-direction peer window. These are
+independent per-exchange lifetime peaks. The capture lacks the owner
+session's aggregate byte usage at the reset, so the peaks cannot
+rule out a session-budget refusal.
+
+The [diagnostic patch](experiments/m3-original-reset-diagnostics.patch)
 applies to that revision and reconstructs the tested tree at `7ac5b51c7`.
 It adds operation-correlated actor reset and write-refusal events,
 owner peer-request termination, and the matched stream's terminal cause
