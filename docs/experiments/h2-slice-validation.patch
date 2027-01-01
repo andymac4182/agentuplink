@@ -1,0 +1,53 @@
+diff --git a/crates/tunnel-transport/examples/mesh_bench/load.rs b/crates/tunnel-transport/examples/mesh_bench/load.rs
+index 78c31d98e..997c14618 100644
+--- a/crates/tunnel-transport/examples/mesh_bench/load.rs
++++ b/crates/tunnel-transport/examples/mesh_bench/load.rs
+@@ -1056,0 +1057,16 @@ pub(super) fn verify_request_chunk(
++    let envelope_len = usize::try_from((ENVELOPE as u64).saturating_sub(offset))
++        .unwrap_or(ENVELOPE)
++        .min(chunk.len());
++    let (envelope, payload) = chunk.split_at(envelope_len);
++    let pattern: Option<&[u8]> = match payload_byte {
++        0x62 => Some(&[0x62; record_bytes()]),
++        0x42 => Some(&[0x42; record_bytes()]),
++        _ => None,
++    };
++    if envelope == &[0x61; ENVELOPE][..envelope_len]
++        && pattern.is_some_and(|pattern| matches_pattern(payload, pattern))
++    {
++        return Ok(());
++    }
++
++    // Recover the same first mismatch offset for a rejected fixture.
+@@ -1078,0 +1095,6 @@ enum ReplyMismatch {
++fn matches_pattern(chunk: &[u8], pattern: &[u8]) -> bool {
++    chunk
++        .chunks(pattern.len())
++        .all(|part| part == &pattern[..part.len()])
++}
++
+@@ -1080 +1102 @@ fn verify_reply_chunk(chunk: &[u8]) -> Result<(), ReplyMismatch> {
+-    if chunk.iter().all(|byte| *byte == REPLY_BYTE) {
++    if matches_pattern(chunk, &[REPLY_BYTE; record_bytes()]) {
+@@ -1854,0 +1877,21 @@ mod tests {
++    #[test]
++    fn patterned_request_check_preserves_the_boundary_and_first_mismatch() {
++        let offset = ENVELOPE as u64 - 2;
++        verify_request_chunk(offset, &[0x61, 0x61, 0x62, 0x62], 0x62).unwrap();
++        let error = verify_request_chunk(offset, &[0x61, 0, 0, 0x62], 0x62).unwrap_err();
++        assert_eq!(
++            error.downcast_ref::<RequestMismatch>().unwrap().offset,
++            offset + 1
++        );
++        verify_request_chunk(ENVELOPE as u64, &[0x40; 4], 0x40).unwrap();
++
++        let mut payload = vec![0x62; record_bytes() + 1];
++        verify_request_chunk(ENVELOPE as u64, &payload, 0x62).unwrap();
++        payload[record_bytes()] = 0;
++        let error = verify_request_chunk(ENVELOPE as u64, &payload, 0x62).unwrap_err();
++        assert_eq!(
++            error.downcast_ref::<RequestMismatch>().unwrap().offset,
++            (ENVELOPE + record_bytes()) as u64
++        );
++    }
++

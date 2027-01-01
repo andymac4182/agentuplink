@@ -712,6 +712,31 @@ These unpaused profiles show no consistent throughput gain from
 prefetch. The paused results and the frozen full holdout are recorded
 separately.
 
+### Compare slice-based payload validation in native H2
+
+The [validation patch](experiments/h2-slice-validation.patch) checks
+the same synthetic request and response bytes with slice equality.
+A rejected request still reports the first mismatched byte. The patch
+applies after restoring the [receive wake experiment](experiments/h2-receive-wake.patch).
+It tests whether the measured cost of verifying synthetic data limits
+either admission arm.
+
+All [32 matched windows](evidence/mesh-mixed/h2-slice-validation.json)
+verified 2,538,076 in-window operations and 256 in drain. Both builds
+used the same phase and wake probes. Formatting, strict focused Clippy
+and 26 example tests passed, including checks at the envelope boundary
+and after the first full validation slice.
+
+| Profile | Stock validation median isolated/shared rate | Slice validation median isolated/shared rate | Throughput change, shared / isolated |
+| --- | ---: | ---: | ---: |
+| Bulk upload | 93.25% | 92.88% | +6.42% / +5.87% |
+| Bulk download | 93.30% | 93.13% | +3.06% / +2.88% |
+
+Server verification of an upload fell from about 16.5 to 1.1 µs in
+both arms. Absolute throughput rose on both profiles with full payload
+verification. Both builds missed every original throughput floor in
+this comparison. The patch remains a fixture experiment.
+
 ## Eight-stream holdout
 
 The split pool missed **1 of 32 latency limits** and
