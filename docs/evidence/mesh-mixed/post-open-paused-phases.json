@@ -1,0 +1,181 @@
+{
+  "binary_sha256": "b793287f05d2a387c93551ae37903ab63e0a96f0ace3bfcbe9c588857f9553f0",
+  "completed_at": "2027-01-01T00:33:21Z",
+  "completed_in_window": [
+    {
+      "diagnostic": false,
+      "median": 1020.0,
+      "mode": "h2",
+      "variant": "baseline",
+      "window_completions": [
+        1016,
+        1024
+      ]
+    },
+    {
+      "diagnostic": true,
+      "median": 1028.0,
+      "mode": "h2",
+      "variant": "baseline",
+      "window_completions": [
+        1032,
+        1024
+      ]
+    },
+    {
+      "diagnostic": false,
+      "median": 892.5,
+      "mode": "h2",
+      "variant": "candidate",
+      "window_completions": [
+        882,
+        903
+      ]
+    },
+    {
+      "diagnostic": true,
+      "median": 883.5,
+      "mode": "h2",
+      "variant": "candidate",
+      "window_completions": [
+        892,
+        875
+      ]
+    },
+    {
+      "diagnostic": false,
+      "median": 1156.0,
+      "mode": "h3",
+      "variant": "baseline",
+      "window_completions": [
+        1152,
+        1160
+      ]
+    },
+    {
+      "diagnostic": true,
+      "median": 1160.0,
+      "mode": "h3",
+      "variant": "baseline",
+      "window_completions": [
+        1160,
+        1160
+      ]
+    },
+    {
+      "diagnostic": false,
+      "median": 1011.5,
+      "mode": "h3",
+      "variant": "candidate",
+      "window_completions": [
+        1008,
+        1015
+      ]
+    },
+    {
+      "diagnostic": true,
+      "median": 1009.0,
+      "mode": "h3",
+      "variant": "candidate",
+      "window_completions": [
+        1008,
+        1010
+      ]
+    }
+  ],
+  "duration_seconds_per_window": 4,
+  "fixed_reader_pause_ms": 25,
+  "isolated_bulk_slots": 7,
+  "links_per_window": 1,
+  "raw_runs_sha256": "a22f181945897208f74e5c9acb2fab48cda12819bb537767d7ffd278ea4a594d",
+  "schema_version": 1,
+  "scope": "post-open attribution; not an acceptance comparison",
+  "shared_charged_bytes_limit": 8388608,
+  "shared_queue_limit": 64,
+  "stages": [
+    {
+      "mean_actual_reader_pause_ns": 28377803,
+      "mean_drain_and_verify_ns": 363980,
+      "mean_head_and_upload_ns": 1902338,
+      "mean_oversleep_ns": 3377803,
+      "mode": "h2",
+      "repeat": 1,
+      "samples": 1040,
+      "variant": "baseline"
+    },
+    {
+      "mean_actual_reader_pause_ns": 28018241,
+      "mean_drain_and_verify_ns": 439489,
+      "mean_head_and_upload_ns": 2380231,
+      "mean_oversleep_ns": 3018241,
+      "mode": "h2",
+      "repeat": 1,
+      "samples": 900,
+      "variant": "candidate"
+    },
+    {
+      "mean_actual_reader_pause_ns": 26043429,
+      "mean_drain_and_verify_ns": 362100,
+      "mean_head_and_upload_ns": 1060416,
+      "mean_oversleep_ns": 1043429,
+      "mode": "h3",
+      "repeat": 1,
+      "samples": 1168,
+      "variant": "baseline"
+    },
+    {
+      "mean_actual_reader_pause_ns": 26045668,
+      "mean_drain_and_verify_ns": 404601,
+      "mean_head_and_upload_ns": 1062855,
+      "mean_oversleep_ns": 1045668,
+      "mode": "h3",
+      "repeat": 1,
+      "samples": 1016,
+      "variant": "candidate"
+    },
+    {
+      "mean_actual_reader_pause_ns": 28600263,
+      "mean_drain_and_verify_ns": 463626,
+      "mean_head_and_upload_ns": 2533414,
+      "mean_oversleep_ns": 3600263,
+      "mode": "h2",
+      "repeat": 2,
+      "samples": 883,
+      "variant": "candidate"
+    },
+    {
+      "mean_actual_reader_pause_ns": 28459068,
+      "mean_drain_and_verify_ns": 396145,
+      "mean_head_and_upload_ns": 2083481,
+      "mean_oversleep_ns": 3459068,
+      "mode": "h2",
+      "repeat": 2,
+      "samples": 1032,
+      "variant": "baseline"
+    },
+    {
+      "mean_actual_reader_pause_ns": 25998654,
+      "mean_drain_and_verify_ns": 379399,
+      "mean_head_and_upload_ns": 1022100,
+      "mean_oversleep_ns": 998654,
+      "mode": "h3",
+      "repeat": 2,
+      "samples": 1018,
+      "variant": "candidate"
+    },
+    {
+      "mean_actual_reader_pause_ns": 26021863,
+      "mean_drain_and_verify_ns": 350938,
+      "mean_head_and_upload_ns": 1008133,
+      "mean_oversleep_ns": 1021863,
+      "mode": "h3",
+      "repeat": 2,
+      "samples": 1168,
+      "variant": "baseline"
+    }
+  ],
+  "started_at": "2027-01-01T00:32:14Z",
+  "stream_cap": 8,
+  "timing_source_revision": "52c10fd8ef1c81977a15b9a621cb74596d53d3f1",
+  "verified_in_window_completions": 16321
+}

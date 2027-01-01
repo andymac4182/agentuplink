@@ -79,6 +79,27 @@ phase sums cover verified operations submitted in the measurement
 window, including those that finish while draining. Throughput keeps
 using in-window completions. Benchmark runs leave the option off.
 
+The [paused-download phase probe](evidence/mesh-mixed/post-open-paused-phases.json)
+used the original eight workers and four-second windows on one Mac with
+an eight-CPU reservation. It verified 16,321 in-window downloads across
+16 windows. Each carrier had two isolated/shared pairs with diagnostics
+off and two with diagnostics on. The table averages the two window means
+per measured arm. Durations are in milliseconds.
+
+| Carrier and arm | Open to head and finished upload | Actual reader pause | Drain and verify |
+| --- | ---: | ---: | ---: |
+| HTTP/2 shared | 1.99 | 28.42 | 0.38 |
+| HTTP/2 isolated | 2.46 | 28.31 | 0.45 |
+| HTTP/3 shared | 1.03 | 26.03 | 0.36 |
+| HTTP/3 isolated | 1.04 | 26.02 | 0.39 |
+
+With diagnostics off, the isolated/shared completion ratios were
+86.81–88.18% on HTTP/2 and 87.50% on HTTP/3. With diagnostics on, they
+were 85.45–86.43% and 86.90–87.07%, respectively. The measured reader
+pause dominates both arms, and the seven-slot bulk lane still misses
+the frozen 95% floor. This probe covers one workload. The full frozen
+holdout remains the acceptance gate.
+
 ## Eight-stream holdout
 
 The split pool missed **1 of 32 latency limits** and

@@ -1,0 +1,22 @@
+{
+  "completed_at": "2027-01-01T00:31:27Z",
+  "control_witnesses": {
+    "cancellation": "peer_reset_then_actor_reset_same_stream",
+    "owner_loss": "peer_reset_then_actor_reset_same_stream"
+  },
+  "credit_bytes_held_at_freeze": 983280,
+  "diagnostic_revision": "fbefd7ff2aa2b014691fb64f93c837d1f4169933",
+  "exit_status": 0,
+  "harness_sha256": "d8cd8e5cd30199e4dabfa56b40bebf1bdf6c8f0ab26a1a594c701e76b26bde24",
+  "peak_device_sockets": 3,
+  "phase_event_counts": {
+    "http_forward_actor_carrier_reset": 2,
+    "http_forward_owner_request_ingress_ended": 2
+  },
+  "phase_event_counts_during_early_response": {},
+  "redis_shutdown_logged": true,
+  "rotations_completed": 9,
+  "schema_version": 1,
+  "started_at": "2027-01-01T00:30:16Z",
+  "suite_log_sha256": "46f4a263ee06527b37dde27bfc4eb9404b7a883fb93a43789d590ce5966d4f44"
+}
