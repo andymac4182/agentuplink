@@ -54,7 +54,7 @@ def owner(frames):
     return "unattributed"
 
 
-def summarize(directory, limit):
+def summarize(directory, limit, *, ready_only):
     snapshots = {(endpoint, phase): list(scan(directory / f"{endpoint}-{phase}.txt"))
                  for endpoint in ENDPOINTS for phase in PHASES}
     symbols = demangle(snapshots)
@@ -70,6 +70,11 @@ def summarize(directory, limit):
                 calls_by_phase[phase][site] += count
         ready, opened = (bytes_by_phase[phase] for phase in PHASES)
         print(f"{endpoint} allocated bytes {ready.total()} ready, {opened.total()} open")
+        if ready_only:
+            print("  ready bytes   calls   site")
+            for site, amount in ready.most_common(limit):
+                print(f"  {amount:11} {calls_by_phase['ready'][site]:7}   {site}")
+            continue
         print("  ready bytes  open bytes   change    ready / open calls  site")
         for site, growth in (opened - ready).most_common(limit):
             print(f"  {ready[site]:11} {opened[site]:11} {growth:8} "
@@ -80,8 +85,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     parser.add_argument("--limit", type=int, default=14)
+    parser.add_argument("--ready", action="store_true", help="rank allocations before consumers open")
     args = parser.parse_args()
-    summarize(args.directory, args.limit)
+    summarize(args.directory, args.limit, ready_only=args.ready)
 
 
 if __name__ == "__main__":

@@ -5029,8 +5029,8 @@ python3 -IB docs/experiments/summarize-auth-live-allocations.py "$out/64x1024" -
 
 ### Share the verified certificate chain across TLS resumption
 
-The [pinned relay allocation trace](evidence/mesh/auth-live-allocations-2e0aef37/64x1024.txt)
-attributes about 60 KiB of ready heap to allocations under Rustls'
+The [pinned relay ready allocation trace](evidence/mesh/auth-live-allocations-2e0aef37/64x1024-ready.txt)
+attributes 61,760 bytes across 20 allocations to Rustls'
 `ExpectEncryptedExtensions`. The matching live stacks allocate
 owned certificate chains. In this branch, Rustls clones the
 previously verified server chain from the resumed session into the
@@ -5059,8 +5059,9 @@ The initial standalone compile found a TLS 1.2 branch still
 converting the owned certificate chain. After reusing the stored
 chain there as well, Rustls 0.23.49 passed 263 default-feature unit
 tests and a locked no-std library check with `ring,tls12`.
-The transport's opt-in HTTP/3 tests and authenticated release
-resource measurements remain pending.
+All 149 transport library tests with HTTP/3 enabled also passed,
+including QUIC credit and peer lifecycle tests. Authenticated
+release resource measurements remain pending.
 
 ### Reuse the local consumer cancellation future
 

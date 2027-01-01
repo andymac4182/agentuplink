@@ -1,0 +1,34 @@
+relay allocated bytes 973968 ready, 1997456 open
+  ready bytes   calls   site
+       178720      43   aws_lc_0_48_0_OPENSSL_malloc
+        61760      20   rustls::client::tls13::ExpectEncryptedExtensions as rustls::common_state::State>::handle
+        49152       1   mio::event::events::Events>::with_capacity
+        49152       1   sharded_slab::shard::Array>::new
+        47216      28   redis_transport::shared::Driver as core::future::future::Future>::poll
+        43584      36   tokio::sync::mpsc::chan::channel::
+        28672       1   tunnel_relay::main_task
+        25088      24   tokio::sync::mpsc::bounded::channel::
+        24576       1   oid_registry::OidRegistry>::with_x509
+        20736       3   redis_transport::recycle::take_parcel
+        20672      46   tokio::sync::watch::channel::
+        20480       1   tungstenite::protocol::frame::FrameCodec>::read_frame::<tokio_tungstenite::compat::AllowStd<hyper_util::rt::tokio::TokioIo>>
+        19712      11   rustls::DeframerVecBuffer (client)
+        18656      24   tunnel_relay_engine::actor::handle::RelayHandle>::spawn_with_node_fence
+        18432       3   rustls_pki_types::CertificateDer>::into_owned
+exit allocated bytes 489632 ready, 842784 open
+  ready bytes   calls   site
+       157296      13   aws_lc_0_48_0_OPENSSL_malloc
+        49152       1   mio::event::events::Events>::with_capacity
+        28672       1   tunnel_exit_node::box_command::<tunnel_exit_node::supervisor::run::{closure#0}, tunnel_exit_node::connect_profile::{closure#0}::{closure#1}>
+        25328      12   tunnel_exit_node::config::RuntimeConfig as core::clone::Clone>::clone
+        24576       1   tunnel_exit_core::m2_runtime::handshake::launch_ready_session::
+        21440      36   tokio::sync::watch::channel::
+        16640       8   tokio::sync::mpsc::chan::channel::
+        16432       3   tunnel_exit_node::credentials::PinnedCredentials>::read
+        13440      82   dyld4::LibSystemHelpers::callInitializer(int,
+        12288       2   rustls_pki_types::CertificateDer>::into_owned
+        10240       2   tungstenite::buffer::ReadBuffer>::with_capacity
+         7664      30   dyld4::RuntimeState::notifyObjCInit(dyld4::Loader
+         7168       1   tokio::runtime::driver::Driver>::new
+         6144       1   rustls_pki_types::pem::read
+         5136       2   nw::object::class_def::setup(std::__1::deque<void
