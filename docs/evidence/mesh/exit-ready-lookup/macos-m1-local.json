@@ -11,8 +11,14 @@
         164568274949,
         164582197310
       ],
-      "queued_retry_job": 164587948362
+      "queued_retry_job": 164587948362,
+      "successful_retry": {
+        "attempt": 4,
+        "completed_at": "2027-01-01T14:49:18Z",
+        "job": 164593909831
+      }
     },
+    "jobs_passed": 24,
     "other_jobs_passed": 23
   },
   "live_tls_cluster_nodes": 6,
