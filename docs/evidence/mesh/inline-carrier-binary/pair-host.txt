@@ -1,0 +1,18 @@
+Fri Jan  1 13:27:46 UTC 2027
+arm64
+27.0
+23:27  up 58 days,  8:19, 1 user, load averages: 3.21 3.71 4.30
+OpenSSL 3.6.4 25 Aug 2026 (Library: OpenSSL 3.6.4 25 Aug 2026)
+Redis server v=8.10.3 sha=00000000:1 malloc=libc bits=64 build=8322dd68b29d6d09
+{"instructions": 228016595, "mach_calls": 0, "switches": 1, "threads": 1, "unix_calls": 2}
+Fri Jan  1 13:31:32 UTC 2027
+23:31  up 58 days,  8:23, 1 user, load averages: 2.19 2.88 3.79
+
+Both builds use source 8eb5d1dd0a1619eac7dccccb8e438f41c1f21998
+Candidate applies docs/experiments/inline-carrier-binary.patch to the relay only
+1f0d5362fe431fbcd5fb95fb5e91769a00c4882e89082bbeaf6fc24d9a747aa2  control/tunnel-exit-node
+fd4c3ee2704121ccb900972907389f2bf13e5680bec2f71733308e5a6421d81e  control/tunnel-mcp-fixture
+36e32adc3a06bc97ce7d47fda9f4ff439671563ee9bb1e19069aa3e98c32afe4  control/tunnel-relay
+1f0d5362fe431fbcd5fb95fb5e91769a00c4882e89082bbeaf6fc24d9a747aa2  candidate/tunnel-exit-node
+fd4c3ee2704121ccb900972907389f2bf13e5680bec2f71733308e5a6421d81e  candidate/tunnel-mcp-fixture
+e922e6ab6a4ea16de482351f143af61ea2aa94b01d4717f90b2924c3c4d84bac  candidate/tunnel-relay

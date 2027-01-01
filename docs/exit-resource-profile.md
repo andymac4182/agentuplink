@@ -5450,10 +5450,26 @@ when empty. The charge still follows the frame until the writer releases
 it, and borrowed replay retains its existing separate charge.
 
 At `8eb5d1dd0`, formatting, all six carrier batch tests and the focused
-borrowed replay charge test passed. The repeatable release comparison
-still needs to measure whether fewer per-frame allocations justify the
-larger queue slots. Compare both authenticated workloads with the
-published exit and fixture held constant.
+borrowed replay charge test passed. The
+[16 matched release runs](evidence/mesh/inline-carrier-binary/paired.csv)
+change the relay only and use the same exit and fixture. Four alternating
+pairs per workload with one worker per server verified all 393,216
+exchanges with zero warm-up rechecks. The
+[host and binary record](evidence/mesh/inline-carrier-binary/pair-host.txt)
+includes the positive process-counter preflight. The
+[checker output](evidence/mesh/inline-carrier-binary/summary.txt)
+reports the effect relative to the qualified certificate control.
+
+| Workload | Instructions/exchange | Switches/exchange | Open heap KiB | Touched stack KiB | Exchanges/s | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 × 16 KiB | 644,007 → 642,202 | 0.723 → 0.707 | 2,030.1 → 2,028.9 | 240 → 240 | 17,370 → 17,466 | 1.996 → 1.961 |
+| 64 × 1 KiB | 179,138 → 177,911 | 0.947 → 0.949 | 2,549.0 → 2,550.3 | 240 → 240 | 28,957 → 28,960 | 2.094 → 2.080 |
+
+Instructions fell in all eight pairs, by 0.28% and 0.69% at the
+median. The open heap difference was within 2 KiB on each workload.
+Small-message switches rose slightly and touched stack was identical
+in every arm. The patch remains experimental pending a repeat
+comparison and live rotation and recovery qualification.
 
 ### Checking the fivefold goal
 
