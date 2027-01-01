@@ -1,0 +1,29 @@
+diff --git a/crates/tunnel-transport/src/server.rs b/crates/tunnel-transport/src/server.rs
+index 43694eb46..9a16bc09d 100644
+--- a/crates/tunnel-transport/src/server.rs
++++ b/crates/tunnel-transport/src/server.rs
+@@ -1450,7 +1450,11 @@ async fn serve_connection(
+         && loopback::is_consumer(listener, socket.1)
+     {
+         let stream = loopback::Loopback::new(socket.0);
+-        let Some(tls) = accept_tls(stream, acceptor, &cancel, timeouts, listener).await else {
++        let accepted = Box::into_pin(Box::write(
++            Box::new_uninit(),
++            accept_tls(stream, acceptor, &cancel, timeouts, listener),
++        ));
++        let Some(tls) = accepted.await else {
+             return Ok(());
+         };
+         let identity = verified_identity(&tls)?;
+@@ -1470,7 +1474,10 @@ async fn serve_connection(
+         .await;
+     }
+     let stream = tcp_start.wrap(socket.0);
+-    let accepted = Box::pin(accept_tls(stream, acceptor, &cancel, timeouts, listener));
++    let accepted = Box::into_pin(Box::write(
++        Box::new_uninit(),
++        accept_tls(stream, acceptor, &cancel, timeouts, listener),
++    ));
+     let Some(tls_stream) = accepted.await else {
+         return Ok(());
+     };

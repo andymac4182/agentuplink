@@ -6310,6 +6310,40 @@ mbx reserve --cpus 2 -- python3 -IB docs/experiments/current-tls-helper-region-p
   "$PWD" PINNED_PRODUCTION PINNED_HELPER
 ```
 
+#### Steady-state counters with the transient helper
+
+Two more paired arm64 Mac screens each verified 393,216 exchanges
+across the two fixed workloads, four pairs per workload. Both pinned
+the exit and MCP fixture and varied only the relay build or flag.
+The same-binary screen had one queue recheck that settled before
+measurement. The production comparison had none.
+
+| Relay control | Streams × bytes | Instructions per exchange | Switches per exchange | Exchanges/s | p99 ms |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Helper compiled, flag off | 32 × 16,384 | 644,205 → 643,991 | 0.7443 → 0.7426 | 16,881 → 16,983 | 2.156 → 2.010 |
+| Helper compiled, flag off | 64 × 1,024 | 177,705 → 177,581 | 0.9406 → 0.9365 | 28,919 → 29,309 | 2.064 → 2.119 |
+| Production | 32 × 16,384 | 641,890 → 641,956 | 0.7171 → 0.7063 | 17,365 → 17,611 | 1.952 → 2.101 |
+| Production | 64 × 1,024 | 178,517 → 177,647 | 0.9608 → 0.9358 | 28,904 → 29,280 | 2.103 → 2.058 |
+
+The table uses per-arm medians. Against production on 64 streams,
+the helper decreased instructions by 0.49% and switches by 2.61%,
+both in all four pairs. Bulk p99 increased 7.64% at the median.
+These runs measured counters only because the Mac memory inspection
+commands timed out on disposable fixtures. The production path remains
+as before and the scored baseline comparison is still open.
+[Same-binary CSV](evidence/mesh/current-tls-helper/timing-same-binary.csv)
+[Production CSV](evidence/mesh/current-tls-helper/timing-production.csv)
+[Host and executable pins](evidence/mesh/current-tls-helper/timing-host-and-pins.txt)
+
+Run the [comparison driver](experiments/current-tls-helper-timing.py)
+with the helper binary directory and omit the optional stock argument
+for the same-binary control.
+
+```sh
+mbx reserve --cpus 2 -- python3 -IB docs/experiments/current-tls-helper-timing.py \
+  "$PWD" PINNED_HELPER --stock PINNED_PRODUCTION
+```
+
 ### Construct boxed startup futures directly in their allocations
 
 The [in-place startup patch](experiments/in-place-main-future.patch)
@@ -6353,3 +6387,29 @@ frames. The observed stack-page totals stayed at the same levels.
 The [phase runner](experiments/startup-future-region-phases.py)
 reproduces the independent observations using the two pinned binary
 directories. These observations are unscored.
+
+### Construct TLS accept futures in their allocations
+
+The [relay-only patch](experiments/in-place-tls-accept-future.patch)
+boxes and directly initializes the accept future on the dedicated Mac
+loopback path. The general listener already boxes the future and now
+initializes it directly. Both changes use safe `Box::write` and
+`Box::into_pin`. Formatting, strict library Clippy, and all four
+focused loopback tests passed at `002fa27e4`.
+
+Both release connection-poll symbols shrink from 16,480 to 10,928 bytes
+of stack reservation, including saved registers. All six authenticated
+phase fixtures passed, verifying 6,144 exchanges. All phases matched
+the production control. The relay measured 144 KiB at listening and
+176 KiB during verified TLS. With streams open the relay and exit
+measured 240 KiB combined. These independent Darwin region counts
+are unscored.
+[Disassembly](evidence/mesh/tls-accept-future-allocation/prologues.txt)
+[Phase records](evidence/mesh/tls-accept-future-allocation/region-phases.jsonl)
+[Host and executable pins](evidence/mesh/tls-accept-future-allocation/host-and-pins.txt)
+
+Apply the patch at `fb2fc37fb`, build the relay via MBX, and use the
+original exit and fixture. Run the
+[prologue reader](experiments/in-place-tls-accept-prologues.py) and
+[phase runner](experiments/startup-future-region-phases.py) with both
+pinned binary directories.
