@@ -1,0 +1,55 @@
+{
+  "binary_sha256": {
+    "base": {
+      "tunnel-exit-node": "05c786e1e6c60a66991ee47141b4ec7df6c1a98caecf85d3caa8c32ac6474986",
+      "tunnel-mcp-fixture": "fd4c3ee2704121ccb900972907389f2bf13e5680bec2f71733308e5a6421d81e",
+      "tunnel-relay": "1dfa757b4042e3860305c63f1a0bf5d3e5a68fa2a4e8f8dbaee5c39f406aeabd"
+    },
+    "candidate": {
+      "tunnel-exit-node": "05c786e1e6c60a66991ee47141b4ec7df6c1a98caecf85d3caa8c32ac6474986",
+      "tunnel-mcp-fixture": "fd4c3ee2704121ccb900972907389f2bf13e5680bec2f71733308e5a6421d81e",
+      "tunnel-relay": "6b503331daab836ce7ec84b9e436f5a92862aab29da61bbf5e5f378535b6169d"
+    }
+  },
+  "candidate_base": "f218880b930bff3b50cda16da0decd1c7ba178d9",
+  "candidate_revision": "c53c96cb2183d80b09d9c86ebc475746eb1314d3",
+  "completed_at": "2027-01-01T15:04:19Z",
+  "control_revision": "9e832629c6ed0429b9426536e6bbebf1f1a13ebe",
+  "environment": {
+    "architecture": "arm64",
+    "macos": "27.0",
+    "mbx_reserved_cpus": 2,
+    "one_minute_load_end": 2.76,
+    "one_minute_load_start": 1.85,
+    "openssl": "3.6.4",
+    "python": "3.13.15",
+    "redis": "8.10.3",
+    "separate_child_retired_instruction_counter_advanced": true,
+    "tokio_workers_per_server": 1,
+    "websockets": "16.1.1"
+  },
+  "local_validation": {
+    "catalog_all_targets_clippy": true,
+    "cluster_fence_binding_tests": 1,
+    "formatting": true,
+    "loopback_catalog_tests": 4
+  },
+  "namespace_cleanup_confirmations": 16,
+  "pairs_per_profile": 4,
+  "profiles": [
+    [
+      32,
+      16384,
+      512
+    ],
+    [
+      64,
+      1024,
+      512
+    ]
+  ],
+  "samples_sha256": "3169626bcbccd199cae36807cdaa68e880bc4bf0272c2833d1e77ab7141760da",
+  "schema_version": 1,
+  "started_at": "2027-01-01T15:00:31Z",
+  "verified_exchanges": 393216
+}

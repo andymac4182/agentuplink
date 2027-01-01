@@ -2051,36 +2051,33 @@ async fn run_prepared_script<T: for<'a> Decode<'a>>(
     fence: Option<&ClusterFence>,
 ) -> Result<T, TransportError> {
     let (script_keys, bound_args) = bind_script_inputs(keys, args, run_id, fence);
-    let bound_refs: Vec<&str> = bound_args.iter().map(String::as_str).collect();
     let reply = connection
-        .script(script, &script_keys, &bound_refs, deadline)
+        .script(script, &script_keys, &bound_args, deadline)
         .await?;
     command::decode(reply.value())
 }
 
-fn bind_script_inputs(
-    keys: &[String],
-    args: &[String],
-    run_id: &str,
-    fence: Option<&ClusterFence>,
-) -> (Vec<String>, Vec<String>) {
+fn bind_script_inputs<'a>(
+    keys: &'a [String],
+    args: &'a [String],
+    run_id: &'a str,
+    fence: Option<&'a ClusterFence>,
+) -> (Vec<&'a str>, Vec<&'a str>) {
+    let fence_fields = 2 * usize::from(fence.is_some());
     let placeholder = bound_run_id();
-    let mut bound_args: Vec<String> = args
-        .iter()
-        .map(|arg| {
-            if arg == placeholder {
-                run_id.to_owned()
-            } else {
-                arg.clone()
-            }
-        })
-        .collect();
-    let mut script_keys = keys.to_vec();
+    let mut bound_args = Vec::with_capacity(args.len() + fence_fields);
+    bound_args.extend(args.iter().map(|arg| {
+        if arg == placeholder {
+            run_id
+        } else {
+            arg.as_str()
+        }
+    }));
+    let mut script_keys = Vec::with_capacity(keys.len() + fence_fields);
+    script_keys.extend(keys.iter().map(String::as_str));
     if let Some(fence) = fence {
-        script_keys.push(fence.incarnation_key.clone());
-        script_keys.push(fence.run_key.clone());
-        bound_args.push(fence.incarnation.clone());
-        bound_args.push(run_id.to_owned());
+        script_keys.extend([fence.incarnation_key.as_str(), fence.run_key.as_str()]);
+        bound_args.extend([fence.incarnation.as_str(), run_id]);
     }
     (script_keys, bound_args)
 }
@@ -3766,16 +3763,13 @@ mod tests {
         assert_eq!(PreparedScript::new(source).hash(), hash);
         assert!(source.contains("table.remove(KEYS)"));
         let placeholder = bound_run_id();
-        let (keys, args) = bind_script_inputs(
-            &["{realm}:record".into()],
-            &[
-                "value".into(),
-                placeholder.into(),
-                format!("prefix-{placeholder}"),
-            ],
-            "current",
-            guard,
-        );
+        let input_keys = ["{realm}:record".into()];
+        let input_args = [
+            "value".into(),
+            placeholder.into(),
+            format!("prefix-{placeholder}"),
+        ];
+        let (keys, args) = bind_script_inputs(&input_keys, &input_args, "current", guard);
         assert_eq!(
             keys,
             vec![

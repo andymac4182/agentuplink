@@ -5619,6 +5619,31 @@ mbx reserve --cpus 2 -- python3 -IB docs/experiments/capture-auth-allocation-sit
   PUBLISHED_SOURCE PINNED_BINARIES --rounds 16
 ```
 
+### Borrow Redis catalog script inputs
+
+The catalog passes borrowed keys and arguments to the Redis command encoder.
+The selected authority run still replaces the reserved marker, and the
+cluster incarnation and run fence keep their original order. The compiled
+candidate passed formatting, strict catalog Clippy, the in-memory cluster
+binding test, and four loopback cases covering the device challenge and
+`EVALSHA` fallback, refusal and deadline behavior.
+
+In the [16 matched samples](evidence/mesh/borrowed-redis-script-inputs/paired.csv),
+only the relay varied. The two arms shared the exact exit and fixture
+executables. All 393,216 exchanges verified, and fixture cleanup confirmed
+all 16 Redis namespaces were removed. The [run receipt](evidence/mesh/borrowed-redis-script-inputs/receipt.json)
+pins both binaries and the positive instruction-counter check.
+
+| Workload | Instructions/exchange | Switches/exchange | Open heap bytes | Touched stack KiB | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 32 × 16 KiB | 643,852 → 643,468 | 0.781 → 0.772 | 2,049,792 → 2,048,224 | 240 → 240 | 1.937 → 1.713 |
+| 64 × 1 KiB | 179,223 → 179,473 | 0.953 → 0.957 | 2,576,272 → 2,575,488 | 240 → 240 | 2.106 → 2.141 |
+
+The [paired checker](evidence/mesh/borrowed-redis-script-inputs/summary.txt)
+shows median instruction changes below 0.15% in either direction and
+unchanged touched stack. The cleanup removes copies of script inputs.
+The measured resource targets remain open.
+
 ### Checking the fivefold goal
 
 Before building or reserving a runner for the full comparison, verify
