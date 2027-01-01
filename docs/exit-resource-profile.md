@@ -5572,6 +5572,36 @@ Combined touched stack was 240 KiB in every arm. Instructions were within
 0.1% at the medians. Median p99 rose at both workloads. Keep this patch
 as an experiment.
 
+### Steady echo allocation sites in the published release
+
+The [allocation site probe](experiments/capture-auth-allocation-sites.py)
+reuses the standard authenticated echo fixture. It compares the
+malloc event prefix before and after the fixed exchanges, then
+groups each new allocation by its nearest identified owner. It
+retains counts and requested bytes with symbol names. The
+[site totals](evidence/mesh/auth-steady-allocation-sites/sites.jsonl)
+cover published `153c96ff1` with one worker per process and 16 rounds
+per workload. Both fixtures verified 1,536 exchanges in total.
+The [host and binary record](evidence/mesh/auth-steady-allocation-sites/host.txt)
+pins the release. Stack logging and concurrent host activity affect
+this diagnostic. It includes background allocations in the server
+processes and measures requested bytes during the exchange window.
+
+In the 16 KiB relay sample, TLS record handling and deframing
+accounted for 11.48 allocation calls/exchange across their three
+largest sites. The WebSocket frame input and output paths accounted
+for 4.04 calls/exchange. The tunnel frame encoder accounted for
+2.25 calls/exchange in the relay and 1.62 calls/exchange in the exit.
+At 1 KiB the same encoder accounted for 2.00 and 1.25 calls/exchange.
+The [ranked report](evidence/mesh/auth-steady-allocation-sites/summary.txt)
+also records the calls that resolved to Redis and authorization
+work in the sampled interval.
+
+```sh
+mbx reserve --cpus 2 -- python3 -IB docs/experiments/capture-auth-allocation-sites.py \
+  PUBLISHED_SOURCE PINNED_BINARIES --rounds 16
+```
+
 ### Checking the fivefold goal
 
 Before building or reserving a runner for the full comparison, verify

@@ -1,0 +1,7 @@
+Fri Jan  1 14:31:33 UTC 2027
+Published release source 153c96ff1dc623e4d67ebd041325bf0f2b71876e
+Artifacts finished 2027-01-02T00:31:46+1000
+1f0d5362fe431fbcd5fb95fb5e91769a00c4882e89082bbeaf6fc24d9a747aa2  release/tunnel-exit-node
+fd4c3ee2704121ccb900972907389f2bf13e5680bec2f71733308e5a6421d81e  release/tunnel-mcp-fixture
+a80f4f4485b97d67f392d442336f6f3c043b4f32dcf03e845992fd7ce161a6d4  release/tunnel-relay
+08d2102f3ba8da7b457c330b5a51d73502a8551794c65a148e38b5f62c06f936  docs/experiments/capture-auth-allocation-sites.py

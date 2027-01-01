@@ -1,0 +1,38 @@
+32 streams by 16384 bytes, 512 verified
+relay
+   4.38 calls/exchange    33169.45 requested B/exchange  rustls::crypto::aws_lc_rs::tls13::GcmMessageEncrypter as rustls::crypto::cipher::MessageEncrypter>::encrypt
+   4.14 calls/exchange    32948.42 requested B/exchange  rustls::server::tls13::ExpectTraffic as rustls::common_state::State>::handle
+   2.96 calls/exchange    30992.26 requested B/exchange  rustls::DeframerVecBuffer (server)
+   2.25 calls/exchange    16532.00 requested B/exchange  tunnel_protocol::frame::Frame>::encode_with_payload
+   2.20 calls/exchange    35469.75 requested B/exchange  tungstenite::protocol::frame::FrameCodec>::append_input
+   2.06 calls/exchange      120.56 requested B/exchange  tunnel_catalog::redis::lane::AuthorityLane>::query_evalsha::<alloc::vec::Vec<alloc::vec::Vec>>::{closure#0}
+   1.84 calls/exchange    16658.51 requested B/exchange  tungstenite::protocol::frame::frame::Frame>::format_into_buf
+   1.33 calls/exchange      108.19 requested B/exchange  tunnel_catalog::redis::lane::bind_script_inputs
+exit
+   2.36 calls/exchange    16569.43 requested B/exchange  rustls::common_state::CommonState>::take_received_plaintext
+   2.17 calls/exchange    16614.00 requested B/exchange  rustls::crypto::aws_lc_rs::tls13::GcmMessageEncrypter as rustls::crypto::cipher::MessageEncrypter>::encrypt
+   1.62 calls/exchange    16513.00 requested B/exchange  tunnel_protocol::frame::Frame>::encode_with_payload
+   1.33 calls/exchange    17264.00 requested B/exchange  rustls::DeframerVecBuffer (client)
+   0.67 calls/exchange       17.85 requested B/exchange  &mut serde_json::de::Deserializer as serde_core::de::Deserializer>::deserialize_string::
+   0.58 calls/exchange     9543.20 requested B/exchange  tunnel_protocol::frame::Frame>::decode_owned::{closure#0}
+   0.48 calls/exchange     8836.20 requested B/exchange  bytes::bytes_mut::BytesMut>::reserve_inner
+   0.46 calls/exchange       18.52 requested B/exchange  bytes::bytes_mut::BytesMut>::split_to
+64 streams by 1024 bytes, 1024 verified
+relay
+   2.06 calls/exchange      120.56 requested B/exchange  tunnel_catalog::redis::lane::AuthorityLane>::query_evalsha::<alloc::vec::Vec<alloc::vec::Vec>>::{closure#0}
+   2.00 calls/exchange     1156.00 requested B/exchange  tunnel_protocol::frame::Frame>::encode_with_payload
+   1.68 calls/exchange     2378.65 requested B/exchange  rustls::crypto::aws_lc_rs::tls13::GcmMessageEncrypter as rustls::crypto::cipher::MessageEncrypter>::encrypt
+   1.43 calls/exchange     2202.18 requested B/exchange  rustls::server::tls13::ExpectTraffic as rustls::common_state::State>::handle
+   1.33 calls/exchange     2202.12 requested B/exchange  tungstenite::protocol::frame::FrameCodec>::append_input
+   1.32 calls/exchange      107.66 requested B/exchange  tunnel_catalog::redis::lane::bind_script_inputs
+   1.15 calls/exchange     2574.39 requested B/exchange  tungstenite::protocol::frame::frame::Frame>::format_into_buf
+   1.00 calls/exchange       96.00 requested B/exchange  axum::extract::ws::WebSocketUpgrade>::on_upgrade::::{closure#0}
+exit
+   1.25 calls/exchange     1129.00 requested B/exchange  tunnel_protocol::frame::Frame>::encode_with_payload
+   1.00 calls/exchange     1055.25 requested B/exchange  tunnel_protocol::frame::Frame>::decode_owned::{closure#0}
+   0.72 calls/exchange       19.17 requested B/exchange  &mut serde_json::de::Deserializer as serde_core::de::Deserializer>::deserialize_string::
+   0.66 calls/exchange     1195.21 requested B/exchange  rustls::common_state::CommonState>::take_received_plaintext
+   0.43 calls/exchange     1175.74 requested B/exchange  rustls::crypto::aws_lc_rs::tls13::GcmMessageEncrypter as rustls::crypto::cipher::MessageEncrypter>::encrypt
+   0.35 calls/exchange     1232.05 requested B/exchange  rustls::DeframerVecBuffer (client)
+   0.23 calls/exchange        8.44 requested B/exchange  uuid::Uuid as core::fmt::Display>::fmt
+   0.23 calls/exchange       11.17 requested B/exchange  tunnel_exit_core::m2_runtime::M2Actor>::start_authorization_refresh
