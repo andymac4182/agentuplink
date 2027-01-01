@@ -28,6 +28,13 @@ class ArtifactTests(unittest.TestCase):
             log += f"c243 phase={phase} private=fixture\n".encode()
             self.assertEqual(GATE.last_recovery_milestone(log + b"c243 phase=PASS-extra\n"), phase)
 
+    def test_relay_failures_only_expose_fixed_categories(self):
+        for phase in ("relay-initialize-failed", "relay-spawn-failed", "relay-address-in-use",
+                      "relay-identity-refused", "relay-membership-refused", "relay-readiness-failed"):
+            log = f"c243 phase=candidate-checkpoint\nc243 phase={phase} detail=private\n".encode()
+            self.assertEqual(GATE.last_recovery_milestone(log), phase)
+            self.assertEqual(GATE.last_recovery_milestone(log + b"c243 phase=relay-private\n"), phase)
+
     def test_pinned_binary_survives_target_collection(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

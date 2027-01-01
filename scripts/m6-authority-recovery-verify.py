@@ -36,6 +36,8 @@ MAX_LOG = 32 * 1024 * 1024
 RECOVERY_MILESTONES = frozenset({
     b"operator-channel", b"old-backup", b"initial-checkpoint", b"initial-relays-ready",
     b"initial-session", b"initial-canaries", b"initial-credential", b"initial-revoked",
+    b"relay-initialize-failed", b"relay-spawn-failed", b"relay-address-in-use",
+    b"relay-identity-refused", b"relay-membership-refused", b"relay-readiness-failed",
     b"live-three-relays",
     b"independent-revocation-evidence", b"old-processes-fenced",
     b"older-rdb-restored", b"preapproval-old-startups", b"negative-controls",

@@ -816,14 +816,16 @@ async fn fence_processes(fixture: &mut Fixture) -> GateResult {
     fixture.stop_device().await?;
     fixture.stop_authority().await?;
     fixture.stop_relays().await?;
-    for (relay, port) in fixture.relays.iter().zip(&fixture.peer_ports) {
-        common::wait_for_ports_released(
-            relay.consumer,
-            relay.device,
-            SocketAddr::from(([127, 0, 0, 1], *port)),
-        )
-        .await
-        .map_err(|_| "old relay listeners remained bound")?;
+    for (relay, port) in fixture.relays.iter_mut().zip(&fixture.peer_ports) {
+        relay.reservations = Some(
+            common::reserve_released_ports(
+                relay.consumer,
+                relay.device,
+                SocketAddr::from(([127, 0, 0, 1], *port)),
+            )
+            .await
+            .map_err(|_| "old relay listeners remained bound")?,
+        );
     }
     let port: u16 = fixture
         .endpoint
@@ -831,10 +833,29 @@ async fn fence_processes(fixture: &mut Fixture) -> GateResult {
         .and_then(|text| text.split('/').next())
         .and_then(|text| text.parse().ok())
         .ok_or("authority endpoint fixture shape")?;
+    // The stale authority probes bind before checking the restored run.
+    // They must reach that check, so do not keep the authority socket.
     require(
-        std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok(),
+        TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok(),
         "old authority listener remained bound",
     )
+}
+
+#[tokio::test]
+async fn recovered_listeners_stay_reserved_until_handoff() {
+    let any = SocketAddr::from(([127, 0, 0, 1], 0));
+    let held = common::reserve_released_ports(any, any, any).await.unwrap();
+    let consumer = held.0.local_addr().unwrap();
+    let device = held.1.local_addr().unwrap();
+    let peer = held.2.local_addr().unwrap();
+    assert_ne!(consumer, device);
+    assert!(TcpListener::bind(consumer).is_err());
+    assert!(TcpListener::bind(device).is_err());
+    assert!(UdpSocket::bind(peer).is_err());
+    drop(held);
+    common::wait_for_ports_released(consumer, device, peer)
+        .await
+        .unwrap();
 }
 
 async fn drill(

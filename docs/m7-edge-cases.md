@@ -1165,3 +1165,5 @@ re-verification event times must match the row's `Completed at` timestamp.
 - 2027-01-01T11:02:51+10:00 — [M7-C118](tasks.md) fixture control. Hold the competing UDP socket through the attempted rebind so a transient port conflict cannot disappear before the assertion. The positive listener still takes the reserved socket. The control still requires AddrInUse. Twenty focused runs passed locally.
 
 - 2027-01-01T11:12:38+10:00 — [M7-C266 and M7-C269](tasks.md) early exit release. The replacement pool used to wait for the entire late-routing allowance even with redundant exits. The optional managed handoff nominates a single idle device, checks its owner and a reserve, and keeps the original admission and drain deadlines. Tests cover stale ownership, a busy session, a reserve outside the directory and reactivation during a blocked check. Full suite and hosted checks pending.
+
+- 2027-01-01T13:10:58+10:00 — [M6-C243-INT](tasks.md) restore handoff. The old relay socket probes now hold the restored TCP and UDP endpoints until startup. The corrected drill reached both exact old identity refusals and both fresh publications. Hosted recheck pending.

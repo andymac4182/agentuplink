@@ -192,13 +192,25 @@ pub(crate) async fn wait_for_ports_released(
     device_bind: SocketAddr,
     peer_bind: SocketAddr,
 ) -> Result<()> {
+    reserve_released_ports(consumer_bind, device_bind, peer_bind)
+        .await
+        .map(drop)
+}
+
+/// A restarting fixture keeps the successful probes until the next CLI
+/// handoff. Releasing and rebinding after restore leaves the ports unowned.
+pub(crate) async fn reserve_released_ports(
+    consumer_bind: SocketAddr,
+    device_bind: SocketAddr,
+    peer_bind: SocketAddr,
+) -> Result<(TcpListener, TcpListener, UdpSocket)> {
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
         let consumer = TcpListener::bind(consumer_bind);
         let device = TcpListener::bind(device_bind);
         let peer = UdpSocket::bind(peer_bind);
-        if consumer.is_ok() && device.is_ok() && peer.is_ok() {
-            return Ok(());
+        if let (Ok(consumer), Ok(device), Ok(peer)) = (consumer, device, peer) {
+            return Ok((consumer, device, peer));
         }
         if Instant::now() >= deadline {
             return Err(HarnessError::Timeout(

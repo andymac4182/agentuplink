@@ -738,7 +738,8 @@ impl Fixture {
                     relay.config.display().to_string(),
                 ],
             )
-            .await?;
+            .await
+            .inspect_err(|_| println!("c243 phase=relay-initialize-failed"))?;
         }
         // Finish durable initialization before starting any periodic writers.
         for (index, relay) in self.relays.iter_mut().enumerate() {
@@ -753,6 +754,7 @@ impl Fixture {
                     .arg(relay.config.display().to_string()),
             )
             .await
+            .inspect_err(|_| println!("c243 phase=relay-spawn-failed"))
             .map_err(|_| "start real relay")?;
             self.relay_processes.push(process);
         }
@@ -761,6 +763,20 @@ impl Fixture {
         for (relay, process) in self.relays.iter().zip(&mut self.relay_processes) {
             wait_for_ready(process, relay.consumer, &self.pki.server_ca.certificate_der)
                 .await
+                .inspect_err(|_| {
+                    let stderr = process.stderr();
+                    let log = String::from_utf8_lossy(&stderr);
+                    let phase = if log.contains("Address already in use") {
+                        "relay-address-in-use"
+                    } else if log.contains("stage=authority_identity") {
+                        "relay-identity-refused"
+                    } else if log.contains("stage=membership") {
+                        "relay-membership-refused"
+                    } else {
+                        "relay-readiness-failed"
+                    };
+                    println!("c243 phase={phase}");
+                })
                 .map_err(|_| "real relay failed mTLS authority readiness")?;
         }
         require(
