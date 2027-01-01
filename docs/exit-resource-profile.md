@@ -4674,7 +4674,27 @@ The [focused checks](evidence/mesh/exit-tls-one-idle-reuse-checks.json)
 passed all 268 Rustls library tests and strict exit-core Clippy with
 MASQUE enabled. The controls include reading a second full record
 in one call, the subsequent shrink, an oversized allocation and
-coalesced small records. The matched resource comparison is pending.
+coalesced small records.
+
+Two authenticated comparisons stopped at the same warm-up assertion
+on the published exit, in the 32-stream, 16 KiB arm. Eight warm-up
+batches had finished and the 450 ms settle interval had elapsed.
+Both samples showed 32 streams, one device session, two sockets,
+1,383 queued bytes and zero replay bytes. The original attempt
+completed 10 arms and the retry completed 13. All 573,440 exchanges
+in the completed arms passed byte verification. The publisher's
+relay and fixture binaries were identical in both arms. The
+[run receipt](evidence/mesh/exit-tls-one-idle-reuse-checks.json)
+records both stop points and the hashes for the
+[partial samples](evidence/mesh/exit-tls-one-idle-reuse-partial-samples.csv).
+
+Among complete pairs in the partial samples, the candidate used fewer
+exit instructions in four of five 16 KiB pairs and four of six 1 KiB
+pairs. Combined relay and exit switches rose in all six 1 KiB pairs
+with a 4.33% higher median. Median touched stack was 240 KiB in both
+arms on both workloads. Median 1 KiB p99 was 1.90% higher. Neither
+attempt completed the required matrix, and the interrupted runs do
+not establish why bytes remained queued. Keep the published exit.
 
 
 ### Exit status snapshot construction

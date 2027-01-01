@@ -4,7 +4,82 @@
   "completed_at": "2027-01-01T05:27:37Z",
   "empty_wouldblock_reuses_per_validated_growth": 1,
   "exit_core_clippy_log_sha256": "e81d2e61cd06e1ff59ec9a973696e8cd8e252667eb2e207497b9fd56bee35538",
-  "matched_resource_pair": "pending",
+  "matched_resource_pair": {
+    "attempts": [
+      {
+        "attempt": 1,
+        "completed_exchanges": 262144,
+        "counter_preflight": {
+          "instructions": 224019929,
+          "mach_calls": 0,
+          "switches": 1,
+          "threads": 1,
+          "unix_calls": 2
+        },
+        "failed_arm": {
+          "build": "base",
+          "bytes_per_exchange": 16384,
+          "pair": 3,
+          "streams": 32
+        },
+        "fixtures_exited_at": "2027-01-01T05:46:42Z",
+        "host_end": "15:46  up 58 days, 38 mins, 1 user, load averages: 4.55 2.75 2.89",
+        "host_start": "15:44  up 58 days, 36 mins, 1 user, load averages: 2.00 2.27 2.81",
+        "runner_revision": "92664e24500b0e432644bbfba65a85ad6ecd395b",
+        "started_at": "2027-01-01T05:44:15Z",
+        "successful_arms": 10
+      },
+      {
+        "attempt": 2,
+        "completed_exchanges": 311296,
+        "counter_preflight": {
+          "instructions": 228100659,
+          "mach_calls": 0,
+          "switches": 5,
+          "threads": 1,
+          "unix_calls": 2
+        },
+        "failed_arm": {
+          "build": "base",
+          "bytes_per_exchange": 16384,
+          "pair": 4,
+          "streams": 32
+        },
+        "fixtures_exited_at": "2027-01-01T05:52:37Z",
+        "host_end": "15:52  up 58 days, 44 mins, 1 user, load averages: 1.98 2.23 2.57",
+        "host_start": "15:49  up 58 days, 41 mins, 1 user, load averages: 2.21 2.48 2.74",
+        "runner_revision": "45dd0438254707048aba2e1e497225db46896f7d",
+        "started_at": "2027-01-01T05:49:28Z",
+        "successful_arms": 13
+      }
+    ],
+    "candidate_binary_sha256": {
+      "tunnel-exit-node": "db0634e96f46a56753b2f9ad639c35319eb570ba277b1c7e4be0968351a73169",
+      "tunnel-mcp-fixture": "fd4c3ee2704121ccb900972907389f2bf13e5680bec2f71733308e5a6421d81e",
+      "tunnel-relay": "9209b92f0f969329404117dc6b990e02ce4ec7825024e881cd3f666553971693"
+    },
+    "control_binary_sha256": {
+      "tunnel-exit-node": "9ed68528a188c67f1ed0ef6a0d8497b2ffb8e3633e9b817f3927c1524f332098",
+      "tunnel-mcp-fixture": "fd4c3ee2704121ccb900972907389f2bf13e5680bec2f71733308e5a6421d81e",
+      "tunnel-relay": "9209b92f0f969329404117dc6b990e02ce4ec7825024e881cd3f666553971693"
+    },
+    "disposition": "keep_published_exit",
+    "failure_gauges": {
+      "device_sessions": 1,
+      "device_sockets": 2,
+      "queue_bytes": 1383,
+      "replay_bytes": 0,
+      "streams": 32
+    },
+    "failure_phase": "settled assertion after 8 warm-up batches and 450 ms",
+    "outcome": "incomplete",
+    "partial_samples": "exit-tls-one-idle-reuse-partial-samples.csv",
+    "partial_samples_sha256": "c44a582213e00c2d80ff119605023d84ab8383bd3fcee870f37e975befdbebaa",
+    "platform": "macOS 27.0 arm64, MacBookPro18,1, 16 GiB",
+    "reserved_cpu_slots": 2,
+    "timed_rounds_per_arm": 512,
+    "workers_per_server": 1
+  },
   "minimum_wire_record_bytes_to_arm": 8192,
   "patch_sha256": "74f7161d75cf8f87aec210ca51bc7c8c713bcce062253ca0b0d704d96fa8b51b",
   "rustls_library_tests_passed": 268,
