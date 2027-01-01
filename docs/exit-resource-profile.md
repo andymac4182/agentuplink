@@ -4109,23 +4109,53 @@ relay. Use the standard resource runner and check owner claim, release,
 reconnect and Redis restart before considering retention. No release
 resource or recovery runs have been made with this patch.
 
-The earlier resumption-only allocation trace attributed 49,152 bytes
-to the Mio event collection in each process. The
-[current-thread I/O event experiment](experiments/current-thread-io-events.patch)
-exposes the Tokio event limit on the one-worker path in both binaries.
-Tokio 1.55.1 uses a default capacity of 1,024 on the measured build.
-On this Mac the allocation trace implies 48 bytes per slot. A capacity
-of 256 would save about 72 KiB combined if the allocation tracks that
-capacity. The [earlier 128-event screen](#io-and-tls-record-experiments)
-saved open heap but increased switches on the large workload. The new
-experiment will compare 256 events with 1,024 on the same binary.
+#### Current-thread I/O event capacity
 
-Build the patch in an isolated worktree at `8a9a92ab4` through MBX.
-Use the same relay, exit, and fixture executables in both arms. In the
-candidate arm, launch the relay and exit with
-`AGENTUPLINK_PROFILE_IO_EVENTS=256` and `TOKIO_WORKER_THREADS=1`.
-Leave the probe variable unset in the control. Compare both workloads
-with the standard paired runner. The experiment is unbuilt and unmeasured.
+The resumption-only allocation trace attributed 49,152 bytes to
+Mio's event collection in each process. The
+[current-thread I/O event patch](experiments/current-thread-io-events.patch)
+adds an experiment setting on the one-worker path in the relay and
+exit. The control uses the Tokio 1.55.1 default of 1,024 events.
+The candidate sets a capacity of 256. The
+[earlier 128-event screen](#io-and-tls-record-experiments) saved open
+heap and increased switches on the large workload.
+
+The [16 physical Mac release trials](io-event-capacity-resource-samples.csv)
+use one patched `4ca6adbb9` relay and exit and one pinned MCP fixture
+across both arms. Four alternating pairs at each workload verified
+393,216 exchanges. The [host record](io-event-capacity-resource-host.txt)
+contains the positive counter preflight, build inputs and executable
+hashes. The one-minute host load went from 4.95 to 3.64 during the
+two-CPU reservation.
+
+| Workload | Instructions/exchange | Switches/exchange | Open heap KiB | Touched stack KiB | Exchanges/s | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 × 16 KiB | 649,580 → 646,920 | 0.903 → 0.845 | 2,373.9 → 2,325.8 | 240 → 240 | 15,701 → 15,756 | 2.06 → 1.93 |
+| 64 × 1 KiB | 178,330 → 178,797 | 1.033 → 1.041 | 2,901.8 → 2,839.5 | 240 → 240 | 26,430 → 26,644 | 2.45 → 2.30 |
+
+Open heap fell in all four pairs for each workload, by 48.1 and
+62.2 KiB at the median. Ready heap fell by about 48 KiB in both
+workloads. Large-message switches and p99 fell in three of four pairs.
+Small-message instructions were lower in one of four pairs and
+switches were lower in two of four. Both medians rose slightly.
+Touched stack was identical in every pair. The capacity change
+remains an experiment. The control here measures the incremental
+effect on the compact TLS revision. The fivefold gate uses the
+separate clean `1b1c6975b` control.
+
+Apply the patch at `4ca6adbb9` in an isolated worktree and build
+release `tunnel-relay` and `tunnel-exit-node` with MBX and
+`--locked`. Put them and the pinned fixture in one binary directory.
+Run the comparison on a physical Mac with the Python dependencies of
+the authenticated profiler available:
+
+```sh
+python3 -IB scripts/auth_resource_profile.py --check-counters
+PYTHONPATH=scripts mbx reserve --cpus 2 -- python3 -B \
+  docs/experiments/compare-io-event-capacities.py /path/to/pinned-binaries > paired.csv
+python3 -IB scripts/compare_auth_resources.py paired.csv base candidate \
+  --pairs 4 --workers 1 --case 32 16384 512 --case 64 1024 512
+```
 
 ### Checking the fivefold goal
 

@@ -1,0 +1,25 @@
+Fri Jan  1 00:33:47 UTC 2027
+arm64
+27.0
+10:33  up 57 days, 19:25, 1 user, load averages: 4.95 5.34 4.54
+OpenSSL 3.6.4 25 Aug 2026 (Library: OpenSSL 3.6.4 25 Aug 2026)
+Redis server v=8.10.3 sha=00000000:1 malloc=libc bits=64 build=8322dd68b29d6d09
+Fri Jan  1 00:37:44 UTC 2027
+10:37  up 57 days, 19:29, 1 user, load averages: 3.64 4.36 4.31
+
+Counter preflight
+{"instructions": 224076812, "mach_calls": 0, "switches": 3, "threads": 1, "unix_calls": 2}
+
+Release source 4ca6adbb9b1b12c7ab84b17065d5adef4827235c
+Candidate runtime setting AGENTUPLINK_PROFILE_IO_EVENTS=256
+Control runtime setting unset (Tokio default 1024)
+One Tokio worker per server. Two-CPU MBX reservation.
+
+Source inputs
+e2744652fc6e7f47fe8ca40d04110a18d281684db424144e8f1e4cf68912046d  docs/experiments/current-thread-io-events.patch
+b82b87d96ff29838dea42dac7c0ad2d2e3f0d60da8824b694b98d65fe4eb0d18  Cargo.lock
+
+Executable SHA256 used by both arms
+14baa1fe46b568e0ada898535e2ba1052039671bef20f965f442e84328af055b  tunnel-exit-node
+fd4c3ee2704121ccb900972907389f2bf13e5680bec2f71733308e5a6421d81e  tunnel-mcp-fixture
+6011428fa090f13ed6490454a30f14c4f8bad905f276d3e5194df77d9dd929d9  tunnel-relay
