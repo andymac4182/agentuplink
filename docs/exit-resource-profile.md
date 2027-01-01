@@ -4463,6 +4463,31 @@ xcrun llvm-objdump -d --start-address=0x100cb0dac --stop-address=0x100cb0db0 PIN
 xcrun llvm-objdump -d --start-address=0x100cb0f18 --stop-address=0x100cb0f1c PINNED_EXIT
 ```
 
+#### Relay and exit event polling across both workloads
+
+The same four scheduler recordings contain syscall tables for both
+workloads and roles. Use the call-site parser above on each
+capture, passing `tunnel-relay` for the relay recordings. The
+`2e0aef37d` relay with SHA-256
+`9209b92f0f969329404117dc6b990e02ce4ec7825024e881cd3f666553971693`
+uses offset `0x1d5626c` for the nonblocking poll and `0x1d563d8`
+for the wait path. The exit offsets match the earlier exit
+recording. The counts below select one process per capture.
+
+| Workload | Endpoint | Nonblocking driver polls | Timer-managed waits |
+| --- | --- | ---: | ---: |
+| 32 × 16 KiB | Relay | 4 | 28,455 |
+| 32 × 16 KiB | Exit | 27,515 | 19,433 |
+| 64 × 1 KiB | Relay | 6 | 87,580 |
+| 64 × 1 KiB | Exit | 39,594 | 22,362 |
+
+The relay's wait path accounts for more than 99.98% of its
+`kevent` calls in both captures. The exit's nonblocking driver
+path accounts for 58.6% and 63.9% of its calls respectively.
+This motivates varying the exit's scheduler interval with the
+relay binary held fixed. Measure retired instructions and kernel
+context switches with the matched release runner.
+
 #### Split exit reads on the 16 KiB workload
 
 The syscall table from the same 32-stream exit recording contains
