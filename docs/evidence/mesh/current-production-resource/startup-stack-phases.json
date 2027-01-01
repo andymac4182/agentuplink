@@ -1,0 +1,239 @@
+{
+  "driver_revision": "5ddf01c45d1566495f44f564b61c10f935c20f80",
+  "ended_at": "2027-01-01T18:07:30Z",
+  "exit_status": 0,
+  "payload_bytes": 1024,
+  "probe": "untimed stack mappings at verified fixture phases",
+  "rounds_per_stream": 16,
+  "samples": [
+    {
+      "case": "ordinary",
+      "stages": {
+        "authenticated_ready": {
+          "exit": {
+            "live_threads": 1,
+            "stack_kib": 64.0,
+            "stack_kib_by_thread": {
+              "0": 64.0
+            }
+          },
+          "relay": {
+            "live_threads": 2,
+            "stack_kib": 176.0,
+            "stack_kib_by_thread": {
+              "0": 160.0,
+              "1": 16.0
+            }
+          }
+        },
+        "closed": {
+          "exit": {
+            "stack_kib": 64.0,
+            "stack_kib_by_thread": {
+              "0": 64.0
+            }
+          },
+          "relay": {
+            "stack_kib": 176.0,
+            "stack_kib_by_thread": {
+              "0": 160.0,
+              "unattributed": 16.0
+            }
+          }
+        },
+        "listening": {
+          "relay": {
+            "live_threads": 2,
+            "stack_kib": 144.0,
+            "stack_kib_by_thread": {
+              "0": 128.0,
+              "1": 16.0
+            }
+          }
+        },
+        "open": {
+          "exit": {
+            "stack_kib": 64.0,
+            "stack_kib_by_thread": {
+              "0": 64.0
+            }
+          },
+          "relay": {
+            "stack_kib": 176.0,
+            "stack_kib_by_thread": {
+              "0": 160.0,
+              "1": 16.0
+            }
+          }
+        }
+      },
+      "verified": 1024
+    },
+    {
+      "case": "public_tls_first",
+      "stages": {
+        "authenticated_ready": {
+          "exit": {
+            "live_threads": 1,
+            "stack_kib": 64.0,
+            "stack_kib_by_thread": {
+              "0": 64.0
+            }
+          },
+          "relay": {
+            "live_threads": 2,
+            "stack_kib": 176.0,
+            "stack_kib_by_thread": {
+              "0": 160.0,
+              "1": 16.0
+            }
+          }
+        },
+        "closed": {
+          "exit": {
+            "stack_kib": 64.0,
+            "stack_kib_by_thread": {
+              "0": 64.0
+            }
+          },
+          "relay": {
+            "stack_kib": 176.0,
+            "stack_kib_by_thread": {
+              "0": 160.0,
+              "unattributed": 16.0
+            }
+          }
+        },
+        "consumer_tls_only": {
+          "relay": {
+            "live_threads": 2,
+            "stack_kib": 176.0,
+            "stack_kib_by_thread": {
+              "0": 160.0,
+              "1": 16.0
+            }
+          }
+        },
+        "listening": {
+          "relay": {
+            "live_threads": 2,
+            "stack_kib": 144.0,
+            "stack_kib_by_thread": {
+              "0": 128.0,
+              "1": 16.0
+            }
+          }
+        },
+        "open": {
+          "exit": {
+            "stack_kib": 64.0,
+            "stack_kib_by_thread": {
+              "0": 64.0
+            }
+          },
+          "relay": {
+            "stack_kib": 176.0,
+            "stack_kib_by_thread": {
+              "0": 160.0,
+              "1": 16.0
+            }
+          }
+        }
+      },
+      "verified": 1024
+    },
+    {
+      "case": "device_tls_first",
+      "stages": {
+        "authenticated_ready": {
+          "exit": {
+            "live_threads": 1,
+            "stack_kib": 64.0,
+            "stack_kib_by_thread": {
+              "0": 64.0
+            }
+          },
+          "relay": {
+            "live_threads": 2,
+            "stack_kib": 176.0,
+            "stack_kib_by_thread": {
+              "0": 160.0,
+              "1": 16.0
+            }
+          }
+        },
+        "closed": {
+          "exit": {
+            "stack_kib": 64.0,
+            "stack_kib_by_thread": {
+              "0": 64.0
+            }
+          },
+          "relay": {
+            "stack_kib": 176.0,
+            "stack_kib_by_thread": {
+              "0": 160.0,
+              "unattributed": 16.0
+            }
+          }
+        },
+        "listening": {
+          "relay": {
+            "live_threads": 2,
+            "stack_kib": 144.0,
+            "stack_kib_by_thread": {
+              "0": 128.0,
+              "1": 16.0
+            }
+          }
+        },
+        "open": {
+          "exit": {
+            "stack_kib": 64.0,
+            "stack_kib_by_thread": {
+              "0": 64.0
+            }
+          },
+          "relay": {
+            "stack_kib": 176.0,
+            "stack_kib_by_thread": {
+              "0": 160.0,
+              "unattributed": 16.0
+            }
+          }
+        },
+        "tls_and_http": {
+          "relay": {
+            "live_threads": 2,
+            "stack_kib": 176.0,
+            "stack_kib_by_thread": {
+              "0": 160.0,
+              "1": 16.0
+            }
+          }
+        },
+        "tls_only": {
+          "relay": {
+            "live_threads": 2,
+            "stack_kib": 176.0,
+            "stack_kib_by_thread": {
+              "0": 160.0,
+              "1": 16.0
+            }
+          }
+        }
+      },
+      "verified": 1024
+    }
+  ],
+  "samples_sha256": "3a3e5010fa6e64947ca2fa755b036f8d2d2eeb7399e695f7debbcbee5055d814",
+  "source_binary_sha256": {
+    "tunnel-exit-node": "677b39da710acbf53e55da0b1c6e2cca74aa448a4e6c0f1cf041b07162ed03dd",
+    "tunnel-mcp-fixture": "fd4c3ee2704121ccb900972907389f2bf13e5680bec2f71733308e5a6421d81e",
+    "tunnel-relay": "2164dd2c5e7d6fdec21225a81d8e4aaa81a8ba787cf866d8ba61314956976328"
+  },
+  "source_revision": "fb2fc37fbfa0dfc06ee04a564ad1cbd61d3a9b5d",
+  "started_at": "2027-01-01T18:06:38Z",
+  "streams": 64,
+  "workers_per_server": 1
+}

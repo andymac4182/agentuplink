@@ -6183,3 +6183,32 @@ Apply the patch on detached `fb2fc37fb`. The
 three sizes on macOS. Build a release through MBX with
 `cargo build --release --locked --offline -p tunnel-relay` and pair
 the relay with the unchanged pinned exit and fixture.
+
+### First TLS handshake on the published resource release
+
+Three [untimed phase probes](evidence/mesh/current-production-resource/startup-stack-phases.json)
+used the exact published-source relay, exit and fixture from the
+fivefold comparison at `fb2fc37fb`. Each used a fresh relay, one worker
+per server and 64 streams with 16 verified 1 KiB echoes per stream.
+All 3,072 exchanges verified. The extra TLS probes used separate
+fixtures so either listener could complete the first handshake.
+
+| Relay phase | Ordinary startup | Public TLS first | Device mTLS first |
+| --- | ---: | ---: | ---: |
+| Listening after metrics scrape | 144 KiB | 144 KiB | 144 KiB |
+| Verified TLS before any HTTP on that connection | — | 176 KiB | 176 KiB |
+| First HTTP response on the TLS probe | — | — | 176 KiB |
+| Authenticated ready, streams open, and after drain | 176 KiB | 176 KiB | 176 KiB |
+
+The main thread accounts for the full 32 KiB increase. Either first
+handshake reaches the authenticated-ready stack footprint before
+device enrollment or consumer upgrades. The exit stays at 64 KiB in
+all its snapshots. These figures count dirty and swapped VM stack
+pages at each snapshot. With the exit at 64 KiB, the original combined
+108.8 KiB ceiling allows the relay two 16 KiB pages. The relay already
+uses nine pages at listening, so lowering handshake stack alone cannot
+clear the threshold.
+
+The [startup stack probe](../scripts/auth_resource_startup_stacks.py)
+provides the same phase gates with `--streams 64`. Use separate fresh
+fixtures for ordinary startup, `--consumer-tls`, and `--device-tls`.
