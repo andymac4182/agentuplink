@@ -227,9 +227,11 @@ during drain. Throughput still counts only in-window completions.
 
 The isolated arm had shorter post-open spans in both profiles and a
 longer submit-to-open interval. Its measured bulk peak stayed at seven
-active class slots against eight shared slots. The open interval
-includes admission and transport setup. These spans do not split the
-time spent waiting for a reserved slot from the cost of granting it.
+active class slots against eight shared slots. The admission counter
+contributes 62.42 µs per submitted upload and 59.85 µs per
+download when amortized over the same verified cohort. The remaining
+mean open time was 5.33 µs and 5.31 µs, respectively.
+The admission counter includes both class and shared stream waiting.
 The probe leaves the full frozen holdout verdict open.
 
 
