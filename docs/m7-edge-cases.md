@@ -38,6 +38,10 @@ Add three peers to a ready three-member pool before any new probe returns.
 Keep the ingress closed until the route gate recovers. An authenticated
 call may wait within its original deadline and open once. No new member
 gains proof from joining, and a membership refresh cannot renew the wait.
+Delay authenticated probes beyond two seconds. A fixed group with a longer
+discovery allowance must open once when the pool recovers in time. Its
+owner selection uses the rest of that same allowance. Keep the ordinary
+deadline for mounts without an explicit discovery policy.
 These additional cases do not change the historical matrix results.
 
 ## Completion timing
@@ -1193,3 +1197,5 @@ re-verification event times must match the row's `Completed at` timestamp.
 - 2027-01-01T20:27:43+10:00 — [M7-C232](tasks.md) local external consumer coverage. Count a bad upgrade before starting the valid peer. Require both the landing node and another owner to be reachable through WSS. Confirm the actual owner can execute one write and the old owner loses access after handoff. Broader qualification remains open.
 
 - 2027-01-01T20:50:23+10:00 — [M7-C232 and M7-C263](tasks.md) simultaneous join coverage (open). Local proxy and readiness regressions cover the admission gap, expiry and trust withdrawal.
+
+- 2027-01-01T21:21:04+10:00 — [M7-C232 and M7-C263](tasks.md) slow joining pool (open). The fixed group POST waited beyond the default refusal and reached one exit after the probes recovered.

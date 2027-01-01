@@ -27,6 +27,17 @@ pub(super) enum PublicForwardTarget {
 }
 
 impl PublicForwardTarget {
+    pub(super) fn owner_discovery(&self) -> Duration {
+        match self {
+            Self::FixedHttpProxy {
+                mount,
+                exit_node_group_id: Some(_),
+                ..
+            } => mount.owner_discovery,
+            _ => Duration::ZERO,
+        }
+    }
+
     pub(super) fn is_http_proxy(&self) -> bool {
         matches!(self, Self::HttpProxy | Self::FixedHttpProxy { .. })
     }

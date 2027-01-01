@@ -882,10 +882,26 @@ pub(super) async fn relay_permit(state: &HttpState) -> OwnedSemaphorePermit {
 /// The answer of a relay that is cut off from most others.  When that began a
 /// moment ago, a caller with a verified token can wait without holding a
 /// relay-wide permit. Its body stays unread.
-pub(super) async fn still_unready(state: &HttpState, began: Instant) -> Option<Response> {
+pub(super) async fn still_unready(
+    state: &HttpState,
+    began: Instant,
+    discovery: Duration,
+) -> Option<Response> {
     let refused = cluster_unready_response(state)?;
-    let place = state.peer.as_ref()?.waiting_place_for_a_way();
-    let deadline = began + MAX_MOVE_WAIT;
+    let peer = state.peer.as_ref()?;
+    let place = peer.waiting_place_for_a_way();
+    // A new pool may take longer to accept authenticated connections
+    // than one moving exit. Leave normal loss and retry limits alone.
+    let budget = if !discovery.is_zero()
+        && peer
+            .peer_readiness()
+            .is_some_and(|routes| routes.has_joining_routes())
+    {
+        discovery.min(state.limits.operation_timeout)
+    } else {
+        MAX_MOVE_WAIT
+    };
+    let deadline = began + budget;
     let ready =
         place.is_some() && before_dispatch(Some(deadline), ready_again(state)).await == Some(true);
     (!ready).then_some(refused)

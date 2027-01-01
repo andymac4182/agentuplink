@@ -189,6 +189,9 @@ impl EmbeddedHttpMount {
     /// during a handoff. Off by default. Only the initial read-only selection
     /// may wait, before OPEN or any request body bytes. This never retries a
     /// dispatch. A cluster uses its bounded pool of peer-route waiting places.
+    /// With rolling updates, the same interval includes waiting for the
+    /// first authenticated probes of peers joining a serving relay. This
+    /// never extends the retry window after an OPEN or an ordinary outage.
     /// The relay's operation deadline may shorten this interval. The caller,
     /// grant and route are checked again after waiting.
     ///

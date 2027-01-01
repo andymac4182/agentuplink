@@ -1021,3 +1021,44 @@ async fn a_call_moves_only_to_where_it_may_go_now() {
         group.ingress.relays.shutdown().await;
     }
 }
+
+/// A new pool can need longer than movement of one exit. The host already
+/// opted this group into a longer, bounded search for its first usable route.
+#[cfg(feature = "rolling-update")]
+#[tokio::test]
+async fn a_fixed_group_waits_for_a_joining_pool_before_its_first_open() {
+    let ways = Ways::new(true).await;
+    ways.back().await;
+    let ingress = ProxyIngress::with_ways("peer-group-join", &ways.readiness).await;
+    let group = Uuid::new_v4();
+    let mut active = ingress.second_exit(Uuid::new_v4(), group).await;
+    let new = ["joining-a", "joining-b", "joining-c"].map(|node| {
+        PeerRouteTarget::for_test(node, "127.0.0.1:2", "localhost", vec!["b".repeat(64)])
+    });
+    let routes = [ways.owner.clone(), ways.other.clone()]
+        .into_iter()
+        .chain(new.clone());
+    ways.readiness
+        .replace_required_routes(routes)
+        .await
+        .expect("routes");
+    assert!(!ways.readiness.is_ready());
+    let call = mounted_post(&ingress, group, Duration::from_secs(10));
+    let default = mounted_post(&ingress, group, Duration::ZERO);
+    assert!(
+        active
+            .open_within(Duration::from_millis(2500))
+            .await
+            .is_none()
+    );
+    assert_refused(&default.await.expect("reply"), 503, "CLUSTER_UNREADY", "");
+    assert!(
+        !call.is_finished(),
+        "configured discovery time still remains"
+    );
+    ways.found(&new[0], PeerProbeState::Reachable).await;
+    ways.found(&new[1], PeerProbeState::Reachable).await;
+    assert!(ways.readiness.is_ready());
+    arrive_once(&mut active, vec![call]).await;
+    ingress.relays.shutdown().await;
+}

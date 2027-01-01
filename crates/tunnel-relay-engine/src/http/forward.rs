@@ -889,8 +889,15 @@ async fn forward_once(
                 );
             }
         }
+        // Only initial selection may spend the host's discovery allowance.
+        // An expired offer never earns a new discovery window.
+        let discovery = if first_wait.is_none() {
+            target.owner_discovery()
+        } else {
+            Duration::ZERO
+        };
         let began = *first_wait.get_or_insert_with(tokio::time::Instant::now);
-        if let Some(response) = open_retry::still_unready(&state, began).await {
+        if let Some(response) = open_retry::still_unready(&state, began, discovery).await {
             return response;
         }
     }
@@ -1063,7 +1070,9 @@ async fn forward_known_call(
     // The time to choose begins with the read of the caller, also when that
     // read brings no group. An exit from a kept list is chosen before it.
     let (mut prefetched, mut chosen) = (None, None);
-    let selection_started = tokio::time::Instant::now();
+    // Discovering a route to the cluster and then an owner within it
+    // share the same deadline, even across an expired offer.
+    let selection_started = first_wait.unwrap_or_else(tokio::time::Instant::now);
     let mut read_start = crate::routing::AuthorityReadStart::here();
     let verified_caller = caller.clone();
     let authentication = match (&proxy, pinned_target) {
@@ -1157,10 +1166,7 @@ async fn forward_known_call(
     let mut wait: Option<ExitWait> = None;
     let mut discovered = false;
     let fixed_mount = matches!(&target, PublicForwardTarget::FixedHttpProxy { .. });
-    let owner_discovery = match &target {
-        PublicForwardTarget::FixedHttpProxy { mount, .. } => mount.owner_discovery,
-        _ => Duration::ZERO,
-    };
+    let owner_discovery = target.owner_discovery();
     let (device_id, service, proxy_path, group, ask) = match target {
         PublicForwardTarget::ServicePath { device, service } => {
             let Ok(id) = parse_uuid(&device) else {

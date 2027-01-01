@@ -1927,6 +1927,17 @@ impl PeerReadiness {
         self.recovering(true)
     }
 
+    /// Whether a previously ready route table is awaiting first proof
+    /// from a recently added peer. This is a scheduling hint only. It
+    /// never authorizes a route, nor does it make a relay ready.
+    pub fn has_joining_routes(&self) -> bool {
+        let Some((PeerListenerState::Bound, table)) = self.admission_sample() else {
+            return false;
+        };
+        let now = Instant::now();
+        table.routes.values().any(|route| route.joining_at(now))
+    }
+
     fn recovering(&self, include_joins: bool) -> bool {
         let Some((PeerListenerState::Bound, table)) = self.admission_sample() else {
             return false;
