@@ -5760,4 +5760,43 @@ fingerprint window keep their existing behavior.
 
 The local exact candidate `7f957308d` applies the patch to published
 `153c96ff1`. Formatting, strict protocol crate Clippy and all 263
-protocol tests passed. A matched Mac release comparison is pending.
+protocol tests passed.
+
+The [matched release comparison](evidence/mesh/lazy-sequence-reorder/paired.csv)
+used the physical arm64 Mac, one worker per server, default TLS and
+the same pinned MCP fixture. Four alternating pairs per workload
+verified 393,216 exchanges. The [host record](evidence/mesh/lazy-sequence-reorder/host.txt)
+pins both builds and the process counter preflight.
+
+| Workload | Instructions/exchange | Switches/exchange | Open heap KiB | Touched stack KiB | Exchanges/s | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 × 16 KiB | 643,191 → 643,126 | 0.738 → 0.769 | 2,006.7 → 2,002.6 | 240 → 240 | 16,629 → 17,382 | 1.902 → 1.749 |
+| 64 × 1 KiB | 178,483 → 178,855 | 0.952 → 0.959 | 2,515.4 → 2,510.4 | 240 → 240 | 28,553 → 28,937 | 2.147 → 2.065 |
+
+Median open heap fell 4.1 and 5.0 KiB, with seven of eight pairs
+lower. Both median p99s fell. Median switches increased at both
+workloads, and touched stack remained 240 KiB in every arm.
+The patch stays experimental.
+
+The original stock arm in the final 64-stream pair reported 1,384
+queued bytes at the strict post-run settled check, with zero replay
+bytes and the expected two device sockets. The
+[original attempt](evidence/mesh/lazy-sequence-reorder/initial-incomplete.csv)
+contains 15 complete arms. Both arms of the incomplete pair were
+excluded, and the
+[balanced retry](evidence/mesh/lazy-sequence-reorder/retry.csv)
+repeated candidate then stock with identical binaries and checks.
+The comparison uses the complete pairs from the first attempt and
+the two arms from the retry.
+
+Apply the patch to a detached `153c96ff1` checkout and build both
+release binaries through MBX. Use the same fixture executable for
+both binary directories. The [comparison output](evidence/mesh/lazy-sequence-reorder/comparison.txt)
+is reproduced from the published CSV by the existing checker.
+
+```sh
+mbx reserve --cpus 2 -- python3 -IB scripts/auth_resource_pair.py \
+  PINNED_CONTROL PATCHED_RELEASE --pairs 4 > paired.csv
+python3 -IB scripts/compare_auth_resources.py paired.csv base candidate \
+  --pairs 4 --workers 1 --case 32 16384 512 --case 64 1024 512
+```
