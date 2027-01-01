@@ -4817,6 +4817,56 @@ python3 -IB docs/experiments/auth-resource-heap-screen.py \
   scripts/auth_resource_profile.py PINNED_CONTROL PINNED_CANDIDATE
 ```
 
+#### Matched scratch-pool performance comparison
+
+The first standard-runner attempt stopped at arm 11 after the
+published 32 × 16 KiB control still held 461 queued bytes at the
+450 ms warm-up check. Replay was zero. The follow-up
+[status diagnostic](auth-warmup-queue-drain.json) reproduced that
+failure and observed zero queued bytes 21.93 ms later.
+
+The [fresh comparison](compact-tls-scratch-pool-samples.csv) used the
+same release binaries as the heap screen and a separate
+[bounded readiness variant](experiments/auth-resource-bounded-warmup.patch)
+of the profiler in both arms. After the existing 450 ms wait, it
+allows one 50 ms recheck if the first observation has the exact
+expected topology, zero replay and positive queue bytes. The
+rescrape must show zero queue and replay before any counters or
+timing start. Post-run assertions use the original checks. All
+18 resource-harness tests passed. The [per-arm receipt](compact-tls-scratch-pool-rechecks.jsonl)
+shows zero rechecks in both arms. The settled snapshots and timed
+windows in this comparison therefore used the same assertions and
+waits as the standard runner. The original failed attempt stays
+separate from these results.
+
+There were four alternating pairs at each workload, one worker per
+server and 393,216 verified exchanges. The [host and binary record](compact-tls-scratch-pool-host.txt)
+pins the counter preflight and the physical arm64 run from 06:43:11
+to 06:46:57 UTC. Both arms used the same pinned exit and fixture.
+
+| Workload | Instructions/exchange | Switches/exchange | Open heap KiB | Touched stack KiB | Exchanges/s | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 × 16 KiB | 643,660 → 644,028 | 0.753 → 0.760 | 2,162.1 → 2,075.9 | 240 → 240 | 17,391 → 17,495 | 1.946 → 2.034 |
+| 64 × 1 KiB | 179,598 → 180,255 | 0.948 → 0.958 | 2,615.1 → 2,494.8 | 240 → 240 | 28,814 → 28,796 | 2.214 → 2.142 |
+
+Open heap fell in all eight pairs. Instructions and switches each
+rose in six pairs. The 16 KiB p99 also rose. The scratch-pool change
+remains experimental. This comparison uses the current release as
+its control. The most recent direct comparison against clean
+`1b1c6975b` still passes zero of eight fivefold criteria.
+
+Apply the exact scratch-pool and readiness patches on a detached
+`2e0aef37d` worktree. Build the relay through MBX, pair it with the
+pinned exit and fixture, then run the two workload sizes in a
+two-CPU reservation.
+
+```sh
+mbx reserve --cpus 2 -- python3 -IB scripts/auth_resource_pair.py \
+  PINNED_CONTROL SCRATCH_POOL_CANDIDATE --pairs 4 > scratch-pair.csv
+python3 -IB scripts/compare_auth_resources.py scratch-pair.csv base candidate \
+  --pairs 4 --workers 1 --case 32 16384 512 --case 64 1024 512
+```
+
 ### Running CPU stacks by runtime path
 
 The [inclusive groups](auth-running-stack-groups.jsonl) reuse the

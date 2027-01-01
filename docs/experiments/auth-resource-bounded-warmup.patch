@@ -1,0 +1,96 @@
+diff --git a/scripts/auth_resource_profile.py b/scripts/auth_resource_profile.py
+index 1d6823b7b..c2a5ac9f5 100644
+--- a/scripts/auth_resource_profile.py
++++ b/scripts/auth_resource_profile.py
+@@ -68,12 +68,27 @@ def memory(process, *, per_thread=False):
+     return entry
+
+
+-def settled(stack, streams):
++def settled(stack, streams, *, retry_transient_queue=False):
+     metrics = echo.soak.scrape_metrics(stack.metrics_port)
+     keys = ("streams", "device_sessions", "device_sockets", "queue_bytes", "replay_bytes")
+     actual = {k: metrics["tunnel_relay_" + k] for k in keys}
+-    if tuple(actual.values()) != (streams, 1, 2, 0, 0):
+-        raise RuntimeError(f"expected {streams} settled streams, observed {actual}")
++    topology = (streams, 1, 2)
++    observed = tuple(actual.values())
++    if observed == (*topology, 0, 0):
++        return True
++    if (retry_transient_queue and observed[:3] == topology
++            and actual["queue_bytes"] > 0 and actual["replay_bytes"] == 0):
++        print(json.dumps({"streams": streams, "warmup_queue_retry_bytes": actual["queue_bytes"]}),
++              file=sys.stderr)
++        return False
++    raise RuntimeError(f"expected {streams} settled streams, observed {actual}")
++
++
++async def settled_after_warmup(stack, streams):
++    await asyncio.sleep(.45)
++    if not settled(stack, streams, retry_transient_queue=True):
++        await asyncio.sleep(.05)
++        settled(stack, streams)
+
+
+ def libproc():
+@@ -140,8 +155,7 @@ async def run(stack, args, *, measure_counters=True):
+
+         for seq in range(8):
+             await batch(seq)
+-        await asyncio.sleep(.45)
+-        settled(stack, args.streams)
++        await settled_after_warmup(stack, args.streams)
+         samples = []
+         checked = 0
+         if measure_counters:
+diff --git a/scripts/test_auth_resource_profile.py b/scripts/test_auth_resource_profile.py
+index 5100731d0..734a7fcad 100644
+--- a/scripts/test_auth_resource_profile.py
++++ b/scripts/test_auth_resource_profile.py
+@@ -4,6 +4,8 @@ import asyncio
+ import contextlib
+ import ctypes
+ import importlib.util
++import io
++import json
+ from pathlib import Path
+ import unittest
+ from unittest.mock import AsyncMock, Mock, patch
+@@ -129,6 +131,37 @@ Stack          9  6  4  2  0  0  0  4
+         with self.assertRaises(RuntimeError):
+             profile.delta(after, before)
+
++    def test_warmup_rechecks_only_a_transient_queue(self):
++        ready = dict(streams=32, device_sessions=1, device_sockets=2, queue_bytes=0, replay_bytes=0)
++        queued = {**ready, "queue_bytes": 461}
++        cases = (
++            ("ready", [ready], False, False),
++            ("drained", [queued, ready], True, False),
++            ("persistent", [queued, queued], True, True),
++            ("replay present", [{**queued, "replay_bytes": 1}], False, True),
++            ("wrong socket count", [{**queued, "device_sockets": 3}], False, True),
++        )
++        for name, samples, retries, fails in cases:
++            with self.subTest(name=name):
++                gauges = [{"tunnel_relay_" + k: v for k, v in sample.items()} for sample in samples]
++                error_log = io.StringIO()
++                with (patch.object(profile.echo.soak, "scrape_metrics", side_effect=gauges) as scrape,
++                      patch.object(asyncio, "sleep", AsyncMock()) as sleep,
++                      contextlib.redirect_stderr(error_log)):
++                    if fails:
++                        with self.assertRaisesRegex(RuntimeError, "expected 32 settled streams"):
++                            asyncio.run(profile.settled_after_warmup(Mock(), 32))
++                    else:
++                        asyncio.run(profile.settled_after_warmup(Mock(), 32))
++                self.assertEqual(scrape.call_count, len(samples))
++                self.assertEqual([c.args[0] for c in sleep.await_args_list],
++                                 [.45, .05] if retries else [.45])
++                if retries:
++                    self.assertEqual(json.loads(error_log.getvalue()),
++                                     {"streams": 32, "warmup_queue_retry_bytes": 461})
++                else:
++                    self.assertEqual(error_log.getvalue(), "")
++
+     def test_reject_unsettled_work(self):
+         metrics = dict(streams=8, device_sessions=1, device_sockets=2, queue_bytes=0, replay_bytes=0)
+         gauges = {"tunnel_relay_" + k: v for k, v in metrics.items()}
