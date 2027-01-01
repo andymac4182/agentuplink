@@ -1026,6 +1026,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
                 break;
             }
         }
+        // Keep promoted scratch while a pipeline can still use it. A drained
+        // driver can allocate the small input on the next ordinary read.
+        if self.input.len() > FIRST_INPUT
+            && self.owed.is_empty()
+            && self.waiting.is_empty()
+            && self.out.is_empty()
+        {
+            self.input = Box::default();
+        }
         self.keep_time(context)
     }
 
@@ -1653,6 +1662,50 @@ mod tests {
     use std::{sync::Barrier, task::Waker, thread};
 
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn promoted_input_is_released_after_the_pipeline_drains() {
+        use tokio::io::{AsyncWriteExt, duplex};
+
+        let (io, mut peer) = duplex(BUSY_INPUT);
+        let (shared, mut driver) = Driver::pair(io, SharedConfig::default());
+        let end = Instant::now() + Duration::from_millis(100);
+        let mut first = pin!(shared.run(Request::new("GET").arg("test"), end));
+        let mut next = pin!(shared.run(Request::new("PING"), end));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(first.as_mut().poll(&mut cx).is_pending());
+        assert!(next.as_mut().poll(&mut cx).is_pending());
+        assert!(Pin::new(&mut driver).poll(&mut cx).is_pending());
+        assert_eq!(driver.owed.len(), 2);
+        assert_eq!(driver.input.len(), FIRST_INPUT);
+
+        let payload = vec![b'x'; 2 * FIRST_INPUT];
+        let mut response = format!("${}\r\n", payload.len()).into_bytes();
+        response.extend_from_slice(&payload);
+        response.extend_from_slice(b"\r\n");
+        peer.write_all(&response[..FIRST_INPUT]).await.unwrap();
+        assert!(Pin::new(&mut driver).poll(&mut cx).is_pending());
+        assert!(first.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(driver.input.len(), BUSY_INPUT);
+
+        peer.write_all(&response[FIRST_INPUT..]).await.unwrap();
+        assert!(Pin::new(&mut driver).poll(&mut cx).is_pending());
+        let Poll::Ready(Ok(first)) = first.poll(&mut cx) else {
+            panic!("fragmented reply still pending");
+        };
+        assert!(matches!(first.value(), Value::Bulk(bytes) if bytes == payload));
+        assert_eq!(driver.owed.len(), 1);
+        assert_eq!(driver.input.len(), BUSY_INPUT);
+
+        peer.write_all(b"+PONG\r\n").await.unwrap();
+        assert!(Pin::new(&mut driver).poll(&mut cx).is_pending());
+        let Poll::Ready(Ok(next)) = next.poll(&mut cx) else {
+            panic!("second reply still pending");
+        };
+        assert!(matches!(next.value(), Value::Status(b"PONG")));
+        assert!(driver.owed.is_empty());
+        assert!(driver.input.is_empty());
+    }
 
     #[tokio::test(start_paused = true)]
     async fn in_place_budget_is_for_one_request_even_with_a_neighbour() {
