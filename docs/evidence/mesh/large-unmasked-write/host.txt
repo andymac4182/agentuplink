@@ -1,0 +1,21 @@
+Fri Jan  1 16:45:29 UTC 2027
+fb2fc37fbfa0dfc06ee04a564ad1cbd61d3a9b5d
+b7d67272bb03f0fb4313b5c95041f191766d1a11
+arm64
+27.0
+ 2:45  up 58 days, 11:37, 1 user, load averages: 1.73 1.97 2.25
+OpenSSL 3.6.4 25 Aug 2026 (Library: OpenSSL 3.6.4 25 Aug 2026)
+Redis server v=8.10.3 sha=00000000:1 malloc=libc bits=64 build=8322dd68b29d6d09
+{"instructions": 228013515, "mach_calls": 0, "switches": 1, "threads": 1, "unix_calls": 2}
+Fri Jan  1 16:49:16 UTC 2027
+ 2:49  up 58 days, 11:41, 1 user, load averages: 1.93 2.00 2.20
+
+Control SHA-256
+677b39da710acbf53e55da0b1c6e2cca74aa448a4e6c0f1cf041b07162ed03dd  tunnel-exit-node
+fd4c3ee2704121ccb900972907389f2bf13e5680bec2f71733308e5a6421d81e  tunnel-mcp-fixture
+2164dd2c5e7d6fdec21225a81d8e4aaa81a8ba787cf866d8ba61314956976328  tunnel-relay
+
+Candidate SHA-256
+677b39da710acbf53e55da0b1c6e2cca74aa448a4e6c0f1cf041b07162ed03dd  tunnel-exit-node
+fd4c3ee2704121ccb900972907389f2bf13e5680bec2f71733308e5a6421d81e  tunnel-mcp-fixture
+10144f305076ad3a4379f8914aa8da87bc01db4dce3b9ca74c77d03e8d842145  tunnel-relay

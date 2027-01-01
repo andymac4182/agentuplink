@@ -5942,3 +5942,48 @@ Apply the patch to detached `fb2fc37fb` and build
 through MBX. Run the [paired driver](experiments/compare-segmented-tls-write.py)
 via `mbx reserve --cpus 2 -- python3 -IB` with the repository path and
 the pinned example binary.
+
+### Large unmasked WebSocket writes on the live relay
+
+The experiment writes a large unmasked WebSocket frame as a header
+slice and a borrowed payload slice when the async transport supports
+vectored writes. The WebSocket codec checks its existing hard limit
+first and uses the new path only with an empty output buffer, a payload
+of at least 16 KiB and a frame above the configured batching threshold.
+After a partial write or `WouldBlock`, it retains the exact unsent
+suffix in the existing bounded buffer. The local candidate
+`b7d67272` passed all 59 Tungstenite library tests, both Tokio
+adapter tests, workspace formatting and strict Clippy for both vendor
+crates.
+
+The [matched release comparison](evidence/mesh/large-unmasked-write/paired.csv)
+uses the ordinary `fb2fc37fb` release as control and changes
+only the relay executable in the candidate arm. The exit and MCP
+fixture are identical across the 16 arms. Four alternating pairs per
+workload verified 393,216 exchanges on the physical arm64 Mac with
+one worker per server, default TLS and the original queue assertions.
+The [host record](evidence/mesh/large-unmasked-write/host.txt) pins
+the exact executables and includes the positive counter preflight.
+
+| Workload | Instructions/exchange | Switches/exchange | Open heap KiB | Touched stack KiB | Exchanges/s | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 × 16 KiB | 641,817 → 637,191 | 0.722 → 0.729 | 1,992.3 → 1,996.5 | 240 → 240 | 17,464 → 17,439 | 1.847 → 1.921 |
+| 64 × 1 KiB | 177,344 → 177,980 | 0.941 → 0.950 | 2,507.9 → 2,514.8 | 240 → 240 | 29,057 → 28,995 | 2.090 → 2.077 |
+
+The [checker output](evidence/mesh/large-unmasked-write/comparison.txt)
+shows 0.72% fewer median instructions at 16 KiB, with all four pairs
+lower. Small-message instructions rose in all four pairs. Both median
+switch rates and open-heap totals rose. The candidate stays
+experimental.
+
+To reproduce the source, start from detached `fb2fc37fb`. Verify the
+published `tokio-tungstenite` 0.29.0 registry archive against
+SHA-256 `8f72a05e828585856dacd553fba484c242c46e391fb0e58917c942ee9202915c`.
+Extract its `.cargo_vcs_info.json`, `Cargo.toml`, `LICENSE`, and
+`src/` under `vendor/tokio-tungstenite`. Apply the
+[Tokio adapter delta](experiments/tokio-tungstenite-0.29-vectored.patch)
+and [codec and workspace delta](experiments/large-unmasked-codec.patch)
+from the worktree root. Build the relay and exit together through
+MBX with `cargo build --locked --offline --release -p tunnel-relay -p tunnel-exit-node`.
+Pair the rebuilt relay with the pinned stock exit and MCP fixture, then
+run the existing four-pair authenticated profiler.

@@ -1,0 +1,524 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 45fa8ef6c..05fc3b0f3 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -3851,8 +3851,6 @@ dependencies = [
+ [[package]]
+ name = "tokio-tungstenite"
+ version = "0.29.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "8f72a05e828585856dacd553fba484c242c46e391fb0e58917c942ee9202915c"
+ dependencies = [
+  "futures-util",
+  "log",
+diff --git a/Cargo.toml b/Cargo.toml
+index 741bac660..92bce5130 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -5,6 +5,7 @@ exclude = [
+     "vendor/quinn-proto",
+     "vendor/h3",
+     "vendor/rustls",
++    "vendor/tokio-tungstenite",
+ ]
+ members = [
+     "crates/mesh-cache",
+@@ -210,6 +211,8 @@ h3-quinn = { path = "vendor/h3-quinn" }
+ quinn-proto = { path = "vendor/quinn-proto" }
+ # Start post-handshake TLS receive buffers compact and grow on demand.
+ rustls = { path = "vendor/rustls" }
++# Forward vectored WebSocket writes when Tokio AsyncWrite advertises support.
++tokio-tungstenite = { path = "vendor/tokio-tungstenite" }
+ # Our patch: a WebSocket on which nothing moves keeps no buffers.
+ tungstenite = { path = "vendor/tungstenite" }
+
+diff --git a/vendor/tungstenite/src/protocol/frame/mod.rs b/vendor/tungstenite/src/protocol/frame/mod.rs
+index 783513d67..e3e09e4cc 100644
+--- a/vendor/tungstenite/src/protocol/frame/mod.rs
++++ b/vendor/tungstenite/src/protocol/frame/mod.rs
+@@ -19,7 +19,7 @@ use crate::{
+ };
+ use bytes::BytesMut;
+ use log::*;
+-use std::io::{Cursor, Error as IoError, ErrorKind as IoErrorKind, Read, Write};
++use std::io::{Cursor, Error as IoError, ErrorKind as IoErrorKind, IoSlice, Read, Write};
+
+ /// Read buffer size used for `FrameSocket`.
+ const READ_BUF_LEN: usize = 128 * 1024;
+@@ -109,6 +109,8 @@ where
+ /// Bytes of `out_buffer` that a quiet connection may keep.
+ /// An idle relay holds thousands of sockets, so an empty write buffer is freed.
+ const KEPT_OUT_BUFFER: usize = 0;
++/// Avoid constructing a contiguous copy for large immutable server payloads.
++const VECTORED_PAYLOAD_MIN: usize = 16 * 1024;
+
+ std::thread_local! {
+     /// Shared by first reads and small immediate writes. Only reads grow it,
+@@ -359,6 +361,18 @@ impl FrameCodec {
+     ///
+     /// May write to the stream, will **not** flush.
+     pub(super) fn buffer_frame<Stream>(&mut self, stream: &mut Stream, frame: Frame) -> Result<()>
++    where
++        Stream: Write,
++    {
++        self.buffer_frame_with_vectored(stream, frame, false)
++    }
++
++    pub(super) fn buffer_frame_with_vectored<Stream>(
++        &mut self,
++        stream: &mut Stream,
++        frame: Frame,
++        use_vectored: bool,
++    ) -> Result<()>
+     where
+         Stream: Write,
+     {
+@@ -368,9 +382,21 @@ impl FrameCodec {
+
+         trace!("writing frame {frame}");
+
+-        // The server can finish an immediate send in one call without
+-        // keeping a per-connection write buffer. Never bypass a queued prefix.
++        // Large unmasked payloads can remain borrowed while the stream writes
++        // the header and payload as separate slices. Never bypass a queued
++        // prefix, and keep the configured hard bound checked above.
+         let size = frame.len();
++        if use_vectored
++            && self.out_buffer.is_empty()
++            && size > self.out_buffer_write_len
++            && frame.header().mask.is_none()
++            && frame.payload().len() >= VECTORED_PAYLOAD_MIN
++        {
++            return self.write_immediate_vectored(stream, frame);
++        }
++
++        // The server can finish a smaller immediate send in one call without
++        // keeping a per-connection write buffer. Never bypass a queued prefix.
+         if self.out_buffer.is_empty()
+             && size > self.out_buffer_write_len
+             && frame.header().mask.is_none()
+@@ -398,6 +424,47 @@ impl FrameCodec {
+         }
+     }
+
++    fn write_immediate_vectored(&mut self, stream: &mut impl Write, frame: Frame) -> Result<()> {
++        let mut header = [0; FrameHeader::MAX_SIZE];
++        let mut target = &mut header[..];
++        frame.header().format(frame.payload().len() as u64, &mut target)?;
++        let header_len = FrameHeader::MAX_SIZE - target.len();
++        let mut header_remaining = &header[..header_len];
++        let mut payload_remaining = frame.payload();
++
++        let result = loop {
++            let slices = [
++                IoSlice::new(header_remaining),
++                IoSlice::new(payload_remaining),
++            ];
++            match stream.write_vectored(&slices) {
++                Ok(0) => {
++                    break Err(IoError::new(
++                        IoErrorKind::ConnectionReset,
++                        "Connection reset while sending",
++                    )
++                    .into());
++                }
++                Ok(written) => {
++                    debug_assert!(written <= header_remaining.len() + payload_remaining.len());
++                    let header_written = written.min(header_remaining.len());
++                    let payload_written = written.saturating_sub(header_written);
++                    header_remaining = &header_remaining[header_written..];
++                    payload_remaining = &payload_remaining[payload_written..];
++                }
++                Err(error) => break Err(error.into()),
++            }
++            if header_remaining.is_empty() && payload_remaining.is_empty() {
++                break Ok(());
++            }
++        };
++
++        // A failed or short write leaves precisely the unsent suffix queued.
++        self.out_buffer.extend_from_slice(header_remaining);
++        self.out_buffer.extend_from_slice(payload_remaining);
++        result
++    }
++
+     fn write_immediate(
+         &mut self,
+         stream: &mut impl Write,
+@@ -570,6 +637,249 @@ mod tests {
+         }
+     }
+
++    #[test]
++    fn vectored_large_write_borrows_payload_and_retains_exact_suffix() {
++        use std::io::{self, ErrorKind, IoSlice, Write};
++
++        struct Short {
++            written: Vec<u8>,
++            limit: usize,
++            payload_ptr: Option<*const u8>,
++            vectored_calls: usize,
++        }
++        impl Write for Short {
++            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
++                let remaining = self.limit.saturating_sub(self.written.len());
++                if remaining == 0 {
++                    return Err(ErrorKind::WouldBlock.into());
++                }
++                let n = buf.len().min(7).min(remaining);
++                self.written.extend_from_slice(&buf[..n]);
++                Ok(n)
++            }
++
++            fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
++                if self.vectored_calls == 0 {
++                    self.payload_ptr = bufs.get(1).map(|payload| payload.as_ptr());
++                }
++                self.vectored_calls += 1;
++                let remaining = self.limit.saturating_sub(self.written.len());
++                if remaining == 0 {
++                    return Err(ErrorKind::WouldBlock.into());
++                }
++                let mut budget = 1024.min(remaining);
++                let mut written = 0;
++                for buf in bufs {
++                    let n = buf.len().min(budget);
++                    self.written.extend_from_slice(&buf[..n]);
++                    written += n;
++                    budget -= n;
++                    if budget == 0 {
++                        break;
++                    }
++                }
++                Ok(written)
++            }
++
++            fn flush(&mut self) -> io::Result<()> {
++                Ok(())
++            }
++        }
++
++        let payload = bytes::Bytes::from(vec![0x5a; 16 * 1024]);
++        let frame = Frame::message(
++            payload.clone(),
++            super::coding::OpCode::Data(super::coding::Data::Binary),
++            true,
++        );
++        let payload_ptr = payload.as_ptr();
++        let mut expected = Vec::new();
++        frame.clone().format(&mut expected).unwrap();
++
++        let mut stream = Short {
++            written: Vec::new(),
++            limit: expected.len() - 3,
++            payload_ptr: None,
++            vectored_calls: 0,
++        };
++        let mut codec = FrameCodec::new(2048);
++        codec.set_out_buffer_write_len(0);
++        assert!(matches!(
++            codec.buffer_frame_with_vectored(&mut stream, frame, true),
++            Err(Error::Io(error)) if error.kind() == ErrorKind::WouldBlock
++        ));
++        assert_eq!(stream.payload_ptr, Some(payload_ptr));
++        assert!(stream.vectored_calls > 1);
++        assert_eq!(stream.written, expected[..expected.len() - 3]);
++        assert_eq!(codec.out_buffer, expected[expected.len() - 3..]);
++
++        stream.limit = usize::MAX;
++        codec.write_out_buffer(&mut stream).unwrap();
++        assert_eq!(stream.written, expected);
++        assert!(codec.out_buffer.is_empty());
++    }
++
++    #[test]
++    fn generic_large_write_defaults_to_contiguous_scalar_path() {
++        use std::io::{self, IoSlice, Write};
++
++        struct Scalar {
++            written: Vec<u8>,
++            write_calls: usize,
++            vectored_calls: usize,
++            largest_write: usize,
++        }
++        impl Write for Scalar {
++            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
++                self.write_calls += 1;
++                self.largest_write = self.largest_write.max(buf.len());
++                self.written.extend_from_slice(buf);
++                Ok(buf.len())
++            }
++
++            fn write_vectored(&mut self, _bufs: &[IoSlice<'_>]) -> io::Result<usize> {
++                self.vectored_calls += 1;
++                Err(io::ErrorKind::Other.into())
++            }
++
++            fn flush(&mut self) -> io::Result<()> {
++                Ok(())
++            }
++        }
++
++        let frame = Frame::message(
++            vec![0x5a; 16 * 1024],
++            super::coding::OpCode::Data(super::coding::Data::Binary),
++            true,
++        );
++        let mut expected = Vec::new();
++        frame.clone().format(&mut expected).unwrap();
++        let mut stream = Scalar {
++            written: Vec::new(),
++            write_calls: 0,
++            vectored_calls: 0,
++            largest_write: 0,
++        };
++        let mut codec = FrameCodec::new(128 * 1024);
++        codec.set_out_buffer_write_len(0);
++        super::FRAME_SCRATCH.set(vec![0; 128 * 1024]);
++        codec.buffer_frame(&mut stream, frame).unwrap();
++        assert_eq!(stream.written, expected);
++        assert_eq!(stream.write_calls, 1);
++        assert_eq!(stream.largest_write, expected.len());
++        assert_eq!(stream.vectored_calls, 0);
++    }
++
++    #[test]
++    fn masked_large_frame_keeps_masked_wire_bytes_and_scalar_path() {
++        use std::io::{self, IoSlice, Write};
++
++        struct Scalar {
++            written: Vec<u8>,
++            vectored_calls: usize,
++        }
++        impl Write for Scalar {
++            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
++                self.written.extend_from_slice(buf);
++                Ok(buf.len())
++            }
++
++            fn write_vectored(&mut self, _bufs: &[IoSlice<'_>]) -> io::Result<usize> {
++                self.vectored_calls += 1;
++                Err(io::ErrorKind::Other.into())
++            }
++
++            fn flush(&mut self) -> io::Result<()> {
++                Ok(())
++            }
++        }
++
++        let mut frame = Frame::message(
++            vec![0x5a; 16 * 1024],
++            super::coding::OpCode::Data(super::coding::Data::Binary),
++            true,
++        );
++        frame.header_mut().mask = Some([1, 2, 3, 4]);
++        let mut expected = Vec::new();
++        frame.clone().format(&mut expected).unwrap();
++
++        let mut stream = Scalar {
++            written: Vec::new(),
++            vectored_calls: 0,
++        };
++        let mut codec = FrameCodec::new(2048);
++        codec.set_out_buffer_write_len(0);
++        codec.buffer_frame(&mut stream, frame).unwrap();
++        assert_eq!(stream.written, expected);
++        assert_eq!(stream.vectored_calls, 0);
++    }
++
++    #[test]
++    fn vectored_large_write_keeps_queued_prefix_and_hard_limit() {
++        use std::io::{self, ErrorKind, IoSlice, Write};
++
++        struct Blocked {
++            written: Vec<u8>,
++            vectored_calls: usize,
++        }
++        impl Write for Blocked {
++            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
++                Err(ErrorKind::WouldBlock.into())
++            }
++
++            fn write_vectored(&mut self, _bufs: &[IoSlice<'_>]) -> io::Result<usize> {
++                self.vectored_calls += 1;
++                Err(ErrorKind::WouldBlock.into())
++            }
++
++            fn flush(&mut self) -> io::Result<()> {
++                Ok(())
++            }
++        }
++
++        let make_large = || {
++            Frame::message(
++                vec![0x5a; 16 * 1024],
++                super::coding::OpCode::Data(super::coding::Data::Binary),
++                true,
++            )
++        };
++        let mut prefix_wire = Vec::new();
++        Frame::ping(vec![7]).format(&mut prefix_wire).unwrap();
++        let mut large_wire = Vec::new();
++        make_large().format(&mut large_wire).unwrap();
++
++        let mut stream = Blocked {
++            written: Vec::new(),
++            vectored_calls: 0,
++        };
++        let mut limited = FrameCodec::new(2048);
++        limited.set_out_buffer_write_len(16 * 1024);
++        limited.set_max_out_buffer_len(prefix_wire.len() + large_wire.len() - 1);
++        limited.buffer_frame(&mut stream, Frame::ping(vec![7])).unwrap();
++        assert!(matches!(
++            limited.buffer_frame_with_vectored(&mut stream, make_large(), true),
++            Err(Error::WriteBufferFull(_))
++        ));
++        assert_eq!(limited.out_buffer, prefix_wire);
++        assert!(stream.written.is_empty());
++        assert_eq!(stream.vectored_calls, 0);
++
++        let mut coalesced = FrameCodec::new(2048);
++        coalesced.set_out_buffer_write_len(16 * 1024);
++        coalesced.set_max_out_buffer_len(prefix_wire.len() + large_wire.len());
++        coalesced.buffer_frame(&mut stream, Frame::ping(vec![7])).unwrap();
++        assert!(matches!(
++            coalesced.buffer_frame_with_vectored(&mut stream, make_large(), true),
++            Err(Error::Io(error)) if error.kind() == ErrorKind::WouldBlock
++        ));
++        let mut expected = prefix_wire;
++        expected.extend_from_slice(&large_wire);
++        assert_eq!(coalesced.out_buffer, expected);
++        assert!(stream.written.is_empty());
++        assert_eq!(stream.vectored_calls, 0);
++    }
++
+     #[test]
+     fn an_immediate_write_honors_a_buffered_prefix_and_the_hard_limit() {
+         let mut codec = FrameCodec::new(2048);
+diff --git a/vendor/tungstenite/src/protocol/mod.rs b/vendor/tungstenite/src/protocol/mod.rs
+index 54cc1e8a0..50461a83b 100644
+--- a/vendor/tungstenite/src/protocol/mod.rs
++++ b/vendor/tungstenite/src/protocol/mod.rs
+@@ -302,7 +302,14 @@ impl<Stream: Read + Write> WebSocket<Stream> {
+     ///   (consider these fatal except for WouldBlock).
+     /// - [`Error::Capacity`] if your message size is bigger than the configured max message size.
+     pub fn write(&mut self, message: Message) -> Result<()> {
+-        self.context.write(&mut self.socket, message)
++        self.write_with_vectored(message, false)
++    }
++
++    /// Write a message while explicitly opting into vectored output for large
++    /// unmasked frames. The transport must advertise efficient vectored writes.
++    #[doc(hidden)]
++    pub fn write_with_vectored(&mut self, message: Message, use_vectored: bool) -> Result<()> {
++        self.context.write_with_vectored(&mut self.socket, message, use_vectored)
+     }
+
+     /// Flush writes.
+@@ -495,6 +502,18 @@ impl WebSocketContext {
+     /// If the write buffer would exceed the configured [`WebSocketConfig::max_write_buffer_size`]
+     /// [`Err(WriteBufferFull(msg_frame))`](Error::WriteBufferFull) is returned.
+     pub fn write<Stream>(&mut self, stream: &mut Stream, message: Message) -> Result<()>
++    where
++        Stream: Read + Write,
++    {
++        self.write_with_vectored(stream, message, false)
++    }
++
++    fn write_with_vectored<Stream>(
++        &mut self,
++        stream: &mut Stream,
++        message: Message,
++        use_vectored: bool,
++    ) -> Result<()>
+     where
+         Stream: Read + Write,
+     {
+@@ -513,13 +532,13 @@ impl WebSocketContext {
+             Message::Pong(data) => {
+                 self.set_additional(Frame::pong(data));
+                 // Note: user pongs can be user flushed so no need to flush here
+-                return self._write(stream, None).map(|_| ());
++                return self._write(stream, None, use_vectored).map(|_| ());
+             }
+             Message::Close(code) => return self.close(stream, code),
+             Message::Frame(f) => f,
+         };
+
+-        let should_flush = self._write(stream, Some(frame))?;
++        let should_flush = self._write(stream, Some(frame), use_vectored)?;
+         if should_flush {
+             self.flush(stream)?;
+         }
+@@ -537,7 +556,7 @@ impl WebSocketContext {
+     {
+         loop {
+             let had_output = self.frame.has_unwritten_output();
+-            self._write(stream, None)?;
++            self._write(stream, None, false)?;
+             self.frame.write_out_buffer(stream)?;
+             stream.flush()?;
+             if self.additional_send.is_some() {
+@@ -568,12 +587,17 @@ impl WebSocketContext {
+     /// Does **not** flush.
+     ///
+     /// Returns true if the write contents indicate we should flush immediately.
+-    fn _write<Stream>(&mut self, stream: &mut Stream, data: Option<Frame>) -> Result<bool>
++    fn _write<Stream>(
++        &mut self,
++        stream: &mut Stream,
++        data: Option<Frame>,
++        use_vectored: bool,
++    ) -> Result<bool>
+     where
+         Stream: Read + Write,
+     {
+         if let Some(data) = data {
+-            self.buffer_frame(stream, data)?;
++            self.buffer_frame(stream, data, use_vectored)?;
+         }
+
+         // Upon receipt of a Ping frame, an endpoint MUST send a Pong frame in
+@@ -581,7 +605,7 @@ impl WebSocketContext {
+         // respond with Pong frame as soon as is practical. (RFC 6455)
+         let should_flush = if let Some(msg) = self.additional_send.take() {
+             trace!("Sending pong/close");
+-            match self.buffer_frame(stream, msg) {
++            match self.buffer_frame(stream, msg, use_vectored) {
+                 Err(Error::WriteBufferFull(msg)) => {
+                     // if an system message would exceed the buffer put it back in
+                     // `additional_send` for retry. Otherwise returning this error
+@@ -618,7 +642,7 @@ impl WebSocketContext {
+         if let WebSocketState::Active = self.state {
+             self.state = WebSocketState::ClosedByUs;
+             let frame = Frame::close(code);
+-            self._write(stream, Some(frame))?;
++            self._write(stream, Some(frame), false)?;
+         }
+         self.flush(stream)
+     }
+@@ -769,7 +793,12 @@ impl WebSocketContext {
+     }
+
+     /// Write a single frame into the write-buffer.
+-    fn buffer_frame<Stream>(&mut self, stream: &mut Stream, mut frame: Frame) -> Result<()>
++    fn buffer_frame<Stream>(
++        &mut self,
++        stream: &mut Stream,
++        mut frame: Frame,
++        use_vectored: bool,
++    ) -> Result<()>
+     where
+         Stream: Read + Write,
+     {
+@@ -783,7 +812,9 @@ impl WebSocketContext {
+         }
+
+         trace!("Sending frame: {frame:?}");
+-        self.frame.buffer_frame(stream, frame).check_connection_reset(self.state)
++        self.frame
++            .buffer_frame_with_vectored(stream, frame, use_vectored)
++            .check_connection_reset(self.state)
+     }
+
+     /// Replace `additional_send` if it is currently a `Pong` message.
