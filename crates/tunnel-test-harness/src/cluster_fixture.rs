@@ -1005,13 +1005,15 @@ mod tests {
         assert_eq!(endpoint.local_addr().expect("listener address"), reserved);
         endpoint.close(0_u32.into(), b"test done");
 
-        // Control: releasing first lets another socket take the port, and
-        // the listener then fails exactly as the hosted gate did.
+        // Control: model a competing owner winning the release-then-bind
+        // race. Transfer the reservation to it so that it must still own
+        // the address when Quinn binds. An unrelated process could take
+        // and release the port again between two independent bind calls.
         let released = fixture.nodes[1].addresses.udp;
-        fixture.nodes[1].release_ports();
-        // If this bind fails, something else already took the released port,
-        // which is the race itself; either way the port is now held.
-        let _thief = UdpSocket::bind(released).ok();
+        let thief = fixture.nodes[1]
+            .take_quic_socket()
+            .expect("transfer the reservation to the competing owner");
+        assert_eq!(thief.local_addr().expect("competing address"), released);
         let error = quinn::Endpoint::server(server_config(&fixture.nodes[1]), released)
             .expect_err("rebinding a taken port");
         assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse);

@@ -1161,3 +1161,5 @@ re-verification event times must match the row's `Completed at` timestamp.
 - 2027-01-01T10:48:39+10:00 — [M6-C243-INT](tasks.md) startup race mitigation. The test now holds the initial listener reservations until each process launch. A fresh local recovery drill passed. Hosted recheck required.
 
 - 2027-01-01T10:51:05+10:00 — EC-052, [M7](tasks.md). Repeated task yields could exhaust the GOAWAY test probes before socket progress. A two-millisecond pause after each cancelled probe retains the attempt cap, absolute deadline, typed refusal, resolver and single-effect assertions. Only the test changed.
+
+- 2027-01-01T11:02:51+10:00 — [M7-C118](tasks.md) fixture control. Hold the competing UDP socket through the attempted rebind so a transient port conflict cannot disappear before the assertion. The positive listener still takes the reserved socket. The control still requires AddrInUse. Twenty focused runs passed locally.
