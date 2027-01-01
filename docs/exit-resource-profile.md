@@ -6232,3 +6232,21 @@ Touched stack held at 240 KiB in all arms. The separate
 [production startup phases](evidence/mesh/current-production-resource/startup-stack-phases.json)
 place the relay's stack increase at either verified TLS handshake
 before HTTP serving. The direct upgrade patch remains experimental.
+
+### Retest the transient TLS helper on current production sources
+
+The [current-source port](experiments/current-transient-tls-handshake.patch)
+applies to `fb2fc37fb`. The relay can poll TCP handshakes on a
+temporary worker when `AGENTUPLINK_PROFILE_TLS_HELPER=1` on the
+one-worker runtime. The listener still owns admission, the handshake
+deadline, cancellation and verified identity. The helper admits at
+most 64 active and 64 queued handshakes and exits after 250 ms idle.
+The ordinary control uses the same relay binary with the flag unset.
+
+All 11 locked helper tests, workspace formatting and strict Clippy
+on the two affected libraries passed. The test suite includes a
+pending handshake alongside another job, cancellation, worker idle
+exit and verified TLS over an in-memory stream. The current
+[production phase snapshots](evidence/mesh/current-production-resource/startup-stack-phases.json)
+show that either listener independently reaches 176 KiB on the relay
+during TLS alone. The paired phase comparison is pending.
