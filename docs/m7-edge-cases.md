@@ -34,6 +34,10 @@ duplicate, foreign or unregistered target before opening a peer stream.
 A failed tunnel must never try the remote private address. Revoking a
 peer must still close the inner mTLS connection. Keep device admission
 closed during warmup. Check a dropped response for a single origin call.
+Add three peers to a ready three-member pool before any new probe returns.
+Keep the ingress closed until the route gate recovers. An authenticated
+call may wait within its original deadline and open once. No new member
+gains proof from joining, and a membership refresh cannot renew the wait.
 These additional cases do not change the historical matrix results.
 
 ## Completion timing
@@ -1187,3 +1191,5 @@ re-verification event times must match the row's `Completed at` timestamp.
 - 2027-01-01T20:05:10+10:00 — [M7-C232](tasks.md) additional coverage (open). Exercise both the outer authenticated carrier and the original inner peer checks.
 
 - 2027-01-01T20:27:43+10:00 — [M7-C232](tasks.md) local external consumer coverage. Count a bad upgrade before starting the valid peer. Require both the landing node and another owner to be reachable through WSS. Confirm the actual owner can execute one write and the old owner loses access after handoff. Broader qualification remains open.
+
+- 2027-01-01T20:50:23+10:00 — [M7-C232 and M7-C263](tasks.md) simultaneous join coverage (open). Local proxy and readiness regressions cover the admission gap, expiry and trust withdrawal.

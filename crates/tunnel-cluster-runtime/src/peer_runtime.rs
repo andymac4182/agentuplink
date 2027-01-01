@@ -780,7 +780,7 @@ impl PeerRuntime {
             }
             let waits = !self.client.pin_snapshot().is_empty()
                 && self.bindings.is_ready()
-                && readiness.lost_a_way_lately();
+                && readiness.can_wait_for_routes();
             if !waits || changes.changed().await.is_err() {
                 return false;
             }

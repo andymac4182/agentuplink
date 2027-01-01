@@ -2040,3 +2040,39 @@ async fn a_relay_that_an_exit_moved_to_is_asked_about_only_so_long() {
 
 #[path = "peer_connect_standing_tests.rs"]
 mod connect_standing;
+
+/// A serving relay learns a replacement pool's addresses before it can
+/// authenticate them. No request may open while the route gate is down.
+#[cfg(feature = "rolling-update")]
+#[tokio::test]
+async fn calls_wait_when_new_peers_join_an_already_serving_relay() {
+    let ways = Ways::new(true).await;
+    ways.back().await;
+    let ingress = ProxyIngress::with_ways("peer-way-join", &ways.readiness).await;
+    let exit = Uuid::new_v4();
+    let mut connected = ingress.second_exit(exit, Uuid::new_v4()).await;
+    assert!(ways.readiness.is_ready());
+    let new = ["joining-a", "joining-b", "joining-c"].map(|node| {
+        PeerRouteTarget::for_test(node, "127.0.0.1:2", "localhost", vec!["b".repeat(64)])
+    });
+    let routes = [ways.owner.clone(), ways.other.clone()]
+        .into_iter()
+        .chain(new.clone());
+    ways.readiness
+        .replace_required_routes(routes)
+        .await
+        .expect("routes");
+    assert!(!ways.readiness.is_ready());
+    let call = ingress.call(exit).await;
+    assert!(connected.open_within(QUIET).await.is_none());
+    assert!(
+        !call.is_finished(),
+        "a concurrent join must not cause an immediate refusal"
+    );
+    ways.found(&new[0], PeerProbeState::Reachable).await;
+    assert!(!ways.readiness.is_ready());
+    ways.found(&new[1], PeerProbeState::Reachable).await;
+    assert!(ways.readiness.is_ready());
+    arrive_once(&mut connected, vec![call]).await;
+    ingress.finish_all(WaitOutcome::Admitted, 0).await;
+}

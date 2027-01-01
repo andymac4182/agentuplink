@@ -349,6 +349,9 @@ struct RequiredRoute {
     last_probe: Option<Instant>,
     /// The same, and a later failure does not end it.
     answered: Option<Instant>,
+    /// First installation on a previously ready table. A hint to wait for
+    /// the first probe only. Never evidence for admission or forwarding.
+    joined: Option<Instant>,
     available_capacity: Option<usize>,
     /// The approved SPKI digest the last successful probe authenticated, when
     /// the prober reported it.
@@ -391,6 +394,14 @@ struct RequiredRoute {
 }
 
 impl RequiredRoute {
+    fn joining_at(&self, now: Instant) -> bool {
+        self.state == PeerProbeState::Unreachable
+            && self.answered.is_none()
+            && self
+                .joined
+                .is_some_and(|at| now.saturating_duration_since(at) < WAY_LOST_LATELY)
+    }
+
     /// Drop every absence observation.  Called whenever the route leaves, or
     /// fails to reach, [`PeerProbeState::Absent`] by any observation other
     /// than another confirmed absence.
@@ -706,6 +717,7 @@ impl RouteTable {
             for route in self.routes.values_mut() {
                 route.heard = self.news;
                 route.state = PeerProbeState::Pending;
+                route.joined = None;
                 route.last_probe = None;
                 route.available_capacity = None;
                 route.proven_spki = None;
@@ -995,7 +1007,9 @@ impl RouteTable {
         // that serves already and tolerates a lost peer goes on when a peer
         // gets another key or address or a new one joins: it refuses requests
         // for that peer until a probe has reached it, as for a lost one.
-        let untried = if self.tolerated_unreachable > 0 && !self.routes.is_empty() {
+        let serving = self.tolerated_unreachable > 0 && !self.routes.is_empty();
+        let joined = (serving && self.routes_ready()).then(Instant::now);
+        let untried = if serving {
             PeerProbeState::Unreachable
         } else {
             PeerProbeState::Pending
@@ -1046,6 +1060,12 @@ impl RouteTable {
                 state: route_state,
                 last_probe,
                 answered,
+                // Neither a refresh nor a pin change restarts the clock.
+                joined: if installed.is_none() {
+                    joined
+                } else {
+                    previous.and_then(|r| r.joined)
+                },
                 available_capacity,
                 proven_spki,
                 marks,
@@ -1897,14 +1917,25 @@ impl PeerReadiness {
     /// Whether this relay serves and a peer that it misses answered a moment
     /// ago.
     pub fn lost_a_way_lately(&self) -> bool {
+        self.recovering(false)
+    }
+
+    /// A batch of new peers can temporarily exceed the loss tolerance
+    /// before any has answered. The same bounded ingress wait applies,
+    /// but a request for an unproven owner still sees a lost route.
+    pub(crate) fn can_wait_for_routes(&self) -> bool {
+        self.recovering(true)
+    }
+
+    fn recovering(&self, include_joins: bool) -> bool {
         let Some((PeerListenerState::Bound, table)) = self.admission_sample() else {
             return false;
         };
         let now = Instant::now();
-        table
-            .routes
-            .values()
-            .any(|route| table.way_at(route, now) == WayTo::LostLately)
+        table.routes.values().any(|route| {
+            table.way_at(route, now) == WayTo::LostLately
+                || (include_joins && route.joining_at(now))
+        })
     }
 
     /// The way to `node_id`, for a request that was refused for want of one.

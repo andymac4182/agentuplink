@@ -2261,3 +2261,42 @@ async fn e1_14_only_a_fresh_absent_route_is_refused_without_a_dial() {
     readiness.reset_route_probes().await;
     assert!(!readiness.route_excused(&dead), "pending");
 }
+
+/// A join can buy an authenticated call a short wait, never a route or
+/// probe. Refreshing membership cannot renew that allowance.
+#[tokio::test]
+async fn joining_peers_do_not_gain_proof_or_extend_the_wait_on_refresh() {
+    let (ready, a, b) = ready_with_two_routes_tolerating(DEFAULT_PEER_PROBE_TTL, 1).await;
+    let c = target("peer-ccc", "c");
+    let d = target("peer-dddd", "d");
+    let routes = [a, b, c.clone(), d];
+    ready
+        .replace_required_routes(routes.clone())
+        .await
+        .expect("join");
+    assert!(!ready.is_ready());
+    assert!(!ready.lost_a_way_lately());
+    assert!(ready.can_wait_for_routes());
+    assert_eq!(ready.way_to(c.node_id()), WayTo::Lost);
+    assert_eq!(ready.route_refusal(&c), Some(RouteRefusal::Gone));
+    let joined = ready.current_table().routes[&c.key()]
+        .joined
+        .expect("new peer");
+    ready
+        .record_probe(&c, PeerProbeState::Unreachable)
+        .await
+        .expect("probe failed");
+    ready
+        .replace_required_routes(routes)
+        .await
+        .expect("refresh");
+    let table = ready.current_table();
+    let route = &table.routes[&c.key()];
+    assert_eq!(route.joined, Some(joined));
+    assert!(route.joining_at(joined));
+    assert!(!route.joining_at(joined + WAY_LOST_LATELY));
+    ready.reset_route_probes().await;
+    assert!(!ready.can_wait_for_routes());
+    ready.withdraw_trust().await;
+    assert!(!ready.can_wait_for_routes());
+}
