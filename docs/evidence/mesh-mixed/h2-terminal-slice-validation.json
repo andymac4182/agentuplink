@@ -1,0 +1,557 @@
+{
+  "binary_sha256": "72a43a3547c810f5f990ed28b20c0b63cc3a846f61271b63cceb21e35552feaf",
+  "control_binary_sha256": "72a43a3547c810f5f990ed28b20c0b63cc3a846f61271b63cceb21e35552feaf",
+  "control_revision": "e62c32a92de1f715eabbb11df649ea83a10412f2",
+  "diagnostic_patch_sha256": "6cbc0901c3d451782c393ae88883a1eece94df24236235f38bc151087f529586",
+  "diagnostic_source_base": "e62c32a92de1f715eabbb11df649ea83a10412f2",
+  "drained_verified": 256,
+  "frozen_policy_sha256": "77c66769c99bb97a83f8ccce9646ea39f0835c025c18251b4176d856aa4fc1e0",
+  "in_window_verified": 2616524,
+  "loopback_runner": {
+    "revision": "4affc756dcc0972c9580b18ffded3b88fce1f24b",
+    "sha256": {
+      "mesh-bench.py": "cbca31963db114e037e09550bc14dd68894239abe3853ee3006b8588cb469c71",
+      "mesh-loopback.py": "75774ee782397fe3fae7ee87927c62ad4880e710479decfc43c78b122daa3fff"
+    }
+  },
+  "results": [
+    {
+      "floor": 0.95,
+      "profile": "bulk-up",
+      "rates": {
+        "slice_validation": {
+          "isolated": 669540352.0,
+          "shared": 717660160.0
+        },
+        "stock_validation": {
+          "isolated": 630267904.0,
+          "shared": 674545664.0
+        }
+      },
+      "ratios": {
+        "slice_validation": 0.932949032589464,
+        "stock_validation": 0.9343591362852494
+      },
+      "repeat": 1
+    },
+    {
+      "floor": 0.95,
+      "profile": "bulk-down",
+      "rates": {
+        "slice_validation": {
+          "isolated": 649895936.0,
+          "shared": 706781184.0
+        },
+        "stock_validation": {
+          "isolated": 634904576.0,
+          "shared": 671596544.0
+        }
+      },
+      "ratios": {
+        "slice_validation": 0.9195150503610464,
+        "stock_validation": 0.9453660559635042
+      },
+      "repeat": 1
+    },
+    {
+      "floor": 0.95,
+      "profile": "bulk-down",
+      "rates": {
+        "slice_validation": {
+          "isolated": 652050432.0,
+          "shared": 710156288.0
+        },
+        "stock_validation": {
+          "isolated": 635150336.0,
+          "shared": 685309952.0
+        }
+      },
+      "ratios": {
+        "slice_validation": 0.9181787770074634,
+        "stock_validation": 0.926807401740461
+      },
+      "repeat": 2
+    },
+    {
+      "floor": 0.95,
+      "profile": "bulk-up",
+      "rates": {
+        "slice_validation": {
+          "isolated": 668082176.0,
+          "shared": 717127680.0
+        },
+        "stock_validation": {
+          "isolated": 618233856.0,
+          "shared": 672063488.0
+        }
+      },
+      "ratios": {
+        "slice_validation": 0.931608407585104,
+        "stock_validation": 0.9199039481222345
+      },
+      "repeat": 2
+    },
+    {
+      "floor": 0.95,
+      "profile": "bulk-up",
+      "rates": {
+        "slice_validation": {
+          "isolated": 674209792.0,
+          "shared": 722518016.0
+        },
+        "stock_validation": {
+          "isolated": 594214912.0,
+          "shared": 677388288.0
+        }
+      },
+      "ratios": {
+        "slice_validation": 0.9331390734483775,
+        "stock_validation": 0.8772146234686596
+      },
+      "repeat": 3
+    },
+    {
+      "floor": 0.95,
+      "profile": "bulk-down",
+      "rates": {
+        "slice_validation": {
+          "isolated": 660111360.0,
+          "shared": 710565888.0
+        },
+        "stock_validation": {
+          "isolated": 636157952.0,
+          "shared": 679387136.0
+        }
+      },
+      "ratios": {
+        "slice_validation": 0.928993878186283,
+        "stock_validation": 0.936370323031845
+      },
+      "repeat": 3
+    },
+    {
+      "floor": 0.95,
+      "profile": "bulk-down",
+      "rates": {
+        "slice_validation": {
+          "isolated": 657047552.0,
+          "shared": 709435392.0
+        },
+        "stock_validation": {
+          "isolated": 639188992.0,
+          "shared": 677552128.0
+        }
+      },
+      "ratios": {
+        "slice_validation": 0.9261555871179317,
+        "stock_validation": 0.943379801472633
+      },
+      "repeat": 4
+    },
+    {
+      "floor": 0.95,
+      "profile": "bulk-up",
+      "rates": {
+        "slice_validation": {
+          "isolated": 667664384.0,
+          "shared": 705445888.0
+        },
+        "stock_validation": {
+          "isolated": 630136832.0,
+          "shared": 680173568.0
+        }
+      },
+      "ratios": {
+        "slice_validation": 0.9464430870706273,
+        "stock_validation": 0.9264353418685037
+      },
+      "repeat": 4
+    }
+  ],
+  "runtime_end_utc": "2027-01-01T20:58:38Z",
+  "runtime_exit_code": 0,
+  "runtime_start_utc": "2027-01-01T20:56:25Z",
+  "scope": "Native H2 slice validation with terminal DATA and lazy capacity deadlines in all arms",
+  "settings": {
+    "bulk_bytes": 32768,
+    "bulk_offered_workers": 8,
+    "bulk_slots": 7,
+    "connection_receive_window": 8388608,
+    "connections": 1,
+    "download_final_data": true,
+    "duration_s": 4,
+    "lazy_capacity_deadline": true,
+    "min_samples": 100,
+    "queue_slots": 64,
+    "rpc_slots": 1,
+    "runtime_workers": 2,
+    "seed": 741,
+    "streams": 8,
+    "toolchain": "rustc-1.100.1",
+    "upload_final_data": true,
+    "warm_ms": 0
+  },
+  "source_revision": "9ffda901caefdcd157f28545a8b808b73838a2f5",
+  "summary": {
+    "bulk-down": {
+      "arms": {
+        "slice_validation": {
+          "floors_passed": 0,
+          "median_isolated_shared_ratio": 0.9228353187394891
+        },
+        "stock_validation": {
+          "floors_passed": 0,
+          "median_isolated_shared_ratio": 0.9398750622522389
+        }
+      },
+      "median_throughput_change_fraction": {
+        "isolated": 0.02727371489189634,
+        "shared": 0.04647450753424287
+      }
+    },
+    "bulk-up": {
+      "arms": {
+        "slice_validation": {
+          "floors_passed": 0,
+          "median_isolated_shared_ratio": 0.9330440530189208
+        },
+        "stock_validation": {
+          "floors_passed": 0,
+          "median_isolated_shared_ratio": 0.9231696449953691
+        }
+      },
+      "median_throughput_change_fraction": {
+        "isolated": 0.07147046131960233,
+        "shared": 0.06526973946391645
+      }
+    }
+  },
+  "terminal_uploads_completed": 1308633,
+  "verification": {
+    "rust_format": "passed",
+    "socketless_example_tests": 28,
+    "strict_focused_clippy": "passed"
+  },
+  "windows": [
+    {
+      "bytes_per_second": 674545664.0,
+      "drained_operations": 8,
+      "isolated": false,
+      "profile": "bulk-up",
+      "repeat": 1,
+      "slice_validation": false,
+      "terminal_uploads_completed": 82350,
+      "verified_operations": 82342
+    },
+    {
+      "bytes_per_second": 669540352.0,
+      "drained_operations": 8,
+      "isolated": true,
+      "profile": "bulk-up",
+      "repeat": 1,
+      "slice_validation": true,
+      "terminal_uploads_completed": 81739,
+      "verified_operations": 81731
+    },
+    {
+      "bytes_per_second": 630267904.0,
+      "drained_operations": 8,
+      "isolated": true,
+      "profile": "bulk-up",
+      "repeat": 1,
+      "slice_validation": false,
+      "terminal_uploads_completed": 76945,
+      "verified_operations": 76937
+    },
+    {
+      "bytes_per_second": 717660160.0,
+      "drained_operations": 8,
+      "isolated": false,
+      "profile": "bulk-up",
+      "repeat": 1,
+      "slice_validation": true,
+      "terminal_uploads_completed": 87613,
+      "verified_operations": 87605
+    },
+    {
+      "bytes_per_second": 671596544.0,
+      "drained_operations": 8,
+      "isolated": false,
+      "profile": "bulk-down",
+      "repeat": 1,
+      "slice_validation": false,
+      "terminal_uploads_completed": null,
+      "verified_operations": 81982
+    },
+    {
+      "bytes_per_second": 649895936.0,
+      "drained_operations": 8,
+      "isolated": true,
+      "profile": "bulk-down",
+      "repeat": 1,
+      "slice_validation": true,
+      "terminal_uploads_completed": null,
+      "verified_operations": 79333
+    },
+    {
+      "bytes_per_second": 634904576.0,
+      "drained_operations": 8,
+      "isolated": true,
+      "profile": "bulk-down",
+      "repeat": 1,
+      "slice_validation": false,
+      "terminal_uploads_completed": null,
+      "verified_operations": 77503
+    },
+    {
+      "bytes_per_second": 706781184.0,
+      "drained_operations": 8,
+      "isolated": false,
+      "profile": "bulk-down",
+      "repeat": 1,
+      "slice_validation": true,
+      "terminal_uploads_completed": null,
+      "verified_operations": 86277
+    },
+    {
+      "bytes_per_second": 652050432.0,
+      "drained_operations": 8,
+      "isolated": true,
+      "profile": "bulk-down",
+      "repeat": 2,
+      "slice_validation": true,
+      "terminal_uploads_completed": null,
+      "verified_operations": 79596
+    },
+    {
+      "bytes_per_second": 710156288.0,
+      "drained_operations": 8,
+      "isolated": false,
+      "profile": "bulk-down",
+      "repeat": 2,
+      "slice_validation": true,
+      "terminal_uploads_completed": null,
+      "verified_operations": 86689
+    },
+    {
+      "bytes_per_second": 685309952.0,
+      "drained_operations": 8,
+      "isolated": false,
+      "profile": "bulk-down",
+      "repeat": 2,
+      "slice_validation": false,
+      "terminal_uploads_completed": null,
+      "verified_operations": 83656
+    },
+    {
+      "bytes_per_second": 635150336.0,
+      "drained_operations": 8,
+      "isolated": true,
+      "profile": "bulk-down",
+      "repeat": 2,
+      "slice_validation": false,
+      "terminal_uploads_completed": null,
+      "verified_operations": 77533
+    },
+    {
+      "bytes_per_second": 668082176.0,
+      "drained_operations": 8,
+      "isolated": true,
+      "profile": "bulk-up",
+      "repeat": 2,
+      "slice_validation": true,
+      "terminal_uploads_completed": 81561,
+      "verified_operations": 81553
+    },
+    {
+      "bytes_per_second": 717127680.0,
+      "drained_operations": 8,
+      "isolated": false,
+      "profile": "bulk-up",
+      "repeat": 2,
+      "slice_validation": true,
+      "terminal_uploads_completed": 87548,
+      "verified_operations": 87540
+    },
+    {
+      "bytes_per_second": 672063488.0,
+      "drained_operations": 8,
+      "isolated": false,
+      "profile": "bulk-up",
+      "repeat": 2,
+      "slice_validation": false,
+      "terminal_uploads_completed": 82047,
+      "verified_operations": 82039
+    },
+    {
+      "bytes_per_second": 618233856.0,
+      "drained_operations": 8,
+      "isolated": true,
+      "profile": "bulk-up",
+      "repeat": 2,
+      "slice_validation": false,
+      "terminal_uploads_completed": 75476,
+      "verified_operations": 75468
+    },
+    {
+      "bytes_per_second": 594214912.0,
+      "drained_operations": 8,
+      "isolated": true,
+      "profile": "bulk-up",
+      "repeat": 3,
+      "slice_validation": false,
+      "terminal_uploads_completed": 72544,
+      "verified_operations": 72536
+    },
+    {
+      "bytes_per_second": 677388288.0,
+      "drained_operations": 8,
+      "isolated": false,
+      "profile": "bulk-up",
+      "repeat": 3,
+      "slice_validation": false,
+      "terminal_uploads_completed": 82697,
+      "verified_operations": 82689
+    },
+    {
+      "bytes_per_second": 722518016.0,
+      "drained_operations": 8,
+      "isolated": false,
+      "profile": "bulk-up",
+      "repeat": 3,
+      "slice_validation": true,
+      "terminal_uploads_completed": 88206,
+      "verified_operations": 88198
+    },
+    {
+      "bytes_per_second": 674209792.0,
+      "drained_operations": 8,
+      "isolated": true,
+      "profile": "bulk-up",
+      "repeat": 3,
+      "slice_validation": true,
+      "terminal_uploads_completed": 82309,
+      "verified_operations": 82301
+    },
+    {
+      "bytes_per_second": 636157952.0,
+      "drained_operations": 8,
+      "isolated": true,
+      "profile": "bulk-down",
+      "repeat": 3,
+      "slice_validation": false,
+      "terminal_uploads_completed": null,
+      "verified_operations": 77656
+    },
+    {
+      "bytes_per_second": 679387136.0,
+      "drained_operations": 8,
+      "isolated": false,
+      "profile": "bulk-down",
+      "repeat": 3,
+      "slice_validation": false,
+      "terminal_uploads_completed": null,
+      "verified_operations": 82933
+    },
+    {
+      "bytes_per_second": 710565888.0,
+      "drained_operations": 8,
+      "isolated": false,
+      "profile": "bulk-down",
+      "repeat": 3,
+      "slice_validation": true,
+      "terminal_uploads_completed": null,
+      "verified_operations": 86739
+    },
+    {
+      "bytes_per_second": 660111360.0,
+      "drained_operations": 8,
+      "isolated": true,
+      "profile": "bulk-down",
+      "repeat": 3,
+      "slice_validation": true,
+      "terminal_uploads_completed": null,
+      "verified_operations": 80580
+    },
+    {
+      "bytes_per_second": 709435392.0,
+      "drained_operations": 8,
+      "isolated": false,
+      "profile": "bulk-down",
+      "repeat": 4,
+      "slice_validation": true,
+      "terminal_uploads_completed": null,
+      "verified_operations": 86601
+    },
+    {
+      "bytes_per_second": 639188992.0,
+      "drained_operations": 8,
+      "isolated": true,
+      "profile": "bulk-down",
+      "repeat": 4,
+      "slice_validation": false,
+      "terminal_uploads_completed": null,
+      "verified_operations": 78026
+    },
+    {
+      "bytes_per_second": 657047552.0,
+      "drained_operations": 8,
+      "isolated": true,
+      "profile": "bulk-down",
+      "repeat": 4,
+      "slice_validation": true,
+      "terminal_uploads_completed": null,
+      "verified_operations": 80206
+    },
+    {
+      "bytes_per_second": 677552128.0,
+      "drained_operations": 8,
+      "isolated": false,
+      "profile": "bulk-down",
+      "repeat": 4,
+      "slice_validation": false,
+      "terminal_uploads_completed": null,
+      "verified_operations": 82709
+    },
+    {
+      "bytes_per_second": 705445888.0,
+      "drained_operations": 8,
+      "isolated": false,
+      "profile": "bulk-up",
+      "repeat": 4,
+      "slice_validation": true,
+      "terminal_uploads_completed": 86122,
+      "verified_operations": 86114
+    },
+    {
+      "bytes_per_second": 630136832.0,
+      "drained_operations": 8,
+      "isolated": true,
+      "profile": "bulk-up",
+      "repeat": 4,
+      "slice_validation": false,
+      "terminal_uploads_completed": 76929,
+      "verified_operations": 76921
+    },
+    {
+      "bytes_per_second": 667664384.0,
+      "drained_operations": 8,
+      "isolated": true,
+      "profile": "bulk-up",
+      "repeat": 4,
+      "slice_validation": true,
+      "terminal_uploads_completed": 81510,
+      "verified_operations": 81502
+    },
+    {
+      "bytes_per_second": 680173568.0,
+      "drained_operations": 8,
+      "isolated": false,
+      "profile": "bulk-up",
+      "repeat": 4,
+      "slice_validation": false,
+      "terminal_uploads_completed": 83037,
+      "verified_operations": 83029
+    }
+  ]
+}

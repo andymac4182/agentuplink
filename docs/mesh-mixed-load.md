@@ -764,6 +764,29 @@ per sampled operation across the endpoint, profile and admission
 groups. Wake-to-poll time changed by at most 1.3 µs. This interval
 gave no consistent throughput improvement.
 
+### Combine complete slice validation with terminal H2 DATA
+
+The [composition patch](experiments/h2-terminal-slice-validation.patch)
+applies the slice verifier to `e62c32a92`, the
+[terminal DATA and lazy capacity deadline source](#combine-terminal-data-with-lazy-h2-capacity-deadlines).
+Both builds end uploads on the final request DATA fragment and downloads
+on the final response DATA fragment. Both preserve the same capacity
+deadline. The comparison changes only how the synthetic bytes are checked.
+
+All [32 matched windows](evidence/mesh-mixed/h2-terminal-slice-validation.json)
+verified 2,616,524 in-window operations and 256 in drain. The terminal
+upload counter matched 1,308,633 complete uploads including drain.
+Formatting, strict focused Clippy and 28 socketless example tests passed.
+
+| Profile | Stock validation median isolated/shared rate | Slice validation median isolated/shared rate | Throughput change, shared / isolated |
+| --- | ---: | ---: | ---: |
+| Bulk upload | 92.32% | 93.30% | +6.53% / +7.15% |
+| Bulk download | 93.99% | 92.28% | +4.65% / +2.73% |
+
+The absolute throughput gains persisted with terminal DATA. Both
+builds still missed all eight original throughput floors. The
+composition remains a diagnostic experiment.
+
 ## Eight-stream holdout
 
 The split pool missed **1 of 32 latency limits** and
