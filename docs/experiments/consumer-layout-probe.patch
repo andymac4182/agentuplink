@@ -1,0 +1,30 @@
+diff --git a/crates/tunnel-relay-engine/src/http/consumer.rs b/crates/tunnel-relay-engine/src/http/consumer.rs
+index 2d7633011..e6c97d01f 100644
+--- a/crates/tunnel-relay-engine/src/http/consumer.rs
++++ b/crates/tunnel-relay-engine/src/http/consumer.rs
+@@ -1718,3 +1718,25 @@ mod echo_body_tests {
+         assert_eq!(empty.capacity(), 0);
+     }
+ }
++
++#[cfg(test)]
++#[test]
++fn consumer_future_storage_probe() {
++    fn stored_bytes<F>(
++        _: fn(
++            &'static mut WebSocket,
++            &'static RelayHandle,
++            Arc<ConsumerStreamRegistration>,
++            &'static mut TerminalCleanupGuard,
++            Uuid,
++            Uuid,
++            chrono::DateTime<Utc>,
++        ) -> F,
++    ) -> usize {
++        std::mem::size_of::<F>()
++    }
++    println!(
++        "consumer_future_bytes={}",
++        stored_bytes(handle_consumer_stream)
++    );
++}

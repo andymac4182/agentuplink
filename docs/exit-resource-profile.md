@@ -6036,3 +6036,24 @@ Apply the patch on detached `fb2fc37fb`, build the relay with
 `cargo build --release --locked --offline -p tunnel-relay` through MBX,
 and pair the two relays with the same pinned exit and fixture under the
 [standard matched runner](#checking-the-fivefold-goal).
+
+### Measure storage for the consumer close path
+
+The [layout-only probe](experiments/consumer-layout-probe.patch) reports
+the Rust future size for the same consumer stream loop used by the
+local authenticated WebSocket handler. On `fb2fc37fb`, arm64 macOS
+and the locked test profile, the original future used 1,584 bytes.
+After [moving close handling into a cold boxed future](experiments/consumer-cold-terminal.patch),
+it used 1,576 bytes. The probe passed in both arms. The eight-byte
+difference does not establish a change in the allocation size class.
+The variant remains experimental given the additional allocation on
+socket close. No live resource score was taken.
+
+Apply the probe patch on detached `fb2fc37fb` and run the same locked
+unit test through MBX before and after applying the cold terminal
+patch.
+
+```sh
+cargo test -p tunnel-relay-engine --lib --locked --offline \
+  consumer_future_storage_probe -- --nocapture
+```

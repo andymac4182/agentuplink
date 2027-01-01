@@ -1,0 +1,32 @@
+--- a/crates/tunnel-relay-engine/src/http/consumer.rs
++++ b/crates/tunnel-relay-engine/src/http/consumer.rs
+@@ -908,6 +908,29 @@
+             }
+         }
+     }
++    // Closing happens once per socket. Keep its nested timeout and actor
++    // reply storage outside the future that receives every record.
++    Box::pin(close_local_echo(
++        socket,
++        handle,
++        registration,
++        cleanup,
++        terminal_cause,
++        closure_cause,
++        write_overload,
++    ))
++    .await;
++}
++
++async fn close_local_echo(
++    socket: &mut WebSocket,
++    handle: &RelayHandle,
++    registration: Arc<ConsumerStreamRegistration>,
++    cleanup: &mut TerminalCleanupGuard,
++    terminal_cause: Option<StreamTerminalCause>,
++    closure_cause: TaskClosureCause,
++    write_overload: bool,
++) {
+     let open_refusal = registration.open_refusal();
+     let terminal_reason = registration.terminal_reason();
+     let _ = send_socket(
