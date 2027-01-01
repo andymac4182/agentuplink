@@ -5742,3 +5742,22 @@ for workload in 32x16384 64x1024; do
   python3 -IB docs/experiments/summarize-auth-live-allocations.py "$out/$workload" --limit 18 --ready
 done
 ```
+
+### Allocate sequence reordering storage on the first gap
+
+On the published 64-stream fixture, each endpoint had 64 allocations
+in the 1,024-byte class at its stream insertion site. Both stream
+objects contain two `DirectionState` values. Each direction holds a
+reorder deque and its byte counter even if every frame arrives in order.
+
+The [experiment](experiments/lazy-sequence-reorder.patch) groups the
+deque and byte count behind one optional allocation. The candidate
+allocates it only after validation accepts a gap, releases it once the
+gap closes, and moves the deque into the existing direct delivery path
+when the full buffer becomes contiguous. It adds one metadata allocation
+per gap episode. Sequence counters, admission bounds and the duplicate
+fingerprint window keep their existing behavior.
+
+The local exact candidate `7f957308d` applies the patch to published
+`153c96ff1`. Formatting, strict protocol crate Clippy and all 263
+protocol tests passed. A matched Mac release comparison is pending.

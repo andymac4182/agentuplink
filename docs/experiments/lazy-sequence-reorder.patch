@@ -1,0 +1,252 @@
+diff --git a/crates/tunnel-protocol/src/sequence.rs b/crates/tunnel-protocol/src/sequence.rs
+index daa2ad870..0375f59a3 100644
+--- a/crates/tunnel-protocol/src/sequence.rs
++++ b/crates/tunnel-protocol/src/sequence.rs
+@@ -422,6 +422,12 @@ fn trim_drained<T>(frames: &mut VecDeque<T>) {
+     }
+ }
+
++#[derive(Clone, Debug)]
++struct ReorderBuffer {
++    frames: VecDeque<ReorderedFrame>,
++    bytes: u32,
++}
++
+ /// A bounded view of one direction's sequence, credit, and retained-frame
+ /// state.
+ #[derive(Clone, Debug)]
+@@ -448,11 +454,10 @@ pub struct DirectionState {
+     replay: VecDeque<Frame>,
+     replay_bytes: u32,
+     /// Frames received above the contiguous cursor.
+-    // Sorted by sequence. Reserve a single frame on the first gap. A
+-    // deque also handles runs arriving at either end without moving the
+-    // rest. Middle insertions are bounded by MAX_REORDER_FRAMES + 2.
+-    reorder: VecDeque<ReorderedFrame>,
+-    reorder_bytes: u32,
++    // Allocate the sorted deque only while a gap exists. Runs can arrive
++    // at either end without moving the rest. Middle insertions are bounded
++    // by MAX_REORDER_FRAMES + 2.
++    reorder: Option<Box<ReorderBuffer>>,
+     /// The adapter has irrevocably abandoned this direction. Sequence,
+     /// terminal, credit and duplicate checks still apply until FORGET.
+     discarding_data: bool,
+@@ -484,8 +489,7 @@ impl DirectionState {
+             upper_acks: None,
+             replay: VecDeque::new(),
+             replay_bytes: 0,
+-            reorder: VecDeque::new(),
+-            reorder_bytes: 0,
++            reorder: None,
+             discarding_data: false,
+             ready: VecDeque::new(),
+             ready_bytes: 0,
+@@ -588,7 +592,9 @@ impl DirectionState {
+
+     #[must_use]
+     pub fn reorder_len(&self) -> usize {
+-        self.reorder.len()
++        self.reorder
++            .as_ref()
++            .map_or(0, |waiting| waiting.frames.len())
+     }
+
+     /// Whether this exact sequence already occupies a reorder slot.
+@@ -602,19 +608,27 @@ impl DirectionState {
+     fn gap_position(&self, sequence: u64) -> Result<usize, usize> {
+         // Both duplicates and runs appended on either end are common
+         // across a carrier replacement. No search for an empty queue.
+-        let Some(last) = self.reorder.back() else {
++        let Some(waiting) = &self.reorder else {
+             return Err(0);
+         };
+-        if sequence > last.sequence {
+-            return Err(self.reorder.len());
++        if waiting
++            .frames
++            .back()
++            .is_some_and(|last| sequence > last.sequence)
++        {
++            return Err(waiting.frames.len());
+         }
+-        self.reorder
++        waiting
++            .frames
+             .binary_search_by_key(&sequence, |pending| pending.sequence)
+     }
+
+     #[must_use]
+     pub const fn reorder_bytes(&self) -> usize {
+-        self.reorder_bytes as usize
++        match &self.reorder {
++            Some(waiting) => waiting.bytes as usize,
++            None => 0,
++        }
+     }
+
+     /// Whether the adapter has abandoned all further DATA in this direction.
+@@ -636,11 +650,13 @@ impl DirectionState {
+         });
+         self.ready.shrink_to_fit();
+         self.ready_bytes -= discarded as u32;
+-        for pending in &mut self.reorder {
+-            if pending.fingerprint.recent.kind == FrameKind::Data {
+-                let len = std::mem::take(&mut pending.payload).len();
+-                self.reorder_bytes -= len as u32;
+-                discarded += len;
++        if let Some(waiting) = &mut self.reorder {
++            for pending in &mut waiting.frames {
++                if pending.fingerprint.recent.kind == FrameKind::Data {
++                    let len = std::mem::take(&mut pending.payload).len();
++                    waiting.bytes -= len as u32;
++                    discarded += len;
++                }
+             }
+         }
+         discarded
+@@ -840,11 +856,14 @@ impl DirectionState {
+             ReceivePlan::Buffer { position } => {
+                 let pending =
+                     ReorderedFrame::from_validated(frame, fingerprint, self.discarding_data);
+-                self.reorder_bytes += pending.payload.len() as u32;
+-                if self.reorder.capacity() == 0 {
+-                    self.reorder.reserve_exact(1);
+-                }
+-                self.reorder.insert(position, pending);
++                let waiting = self.reorder.get_or_insert_with(|| {
++                    Box::new(ReorderBuffer {
++                        frames: VecDeque::with_capacity(1),
++                        bytes: 0,
++                    })
++                });
++                waiting.bytes += pending.payload.len() as u32;
++                waiting.frames.insert(position, pending);
+                 ReceiveDisposition::Buffered
+             }
+             ReceivePlan::Advance { through, terminal } => {
+@@ -878,7 +897,15 @@ impl DirectionState {
+             return Ok(None);
+         }
+         let position = match self.gap_position(frame.sequence) {
+-            Ok(index) if &self.reorder[index].fingerprint == digest => {
++            Ok(index)
++                if &self
++                    .reorder
++                    .as_ref()
++                    .expect("gap position has a queue")
++                    .frames[index]
++                    .fingerprint
++                    == digest =>
++            {
+                 return Ok(None);
+             }
+             Ok(_) => {
+@@ -916,7 +943,11 @@ impl DirectionState {
+         let mut cursor = frame.sequence;
+         let mut terminal =
+             Self::project_receive_terminal(self.receive_terminal, frame.kind, &frame.payload)?;
+-        for next in &self.reorder {
++        for next in self
++            .reorder
++            .iter()
++            .flat_map(|waiting| waiting.frames.iter())
++        {
+             if cursor.checked_add(1) != Some(next.sequence) {
+                 break;
+             }
+@@ -963,26 +994,26 @@ impl DirectionState {
+
+     fn advance(&mut self, frame: Cow<'_, Frame>, fingerprint: FrameFingerprint, through: u64) {
+         let stream_id = frame.stream_id;
+-        let closes_gap = through != frame.sequence
+-            && self
+-                .reorder
+-                .back()
+-                .is_some_and(|last| last.sequence == through);
+-        if closes_gap
++        if through != frame.sequence
+             && self.ready.is_empty()
+             && !self.discarding_data
+-            && self.ready.capacity() <= self.reorder.len()
++            && let Some(waiting) = &mut self.reorder
++            && waiting
++                .frames
++                .back()
++                .is_some_and(|last| last.sequence == through)
++            && self.ready.capacity() <= waiting.frames.len()
+         {
+             // All parked frames can move directly to delivery. The two
+             // element types have the same layout size on 64-bit targets, so
+             // Vec's in-place collection can reuse the gap storage. Correctness
+             // does not depend on that optimization.
+-            self.ready_bytes = self.reorder_bytes + frame.payload.len() as u32;
+-            self.reorder_bytes = 0;
+-            self.reorder.reserve_exact(1);
+-            self.reorder
++            self.ready_bytes = waiting.bytes + frame.payload.len() as u32;
++            waiting.frames.reserve_exact(1);
++            waiting
++                .frames
+                 .push_front(ReorderedFrame::from_validated(frame, fingerprint, false));
+-            let waiting = std::mem::take(&mut self.reorder);
++            let waiting = self.reorder.take().expect("complete reorder buffer").frames;
+             // Reserve the exact growth class a series of pushes would reach.
+             // Growing from an odd length could otherwise keep more than 128
+             // slots once this stream reaches a full fingerprint history.
+@@ -1004,19 +1035,22 @@ impl DirectionState {
+         }
+         self.accept_contiguous(frame, fingerprint);
+         while self.recv_contiguous < through {
+-            let pending = self
+-                .reorder
++            let waiting = self.reorder.as_mut().expect("preflight found a gap buffer");
++            let pending = waiting
++                .frames
+                 .pop_front()
+                 .expect("preflight checked the contiguous prefix");
+-            self.reorder_bytes -= pending.payload.len() as u32;
++            waiting.bytes -= pending.payload.len() as u32;
+             let fingerprint = pending.fingerprint;
+             self.accept_contiguous(Cow::Owned(pending.into_frame(stream_id)), fingerprint);
+         }
+         // A gap is exceptional. Drop its last allocation when it closes.
+-        if self.reorder.is_empty() && self.reorder.capacity() != 0 {
+-            self.reorder = VecDeque::new();
+-        } else {
+-            trim_drained(&mut self.reorder);
++        if let Some(waiting) = &mut self.reorder {
++            if waiting.frames.is_empty() {
++                self.reorder = None;
++            } else {
++                trim_drained(&mut waiting.frames);
++            }
+         }
+     }
+
+@@ -1038,7 +1072,7 @@ impl DirectionState {
+     }
+
+     fn ensure_receive_capacity(&self, frame: &Frame, omitted: bool) -> Result<(), SequenceError> {
+-        let current_frames = self.reorder.len() + self.ready.len();
++        let current_frames = self.reorder_len() + self.ready.len();
+         let current_bytes = self.reorder_bytes().checked_add(self.ready_bytes()).ok_or(
+             SequenceError::CounterExhausted {
+                 counter: "reorder_bytes",
+@@ -1158,7 +1192,7 @@ impl DirectionState {
+             receive_terminal_sequence: self.receive_terminal_sequence(),
+             replay_floor: self.replay_floor(),
+             replay_bytes: self.replay_bytes(),
+-            reorder_frames: self.reorder.len(),
++            reorder_frames: self.reorder_len(),
+             reorder_bytes: self.reorder_bytes(),
+         }
+     }
+@@ -2606,7 +2640,7 @@ mod tests {
+             state.receive_frame(dir, &data(1, 1)),
+             Ok(ReceiveDisposition::Accepted)
+         );
+-        assert_eq!(state.direction(dir).reorder.capacity(), 0);
++        assert!(state.direction(dir).reorder.is_none());
+         assert_eq!(state.direction(dir).reorder_bytes(), 0);
+         assert_eq!(state.direction(dir).ready_bytes(), 128);
+         for sequence in 1..=128 {
