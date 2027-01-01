@@ -7,10 +7,12 @@
 use std::{
     future::Future,
     hint::black_box,
-    mem::{MaybeUninit, align_of, offset_of, size_of},
     sync::{Arc, atomic::Ordering::Relaxed},
     time::{Duration, Instant},
 };
+
+#[cfg(target_os = "macos")]
+use std::mem::{MaybeUninit, align_of, offset_of, size_of};
 
 use redis_transport::{
     ConnectConfig, Decode, Dial, Error, Factory, Isolation, Login, OpKind, Owner, OwnerConfig,
@@ -462,18 +464,16 @@ struct SharedCase {
 }
 
 impl Operation for SharedCase {
-    fn run(&mut self) -> impl Future<Output = ()> + Send {
-        async move {
-            let reply = self
-                .shared
-                .run(
-                    request_for(&self.case),
-                    TokioInstant::now() + Duration::from_secs(2),
-                )
-                .await
-                .expect("canned shared reply");
-            black_box(reply.wire_len());
-        }
+    async fn run(&mut self) {
+        let reply = self
+            .shared
+            .run(
+                request_for(&self.case),
+                TokioInstant::now() + Duration::from_secs(2),
+            )
+            .await
+            .expect("canned shared reply");
+        black_box(reply.wire_len());
     }
 }
 
@@ -493,31 +493,29 @@ struct SharedScript {
 }
 
 impl Operation for SharedScript {
-    fn run(&mut self) -> impl Future<Output = ()> + Send {
-        async move {
-            let deadline = TokioInstant::now() + Duration::from_secs(2);
-            let reply = if self.prepared {
-                self.shared
-                    .prepared_script(
-                        &self.script,
-                        self.keys.as_slice(),
-                        &[] as &[Vec<u8>],
-                        deadline,
-                    )
-                    .await
-            } else {
-                self.shared
-                    .script(
-                        self.script.as_script(),
-                        self.keys.as_slice(),
-                        &[] as &[Vec<u8>],
-                        deadline,
-                    )
-                    .await
-            }
-            .expect("canned EVALSHA reply");
-            black_box(reply.wire_len());
+    async fn run(&mut self) {
+        let deadline = TokioInstant::now() + Duration::from_secs(2);
+        let reply = if self.prepared {
+            self.shared
+                .prepared_script(
+                    &self.script,
+                    self.keys.as_slice(),
+                    &[] as &[Vec<u8>],
+                    deadline,
+                )
+                .await
+        } else {
+            self.shared
+                .script(
+                    self.script.as_script(),
+                    self.keys.as_slice(),
+                    &[] as &[Vec<u8>],
+                    deadline,
+                )
+                .await
         }
+        .expect("canned EVALSHA reply");
+        black_box(reply.wire_len());
     }
 }
 
@@ -642,20 +640,18 @@ struct OwnerCase {
 }
 
 impl Operation for OwnerCase {
-    fn run(&mut self) -> impl Future<Output = ()> + Send {
-        async move {
-            let request = request_for(&self.case);
-            let deadline = TokioInstant::now() + Duration::from_secs(2);
-            let reply = if self.read {
-                self.owner
-                    .run_op(request, OpKind::Read, deadline, RetryPolicy::Never)
-                    .await
-            } else {
-                self.owner.run(request, deadline).await
-            }
-            .expect("canned owner reply");
-            black_box(reply.wire_len());
+    async fn run(&mut self) {
+        let request = request_for(&self.case);
+        let deadline = TokioInstant::now() + Duration::from_secs(2);
+        let reply = if self.read {
+            self.owner
+                .run_op(request, OpKind::Read, deadline, RetryPolicy::Never)
+                .await
+        } else {
+            self.owner.run(request, deadline).await
         }
+        .expect("canned owner reply");
+        black_box(reply.wire_len());
     }
 }
 
@@ -682,31 +678,29 @@ struct OwnerScript {
 }
 
 impl Operation for OwnerScript {
-    fn run(&mut self) -> impl Future<Output = ()> + Send {
-        async move {
-            let deadline = TokioInstant::now() + Duration::from_secs(2);
-            let reply = if self.prepared {
-                self.owner
-                    .prepared_script(
-                        &self.script,
-                        self.keys.as_slice(),
-                        &[] as &[Vec<u8>],
-                        deadline,
-                    )
-                    .await
-            } else {
-                self.owner
-                    .script(
-                        self.script.as_script(),
-                        self.keys.as_slice(),
-                        &[] as &[Vec<u8>],
-                        deadline,
-                    )
-                    .await
-            }
-            .expect("canned owner EVALSHA reply");
-            black_box(reply.wire_len());
+    async fn run(&mut self) {
+        let deadline = TokioInstant::now() + Duration::from_secs(2);
+        let reply = if self.prepared {
+            self.owner
+                .prepared_script(
+                    &self.script,
+                    self.keys.as_slice(),
+                    &[] as &[Vec<u8>],
+                    deadline,
+                )
+                .await
+        } else {
+            self.owner
+                .script(
+                    self.script.as_script(),
+                    self.keys.as_slice(),
+                    &[] as &[Vec<u8>],
+                    deadline,
+                )
+                .await
         }
+        .expect("canned owner EVALSHA reply");
+        black_box(reply.wire_len());
     }
 }
 
@@ -793,11 +787,9 @@ struct LeasedCase<const KEPT: bool> {
 }
 
 impl<const KEPT: bool> Operation for LeasedCase<KEPT> {
-    fn run(&mut self) -> impl Future<Output = ()> + Send {
-        async move {
-            let result = self.client.run(&self.case).await;
-            black_box(result);
-        }
+    async fn run(&mut self) {
+        let result = self.client.run(&self.case).await;
+        black_box(result);
     }
 }
 
