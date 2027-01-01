@@ -1,0 +1,3109 @@
+{
+  "binary_sha256": "e3d41d5822a6b80d0c9247b4f106d8dcd5bdaa95dbbea740819e6f221cfa49e7",
+  "candidate_event_interval": 15,
+  "default_event_interval": 61,
+  "diagnostic_patch_sha256": "e2fcb517cff3fbc6eaa701bcd5c02c52b2ce6d5aa04a0f55f841bd52a2a1044a",
+  "diagnostic_source_base": "c2f1f4ad4e9a9c1798aeb485d8625c2b0031e327",
+  "drain_verified": 256,
+  "existing_client_and_server_phase_and_wake_instrumentation": "enabled in all windows",
+  "frozen_policy_sha256": "77c66769c99bb97a83f8ccce9646ea39f0835c025c18251b4176d856aa4fc1e0",
+  "in_window_verified": 2475911,
+  "loopback_runner": {
+    "revision": "ba7544880ca242f7e1eda26d18ee8cf0140532bb",
+    "sha256": "b4db5ee389180e8866df1737ccf071d5bfdd8b8e0c409d1363190b074ee56061"
+  },
+  "results": [
+    {
+      "floor": 0.95,
+      "profile": "bulk-up",
+      "rates": {
+        "default_interval": {
+          "isolated": 608804864.0,
+          "shared": 654794752.0
+        },
+        "interval_15": {
+          "isolated": 607289344.0,
+          "shared": 655794176.0
+        }
+      },
+      "ratios": {
+        "default_interval": 0.9297644218138145,
+        "interval_15": 0.926036500818208
+      },
+      "repeat": 1
+    },
+    {
+      "floor": 0.95,
+      "profile": "bulk-down",
+      "rates": {
+        "default_interval": {
+          "isolated": 614907904.0,
+          "shared": 662265856.0
+        },
+        "interval_15": {
+          "isolated": 615104512.0,
+          "shared": 662593536.0
+        }
+      },
+      "ratios": {
+        "default_interval": 0.9284910258154695,
+        "interval_15": 0.9283285733714131
+      },
+      "repeat": 1
+    },
+    {
+      "floor": 0.95,
+      "profile": "bulk-down",
+      "rates": {
+        "default_interval": {
+          "isolated": 617152512.0,
+          "shared": 650272768.0
+        },
+        "interval_15": {
+          "isolated": 610213888.0,
+          "shared": 662388736.0
+        }
+      },
+      "ratios": {
+        "default_interval": 0.9490671336247622,
+        "interval_15": 0.9212322837567093
+      },
+      "repeat": 2
+    },
+    {
+      "floor": 0.95,
+      "profile": "bulk-up",
+      "rates": {
+        "default_interval": {
+          "isolated": 608354304.0,
+          "shared": 652804096.0
+        },
+        "interval_15": {
+          "isolated": 614670336.0,
+          "shared": 650821632.0
+        }
+      },
+      "ratios": {
+        "default_interval": 0.9319094468426865,
+        "interval_15": 0.944452835888528
+      },
+      "repeat": 2
+    },
+    {
+      "floor": 0.95,
+      "profile": "bulk-up",
+      "rates": {
+        "default_interval": {
+          "isolated": 610091008.0,
+          "shared": 651673600.0
+        },
+        "interval_15": {
+          "isolated": 607739904.0,
+          "shared": 653221888.0
+        }
+      },
+      "ratios": {
+        "default_interval": 0.9361910747957259,
+        "interval_15": 0.9303728413950514
+      },
+      "repeat": 3
+    },
+    {
+      "floor": 0.95,
+      "profile": "bulk-down",
+      "rates": {
+        "default_interval": {
+          "isolated": 614285312.0,
+          "shared": 661651456.0
+        },
+        "interval_15": {
+          "isolated": 610689024.0,
+          "shared": 662167552.0
+        }
+      },
+      "ratios": {
+        "default_interval": 0.9284122424722663,
+        "interval_15": 0.9222575497024657
+      },
+      "repeat": 3
+    },
+    {
+      "floor": 0.95,
+      "profile": "bulk-down",
+      "rates": {
+        "default_interval": {
+          "isolated": 610557952.0,
+          "shared": 660135936.0
+        },
+        "interval_15": {
+          "isolated": 615276544.0,
+          "shared": 662495232.0
+        }
+      },
+      "ratios": {
+        "default_interval": 0.9248973108472011,
+        "interval_15": 0.9287259957215813
+      },
+      "repeat": 4
+    },
+    {
+      "floor": 0.95,
+      "profile": "bulk-up",
+      "rates": {
+        "default_interval": {
+          "isolated": 600834048.0,
+          "shared": 654901248.0
+        },
+        "interval_15": {
+          "isolated": 607502336.0,
+          "shared": 651206656.0
+        }
+      },
+      "ratios": {
+        "default_interval": 0.9174422095466827,
+        "interval_15": 0.9328871724554363
+      },
+      "repeat": 4
+    }
+  ],
+  "runtime_end_utc": "2027-01-01T20:50:27Z",
+  "runtime_exit_code": 0,
+  "runtime_start_utc": "2027-01-01T20:48:14Z",
+  "scope": "Native H2 readiness comparison with stock and 15-poll Tokio event intervals",
+  "settings": {
+    "bulk_bytes": 32768,
+    "bulk_slots": 7,
+    "connection_receive_window": 8388608,
+    "connections": 1,
+    "duration_s": 4,
+    "minimum_samples": 100,
+    "offered_bulk_workers": 8,
+    "queue_slots": 64,
+    "rpc_slots": 1,
+    "runtime_workers_per_process": 2,
+    "seed": 741,
+    "streams": 8,
+    "toolchain": "rustc-1.100.1",
+    "transport": "authenticated native HTTP/2",
+    "warm_ms": 0
+  },
+  "source_revision": "ba7544880ca242f7e1eda26d18ee8cf0140532bb",
+  "summary": {
+    "bulk-down": {
+      "default_interval": {
+        "isolated": {
+          "client": {
+            "median_observed_us_per_sampled_operation": {
+              "first_wake_to_next_poll_ns": 27.8176550041176,
+              "pending_to_first_wake_ns": 159.92086727406115
+            },
+            "median_us_per_observed_wait": {
+              "first_wake_to_next_poll_ns": 25.33741966924434,
+              "pending_to_first_wake_ns": 145.46723738518648
+            },
+            "pending_polls": 5155,
+            "poll_without_wake": 1,
+            "receive_calls": 9368,
+            "receives_per_sample": 2.0,
+            "sampled_operations": 4684,
+            "wake_during_poll": 1
+          },
+          "server": {
+            "median_observed_us_per_sampled_operation": {
+              "first_wake_to_next_poll_ns": 22.06570786419666,
+              "pending_to_first_wake_ns": 125.6109359906317
+            },
+            "median_us_per_observed_wait": {
+              "first_wake_to_next_poll_ns": 15.553520787831914,
+              "pending_to_first_wake_ns": 88.85984438470729
+            },
+            "pending_polls": 6654,
+            "poll_without_wake": 1,
+            "receive_calls": 9368,
+            "receives_per_sample": 2.0,
+            "sampled_operations": 4684,
+            "wake_during_poll": 1
+          }
+        },
+        "shared": {
+          "client": {
+            "median_observed_us_per_sampled_operation": {
+              "first_wake_to_next_poll_ns": 30.591346246060624,
+              "pending_to_first_wake_ns": 171.87085821169134
+            },
+            "median_us_per_observed_wait": {
+              "first_wake_to_next_poll_ns": 27.223500289672586,
+              "pending_to_first_wake_ns": 152.79334737628164
+            },
+            "pending_polls": 5653,
+            "poll_without_wake": 2,
+            "receive_calls": 10048,
+            "receives_per_sample": 2.0,
+            "sampled_operations": 5024,
+            "wake_during_poll": 2
+          },
+          "server": {
+            "median_observed_us_per_sampled_operation": {
+              "first_wake_to_next_poll_ns": 24.138909696775922,
+              "pending_to_first_wake_ns": 137.31684612787927
+            },
+            "median_us_per_observed_wait": {
+              "first_wake_to_next_poll_ns": 17.04076769771489,
+              "pending_to_first_wake_ns": 97.0399477124119
+            },
+            "pending_polls": 7049,
+            "poll_without_wake": 0,
+            "receive_calls": 10048,
+            "receives_per_sample": 2.0,
+            "sampled_operations": 5024,
+            "wake_during_poll": 0
+          }
+        }
+      },
+      "interval_15": {
+        "isolated": {
+          "client": {
+            "median_observed_us_per_sampled_operation": {
+              "first_wake_to_next_poll_ns": 29.057161241771475,
+              "pending_to_first_wake_ns": 159.17884846657174
+            },
+            "median_us_per_observed_wait": {
+              "first_wake_to_next_poll_ns": 26.243460033152637,
+              "pending_to_first_wake_ns": 143.69084327028327
+            },
+            "pending_polls": 5168,
+            "poll_without_wake": 1,
+            "receive_calls": 9348,
+            "receives_per_sample": 2.0,
+            "sampled_operations": 4674,
+            "wake_during_poll": 1
+          },
+          "server": {
+            "median_observed_us_per_sampled_operation": {
+              "first_wake_to_next_poll_ns": 22.867028985507247,
+              "pending_to_first_wake_ns": 125.07111970473981
+            },
+            "median_us_per_observed_wait": {
+              "first_wake_to_next_poll_ns": 16.104003337234346,
+              "pending_to_first_wake_ns": 88.06339678982107
+            },
+            "pending_polls": 6639,
+            "poll_without_wake": 1,
+            "receive_calls": 9348,
+            "receives_per_sample": 2.0,
+            "sampled_operations": 4674,
+            "wake_during_poll": 1
+          }
+        },
+        "shared": {
+          "client": {
+            "median_observed_us_per_sampled_operation": {
+              "first_wake_to_next_poll_ns": 31.10629136975455,
+              "pending_to_first_wake_ns": 169.37317022961204
+            },
+            "median_us_per_observed_wait": {
+              "first_wake_to_next_poll_ns": 27.367951024776893,
+              "pending_to_first_wake_ns": 149.24497834473186
+            },
+            "pending_polls": 5735,
+            "poll_without_wake": 2,
+            "receive_calls": 10104,
+            "receives_per_sample": 2.0,
+            "sampled_operations": 5052,
+            "wake_during_poll": 2
+          },
+          "server": {
+            "median_observed_us_per_sampled_operation": {
+              "first_wake_to_next_poll_ns": 24.83431195566112,
+              "pending_to_first_wake_ns": 136.2351567695962
+            },
+            "median_us_per_observed_wait": {
+              "first_wake_to_next_poll_ns": 17.700832888904174,
+              "pending_to_first_wake_ns": 97.0754900778355
+            },
+            "pending_polls": 7107,
+            "poll_without_wake": 2,
+            "receive_calls": 10104,
+            "receives_per_sample": 2.0,
+            "sampled_operations": 5052,
+            "wake_during_poll": 2
+          }
+        }
+      },
+      "median_interval_15_throughput_change_fraction": {
+        "isolated": -0.00276734523719141,
+        "shared": 0.0021769833451292797
+      },
+      "ratios": {
+        "default_interval": {
+          "floors_passed": 0,
+          "median": 0.9284516341438679,
+          "pairs": 4
+        },
+        "interval_15": {
+          "floors_passed": 0,
+          "median": 0.9252930615369394,
+          "pairs": 4
+        }
+      }
+    },
+    "bulk-up": {
+      "default_interval": {
+        "isolated": {
+          "client": {
+            "median_observed_us_per_sampled_operation": {
+              "first_wake_to_next_poll_ns": 12.209279897396247,
+              "pending_to_first_wake_ns": 194.11040248893642
+            },
+            "median_us_per_observed_wait": {
+              "first_wake_to_next_poll_ns": 12.209279897396247,
+              "pending_to_first_wake_ns": 194.11040248893642
+            },
+            "pending_polls": 4630,
+            "poll_without_wake": 0,
+            "receive_calls": 4630,
+            "receives_per_sample": 1.0,
+            "sampled_operations": 4630,
+            "wake_during_poll": 0
+          },
+          "server": {
+            "median_observed_us_per_sampled_operation": {
+              "first_wake_to_next_poll_ns": 36.147846297410084,
+              "pending_to_first_wake_ns": 147.54253946030454
+            },
+            "median_us_per_observed_wait": {
+              "first_wake_to_next_poll_ns": 26.41765774272166,
+              "pending_to_first_wake_ns": 108.48624219359388
+            },
+            "pending_polls": 6340,
+            "poll_without_wake": 0,
+            "receive_calls": 13890,
+            "receives_per_sample": 3.0,
+            "sampled_operations": 4630,
+            "wake_during_poll": 0
+          }
+        },
+        "shared": {
+          "client": {
+            "median_observed_us_per_sampled_operation": {
+              "first_wake_to_next_poll_ns": 14.389219103154009,
+              "pending_to_first_wake_ns": 209.62260016302196
+            },
+            "median_us_per_observed_wait": {
+              "first_wake_to_next_poll_ns": 14.389219103154009,
+              "pending_to_first_wake_ns": 209.62260016302196
+            },
+            "pending_polls": 4986,
+            "poll_without_wake": 0,
+            "receive_calls": 4986,
+            "receives_per_sample": 1.0,
+            "sampled_operations": 4986,
+            "wake_during_poll": 0
+          },
+          "server": {
+            "median_observed_us_per_sampled_operation": {
+              "first_wake_to_next_poll_ns": 42.50480405595595,
+              "pending_to_first_wake_ns": 160.63749259230678
+            },
+            "median_us_per_observed_wait": {
+              "first_wake_to_next_poll_ns": 29.506976589245802,
+              "pending_to_first_wake_ns": 111.94875589383653
+            },
+            "pending_polls": 7131,
+            "poll_without_wake": 0,
+            "receive_calls": 14958,
+            "receives_per_sample": 3.0,
+            "sampled_operations": 4986,
+            "wake_during_poll": 0
+          }
+        }
+      },
+      "interval_15": {
+        "isolated": {
+          "client": {
+            "median_observed_us_per_sampled_operation": {
+              "first_wake_to_next_poll_ns": 12.486169177763237,
+              "pending_to_first_wake_ns": 193.27268757257718
+            },
+            "median_us_per_observed_wait": {
+              "first_wake_to_next_poll_ns": 12.486169177763237,
+              "pending_to_first_wake_ns": 193.27268757257718
+            },
+            "pending_polls": 4647,
+            "poll_without_wake": 0,
+            "receive_calls": 4647,
+            "receives_per_sample": 1.0,
+            "sampled_operations": 4647,
+            "wake_during_poll": 0
+          },
+          "server": {
+            "median_observed_us_per_sampled_operation": {
+              "first_wake_to_next_poll_ns": 36.600166905397685,
+              "pending_to_first_wake_ns": 146.33945480689314
+            },
+            "median_us_per_observed_wait": {
+              "first_wake_to_next_poll_ns": 26.695250369878778,
+              "pending_to_first_wake_ns": 107.43610797109977
+            },
+            "pending_polls": 6336,
+            "poll_without_wake": 2,
+            "receive_calls": 13941,
+            "receives_per_sample": 3.0,
+            "sampled_operations": 4647,
+            "wake_during_poll": 2
+          }
+        },
+        "shared": {
+          "client": {
+            "median_observed_us_per_sampled_operation": {
+              "first_wake_to_next_poll_ns": 14.800234446793077,
+              "pending_to_first_wake_ns": 211.88730075555554
+            },
+            "median_us_per_observed_wait": {
+              "first_wake_to_next_poll_ns": 14.800234446793077,
+              "pending_to_first_wake_ns": 211.88730075555554
+            },
+            "pending_polls": 4979,
+            "poll_without_wake": 0,
+            "receive_calls": 4979,
+            "receives_per_sample": 1.0,
+            "sampled_operations": 4979,
+            "wake_during_poll": 0
+          },
+          "server": {
+            "median_observed_us_per_sampled_operation": {
+              "first_wake_to_next_poll_ns": 43.28316898243352,
+              "pending_to_first_wake_ns": 160.63738086902242
+            },
+            "median_us_per_observed_wait": {
+              "first_wake_to_next_poll_ns": 29.989915015157923,
+              "pending_to_first_wake_ns": 112.55004325791762
+            },
+            "pending_polls": 7152,
+            "poll_without_wake": 2,
+            "receive_calls": 14937,
+            "receives_per_sample": 3.0,
+            "sampled_operations": 4979,
+            "wake_during_poll": 2
+          }
+        }
+      },
+      "median_interval_15_throughput_change_fraction": {
+        "isolated": 0.003946412118527698,
+        "shared": -0.0007552636212280195
+      },
+      "ratios": {
+        "default_interval": {
+          "floors_passed": 0,
+          "median": 0.9308369343282505,
+          "pairs": 4
+        },
+        "interval_15": {
+          "floors_passed": 0,
+          "median": 0.9316300069252439,
+          "pairs": 4
+        }
+      }
+    }
+  },
+  "verification": {
+    "rust_format": "passed",
+    "socketless_cli_rejection_checks": 3,
+    "socketless_example_tests": 25,
+    "strict_focused_clippy": "passed"
+  },
+  "windows": [
+    {
+      "bytes_per_second": 654794752.0,
+      "client": {
+        "configured_pause_per_operation_ns": 0,
+        "head_upload_finish_total_ns": 13471740436,
+        "reader_pause_actual_total_ns": 0,
+        "reader_pause_oversleep_total_ns": 0,
+        "response_drain_verify_total_ns": 18020285772,
+        "successful_started_in_window": 79939
+      },
+      "client_receive_wake": {
+        "first_wake_to_next_poll_ns": {
+          "count": 1249,
+          "max_ns": 122500,
+          "sum_ns": 17109971
+        },
+        "pending_polls": 1249,
+        "pending_to_first_wake_ns": {
+          "count": 1249,
+          "max_ns": 585041,
+          "sum_ns": 259945036
+        },
+        "poll_without_wake": 0,
+        "receive_calls": 1249,
+        "sample_stride": 64,
+        "sampled_operations": 1249,
+        "wake_during_poll": 0
+      },
+      "drained_operations": 8,
+      "elapsed_ns": 4000000000,
+      "fast_event_poll": false,
+      "isolated": false,
+      "profile": "bulk-up",
+      "repeat": 1,
+      "server": {
+        "handler_entry_to_head_accepted_ns": {
+          "count": 1249,
+          "max_ns": 37041,
+          "sum_ns": 1607546
+        },
+        "head_accepted_to_request_eof_ns": {
+          "count": 1249,
+          "max_ns": 488291,
+          "sum_ns": 285552556
+        },
+        "request_byte_verification_ns": {
+          "count": 1249,
+          "max_ns": 40542,
+          "sum_ns": 20731114
+        },
+        "request_eof_to_first_response_data_accepted_ns": {
+          "count": 0,
+          "max_ns": 0,
+          "sum_ns": 0
+        },
+        "request_eof_to_response_finish_accepted_ns": {
+          "count": 1249,
+          "max_ns": 40250,
+          "sum_ns": 1294567
+        }
+      },
+      "server_receive_wake": {
+        "first_wake_to_next_poll_ns": {
+          "count": 1771,
+          "max_ns": 140000,
+          "sum_ns": 52155135
+        },
+        "pending_polls": 1771,
+        "pending_to_first_wake_ns": {
+          "count": 1771,
+          "max_ns": 420125,
+          "sum_ns": 199310834
+        },
+        "poll_without_wake": 0,
+        "receive_calls": 3747,
+        "sample_stride": 64,
+        "sampled_operations": 1249,
+        "wake_during_poll": 0
+      },
+      "verified_operations": 79931
+    },
+    {
+      "bytes_per_second": 607289344.0,
+      "client": {
+        "configured_pause_per_operation_ns": 0,
+        "head_upload_finish_total_ns": 11879655461,
+        "reader_pause_actual_total_ns": 0,
+        "reader_pause_oversleep_total_ns": 0,
+        "response_drain_verify_total_ns": 15419705437,
+        "successful_started_in_window": 74140
+      },
+      "client_receive_wake": {
+        "first_wake_to_next_poll_ns": {
+          "count": 1158,
+          "max_ns": 83541,
+          "sum_ns": 14120036
+        },
+        "pending_polls": 1158,
+        "pending_to_first_wake_ns": {
+          "count": 1158,
+          "max_ns": 970334,
+          "sum_ns": 225485850
+        },
+        "poll_without_wake": 0,
+        "receive_calls": 1158,
+        "sample_stride": 64,
+        "sampled_operations": 1158,
+        "wake_during_poll": 0
+      },
+      "drained_operations": 8,
+      "elapsed_ns": 4000000000,
+      "fast_event_poll": true,
+      "isolated": true,
+      "profile": "bulk-up",
+      "repeat": 1,
+      "server": {
+        "handler_entry_to_head_accepted_ns": {
+          "count": 1158,
+          "max_ns": 16041,
+          "sum_ns": 1301792
+        },
+        "head_accepted_to_request_eof_ns": {
+          "count": 1158,
+          "max_ns": 988375,
+          "sum_ns": 241981049
+        },
+        "request_byte_verification_ns": {
+          "count": 1158,
+          "max_ns": 35291,
+          "sum_ns": 19086780
+        },
+        "request_eof_to_first_response_data_accepted_ns": {
+          "count": 0,
+          "max_ns": 0,
+          "sum_ns": 0
+        },
+        "request_eof_to_response_finish_accepted_ns": {
+          "count": 1158,
+          "max_ns": 36416,
+          "sum_ns": 1015360
+        }
+      },
+      "server_receive_wake": {
+        "first_wake_to_next_poll_ns": {
+          "count": 1578,
+          "max_ns": 119459,
+          "sum_ns": 41588368
+        },
+        "pending_polls": 1578,
+        "pending_to_first_wake_ns": {
+          "count": 1578,
+          "max_ns": 947250,
+          "sum_ns": 171140676
+        },
+        "poll_without_wake": 0,
+        "receive_calls": 3474,
+        "sample_stride": 64,
+        "sampled_operations": 1158,
+        "wake_during_poll": 0
+      },
+      "verified_operations": 74132
+    },
+    {
+      "bytes_per_second": 608804864.0,
+      "client": {
+        "configured_pause_per_operation_ns": 0,
+        "head_upload_finish_total_ns": 11809966425,
+        "reader_pause_actual_total_ns": 0,
+        "reader_pause_oversleep_total_ns": 0,
+        "response_drain_verify_total_ns": 15468232643,
+        "successful_started_in_window": 74325
+      },
+      "client_receive_wake": {
+        "first_wake_to_next_poll_ns": {
+          "count": 1161,
+          "max_ns": 111500,
+          "sum_ns": 14005167
+        },
+        "pending_polls": 1161,
+        "pending_to_first_wake_ns": {
+          "count": 1161,
+          "max_ns": 349500,
+          "sum_ns": 226075987
+        },
+        "poll_without_wake": 0,
+        "receive_calls": 1161,
+        "sample_stride": 64,
+        "sampled_operations": 1161,
+        "wake_during_poll": 0
+      },
+      "drained_operations": 8,
+      "elapsed_ns": 4000000000,
+      "fast_event_poll": false,
+      "isolated": true,
+      "profile": "bulk-up",
+      "repeat": 1,
+      "server": {
+        "handler_entry_to_head_accepted_ns": {
+          "count": 1161,
+          "max_ns": 29541,
+          "sum_ns": 1288765
+        },
+        "head_accepted_to_request_eof_ns": {
+          "count": 1161,
+          "max_ns": 372209,
+          "sum_ns": 242913578
+        },
+        "request_byte_verification_ns": {
+          "count": 1161,
+          "max_ns": 34541,
+          "sum_ns": 19027028
+        },
+        "request_eof_to_first_response_data_accepted_ns": {
+          "count": 0,
+          "max_ns": 0,
+          "sum_ns": 0
+        },
+        "request_eof_to_response_finish_accepted_ns": {
+          "count": 1161,
+          "max_ns": 44125,
+          "sum_ns": 1062689
+        }
+      },
+      "server_receive_wake": {
+        "first_wake_to_next_poll_ns": {
+          "count": 1570,
+          "max_ns": 121333,
+          "sum_ns": 41255659
+        },
+        "pending_polls": 1570,
+        "pending_to_first_wake_ns": {
+          "count": 1570,
+          "max_ns": 273125,
+          "sum_ns": 171491185
+        },
+        "poll_without_wake": 0,
+        "receive_calls": 3483,
+        "sample_stride": 64,
+        "sampled_operations": 1161,
+        "wake_during_poll": 0
+      },
+      "verified_operations": 74317
+    },
+    {
+      "bytes_per_second": 655794176.0,
+      "client": {
+        "configured_pause_per_operation_ns": 0,
+        "head_upload_finish_total_ns": 13413086149,
+        "reader_pause_actual_total_ns": 0,
+        "reader_pause_oversleep_total_ns": 0,
+        "response_drain_verify_total_ns": 18088477698,
+        "successful_started_in_window": 80061
+      },
+      "client_receive_wake": {
+        "first_wake_to_next_poll_ns": {
+          "count": 1250,
+          "max_ns": 108625,
+          "sum_ns": 20015722
+        },
+        "pending_polls": 1250,
+        "pending_to_first_wake_ns": {
+          "count": 1250,
+          "max_ns": 436417,
+          "sum_ns": 265021238
+        },
+        "poll_without_wake": 0,
+        "receive_calls": 1250,
+        "sample_stride": 64,
+        "sampled_operations": 1250,
+        "wake_during_poll": 0
+      },
+      "drained_operations": 8,
+      "elapsed_ns": 4000000000,
+      "fast_event_poll": true,
+      "isolated": false,
+      "profile": "bulk-up",
+      "repeat": 1,
+      "server": {
+        "handler_entry_to_head_accepted_ns": {
+          "count": 1250,
+          "max_ns": 43583,
+          "sum_ns": 1430450
+        },
+        "head_accepted_to_request_eof_ns": {
+          "count": 1250,
+          "max_ns": 511208,
+          "sum_ns": 286336196
+        },
+        "request_byte_verification_ns": {
+          "count": 1250,
+          "max_ns": 41291,
+          "sum_ns": 20627589
+        },
+        "request_eof_to_first_response_data_accepted_ns": {
+          "count": 0,
+          "max_ns": 0,
+          "sum_ns": 0
+        },
+        "request_eof_to_response_finish_accepted_ns": {
+          "count": 1250,
+          "max_ns": 36792,
+          "sum_ns": 1216212
+        }
+      },
+      "server_receive_wake": {
+        "first_wake_to_next_poll_ns": {
+          "count": 1839,
+          "max_ns": 181459,
+          "sum_ns": 54512998
+        },
+        "pending_polls": 1839,
+        "pending_to_first_wake_ns": {
+          "count": 1839,
+          "max_ns": 326667,
+          "sum_ns": 198916161
+        },
+        "poll_without_wake": 0,
+        "receive_calls": 3750,
+        "sample_stride": 64,
+        "sampled_operations": 1250,
+        "wake_during_poll": 0
+      },
+      "verified_operations": 80053
+    },
+    {
+      "bytes_per_second": 662265856.0,
+      "client": {
+        "configured_pause_per_operation_ns": 0,
+        "head_upload_finish_total_ns": 13958204017,
+        "reader_pause_actual_total_ns": 0,
+        "reader_pause_oversleep_total_ns": 0,
+        "response_drain_verify_total_ns": 17503549053,
+        "successful_started_in_window": 80851
+      },
+      "client_receive_wake": {
+        "first_wake_to_next_poll_ns": {
+          "count": 1434,
+          "max_ns": 172917,
+          "sum_ns": 40167462
+        },
+        "pending_polls": 1435,
+        "pending_to_first_wake_ns": {
+          "count": 1434,
+          "max_ns": 761583,
+          "sum_ns": 216909206
+        },
+        "poll_without_wake": 1,
+        "receive_calls": 2526,
+        "sample_stride": 64,
+        "sampled_operations": 1263,
+        "wake_during_poll": 1
+      },
+      "drained_operations": 8,
+      "elapsed_ns": 4000000000,
+      "fast_event_poll": false,
+      "isolated": false,
+      "profile": "bulk-down",
+      "repeat": 1,
+      "server": {
+        "handler_entry_to_head_accepted_ns": {
+          "count": 1263,
+          "max_ns": 49375,
+          "sum_ns": 1673914
+        },
+        "head_accepted_to_request_eof_ns": {
+          "count": 1263,
+          "max_ns": 373208,
+          "sum_ns": 210061927
+        },
+        "request_byte_verification_ns": {
+          "count": 1263,
+          "max_ns": 13166,
+          "sum_ns": 784700
+        },
+        "request_eof_to_first_response_data_accepted_ns": {
+          "count": 1263,
+          "max_ns": 45166,
+          "sum_ns": 2134120
+        },
+        "request_eof_to_response_finish_accepted_ns": {
+          "count": 1263,
+          "max_ns": 52417,
+          "sum_ns": 2709578
+        }
+      },
+      "server_receive_wake": {
+        "first_wake_to_next_poll_ns": {
+          "count": 1732,
+          "max_ns": 116917,
+          "sum_ns": 28718960
+        },
+        "pending_polls": 1732,
+        "pending_to_first_wake_ns": {
+          "count": 1732,
+          "max_ns": 305458,
+          "sum_ns": 174755327
+        },
+        "poll_without_wake": 0,
+        "receive_calls": 2526,
+        "sample_stride": 64,
+        "sampled_operations": 1263,
+        "wake_during_poll": 0
+      },
+      "verified_operations": 80843
+    },
+    {
+      "bytes_per_second": 615104512.0,
+      "client": {
+        "configured_pause_per_operation_ns": 0,
+        "head_upload_finish_total_ns": 12072046561,
+        "reader_pause_actual_total_ns": 0,
+        "reader_pause_oversleep_total_ns": 0,
+        "response_drain_verify_total_ns": 15196436231,
+        "successful_started_in_window": 75094
+      },
+      "client_receive_wake": {
+        "first_wake_to_next_poll_ns": {
+          "count": 1300,
+          "max_ns": 138792,
+          "sum_ns": 33366678
+        },
+        "pending_polls": 1300,
+        "pending_to_first_wake_ns": {
+          "count": 1300,
+          "max_ns": 335958,
+          "sum_ns": 184272209
+        },
+        "poll_without_wake": 0,
+        "receive_calls": 2346,
+        "sample_stride": 64,
+        "sampled_operations": 1173,
+        "wake_during_poll": 0
+      },
+      "drained_operations": 8,
+      "elapsed_ns": 4000000000,
+      "fast_event_poll": true,
+      "isolated": true,
+      "profile": "bulk-down",
+      "repeat": 1,
+      "server": {
+        "handler_entry_to_head_accepted_ns": {
+          "count": 1173,
+          "max_ns": 34333,
+          "sum_ns": 1349462
+        },
+        "head_accepted_to_request_eof_ns": {
+          "count": 1173,
+          "max_ns": 343209,
+          "sum_ns": 177161538
+        },
+        "request_byte_verification_ns": {
+          "count": 1173,
+          "max_ns": 13375,
+          "sum_ns": 747828
+        },
+        "request_eof_to_first_response_data_accepted_ns": {
+          "count": 1173,
+          "max_ns": 43917,
+          "sum_ns": 1971958
+        },
+        "request_eof_to_response_finish_accepted_ns": {
+          "count": 1173,
+          "max_ns": 44375,
+          "sum_ns": 2475877
+        }
+      },
+      "server_receive_wake": {
+        "first_wake_to_next_poll_ns": {
+          "count": 1637,
+          "max_ns": 117916,
+          "sum_ns": 26707617
+        },
+        "pending_polls": 1637,
+        "pending_to_first_wake_ns": {
+          "count": 1637,
+          "max_ns": 324250,
+          "sum_ns": 144820248
+        },
+        "poll_without_wake": 0,
+        "receive_calls": 2346,
+        "sample_stride": 64,
+        "sampled_operations": 1173,
+        "wake_during_poll": 0
+      },
+      "verified_operations": 75086
+    },
+    {
+      "bytes_per_second": 614907904.0,
+      "client": {
+        "configured_pause_per_operation_ns": 0,
+        "head_upload_finish_total_ns": 12024684842,
+        "reader_pause_actual_total_ns": 0,
+        "reader_pause_oversleep_total_ns": 0,
+        "response_drain_verify_total_ns": 15218283767,
+        "successful_started_in_window": 75070
+      },
+      "client_receive_wake": {
+        "first_wake_to_next_poll_ns": {
+          "count": 1281,
+          "max_ns": 136541,
+          "sum_ns": 32558835
+        },
+        "pending_polls": 1281,
+        "pending_to_first_wake_ns": {
+          "count": 1281,
+          "max_ns": 827917,
+          "sum_ns": 187775628
+        },
+        "poll_without_wake": 0,
+        "receive_calls": 2344,
+        "sample_stride": 64,
+        "sampled_operations": 1172,
+        "wake_during_poll": 0
+      },
+      "drained_operations": 8,
+      "elapsed_ns": 4000000000,
+      "fast_event_poll": false,
+      "isolated": true,
+      "profile": "bulk-down",
+      "repeat": 1,
+      "server": {
+        "handler_entry_to_head_accepted_ns": {
+          "count": 1172,
+          "max_ns": 22333,
+          "sum_ns": 1357859
+        },
+        "head_accepted_to_request_eof_ns": {
+          "count": 1172,
+          "max_ns": 298250,
+          "sum_ns": 182118472
+        },
+        "request_byte_verification_ns": {
+          "count": 1172,
+          "max_ns": 11875,
+          "sum_ns": 718875
+        },
+        "request_eof_to_first_response_data_accepted_ns": {
+          "count": 1172,
+          "max_ns": 41917,
+          "sum_ns": 1734679
+        },
+        "request_eof_to_response_finish_accepted_ns": {
+          "count": 1172,
+          "max_ns": 42375,
+          "sum_ns": 2353715
+        }
+      },
+      "server_receive_wake": {
+        "first_wake_to_next_poll_ns": {
+          "count": 1674,
+          "max_ns": 130750,
+          "sum_ns": 25648501
+        },
+        "pending_polls": 1674,
+        "pending_to_first_wake_ns": {
+          "count": 1674,
+          "max_ns": 279166,
+          "sum_ns": 150198898
+        },
+        "poll_without_wake": 0,
+        "receive_calls": 2344,
+        "sample_stride": 64,
+        "sampled_operations": 1172,
+        "wake_during_poll": 0
+      },
+      "verified_operations": 75062
+    },
+    {
+      "bytes_per_second": 662593536.0,
+      "client": {
+        "configured_pause_per_operation_ns": 0,
+        "head_upload_finish_total_ns": 13992925738,
+        "reader_pause_actual_total_ns": 0,
+        "reader_pause_oversleep_total_ns": 0,
+        "response_drain_verify_total_ns": 17472448935,
+        "successful_started_in_window": 80891
+      },
+      "client_receive_wake": {
+        "first_wake_to_next_poll_ns": {
+          "count": 1429,
+          "max_ns": 168625,
+          "sum_ns": 39362849
+        },
+        "pending_polls": 1429,
+        "pending_to_first_wake_ns": {
+          "count": 1429,
+          "max_ns": 352167,
+          "sum_ns": 213811049
+        },
+        "poll_without_wake": 0,
+        "receive_calls": 2526,
+        "sample_stride": 64,
+        "sampled_operations": 1263,
+        "wake_during_poll": 0
+      },
+      "drained_operations": 8,
+      "elapsed_ns": 4000000000,
+      "fast_event_poll": true,
+      "isolated": false,
+      "profile": "bulk-down",
+      "repeat": 1,
+      "server": {
+        "handler_entry_to_head_accepted_ns": {
+          "count": 1263,
+          "max_ns": 46000,
+          "sum_ns": 1667002
+        },
+        "head_accepted_to_request_eof_ns": {
+          "count": 1263,
+          "max_ns": 351291,
+          "sum_ns": 206365258
+        },
+        "request_byte_verification_ns": {
+          "count": 1263,
+          "max_ns": 7334,
+          "sum_ns": 777842
+        },
+        "request_eof_to_first_response_data_accepted_ns": {
+          "count": 1263,
+          "max_ns": 34458,
+          "sum_ns": 2027591
+        },
+        "request_eof_to_response_finish_accepted_ns": {
+          "count": 1263,
+          "max_ns": 34833,
+          "sum_ns": 2602067
+        }
+      },
+      "server_receive_wake": {
+        "first_wake_to_next_poll_ns": {
+          "count": 1787,
+          "max_ns": 117833,
+          "sum_ns": 31004493
+        },
+        "pending_polls": 1787,
+        "pending_to_first_wake_ns": {
+          "count": 1787,
+          "max_ns": 301959,
+          "sum_ns": 168903497
+        },
+        "poll_without_wake": 0,
+        "receive_calls": 2526,
+        "sample_stride": 64,
+        "sampled_operations": 1263,
+        "wake_during_poll": 0
+      },
+      "verified_operations": 80883
+    },
+    {
+      "bytes_per_second": 610213888.0,
+      "client": {
+        "configured_pause_per_operation_ns": 0,
+        "head_upload_finish_total_ns": 12094575365,
+        "reader_pause_actual_total_ns": 0,
+        "reader_pause_oversleep_total_ns": 0,
+        "response_drain_verify_total_ns": 15147421356,
+        "successful_started_in_window": 74497
+      },
+      "client_receive_wake": {
+        "first_wake_to_next_poll_ns": {
+          "count": 1279,
+          "max_ns": 133709,
+          "sum_ns": 34266902
+        },
+        "pending_polls": 1280,
+        "pending_to_first_wake_ns": {
+          "count": 1279,
+          "max_ns": 306708,
+          "sum_ns": 186265673
+        },
+        "poll_without_wake": 1,
+        "receive_calls": 2328,
+        "sample_stride": 64,
+        "sampled_operations": 1164,
+        "wake_during_poll": 1
+      },
+      "drained_operations": 8,
+      "elapsed_ns": 4000000000,
+      "fast_event_poll": true,
+      "isolated": true,
+      "profile": "bulk-down",
+      "repeat": 2,
+      "server": {
+        "handler_entry_to_head_accepted_ns": {
+          "count": 1164,
+          "max_ns": 43916,
+          "sum_ns": 1479441
+        },
+        "head_accepted_to_request_eof_ns": {
+          "count": 1164,
+          "max_ns": 335916,
+          "sum_ns": 180167343
+        },
+        "request_byte_verification_ns": {
+          "count": 1164,
+          "max_ns": 13042,
+          "sum_ns": 748348
+        },
+        "request_eof_to_first_response_data_accepted_ns": {
+          "count": 1164,
+          "max_ns": 35042,
+          "sum_ns": 1877192
+        },
+        "request_eof_to_response_finish_accepted_ns": {
+          "count": 1164,
+          "max_ns": 35583,
+          "sum_ns": 2434868
+        }
+      },
+      "server_receive_wake": {
+        "first_wake_to_next_poll_ns": {
+          "count": 1664,
+          "max_ns": 112417,
+          "sum_ns": 26182750
+        },
+        "pending_polls": 1664,
+        "pending_to_first_wake_ns": {
+          "count": 1664,
+          "max_ns": 280167,
+          "sum_ns": 148383085
+        },
+        "poll_without_wake": 0,
+        "receive_calls": 2328,
+        "sample_stride": 64,
+        "sampled_operations": 1164,
+        "wake_during_poll": 0
+      },
+      "verified_operations": 74489
+    },
+    {
+      "bytes_per_second": 662388736.0,
+      "client": {
+        "configured_pause_per_operation_ns": 0,
+        "head_upload_finish_total_ns": 13978676638,
+        "reader_pause_actual_total_ns": 0,
+        "reader_pause_oversleep_total_ns": 0,
+        "response_drain_verify_total_ns": 17483288639,
+        "successful_started_in_window": 80866
+      },
+      "client_receive_wake": {
+        "first_wake_to_next_poll_ns": {
+          "count": 1423,
+          "max_ns": 184875,
+          "sum_ns": 38691614
+        },
+        "pending_polls": 1423,
+        "pending_to_first_wake_ns": {
+          "count": 1423,
+          "max_ns": 326125,
+          "sum_ns": 214025579
+        },
+        "poll_without_wake": 0,
+        "receive_calls": 2526,
+        "sample_stride": 64,
+        "sampled_operations": 1263,
+        "wake_during_poll": 0
+      },
+      "drained_operations": 8,
+      "elapsed_ns": 4000000000,
+      "fast_event_poll": true,
+      "isolated": false,
+      "profile": "bulk-down",
+      "repeat": 2,
+      "server": {
+        "handler_entry_to_head_accepted_ns": {
+          "count": 1263,
+          "max_ns": 42500,
+          "sum_ns": 1526320
+        },
+        "head_accepted_to_request_eof_ns": {
+          "count": 1263,
+          "max_ns": 373833,
+          "sum_ns": 209480207
+        },
+        "request_byte_verification_ns": {
+          "count": 1263,
+          "max_ns": 8416,
+          "sum_ns": 786545
+        },
+        "request_eof_to_first_response_data_accepted_ns": {
+          "count": 1263,
+          "max_ns": 47250,
+          "sum_ns": 2295341
+        },
+        "request_eof_to_response_finish_accepted_ns": {
+          "count": 1263,
+          "max_ns": 52166,
+          "sum_ns": 2986339
+        }
+      },
+      "server_receive_wake": {
+        "first_wake_to_next_poll_ns": {
+          "count": 1774,
+          "max_ns": 126459,
+          "sum_ns": 32279234
+        },
+        "pending_polls": 1774,
+        "pending_to_first_wake_ns": {
+          "count": 1774,
+          "max_ns": 360792,
+          "sum_ns": 170670712
+        },
+        "poll_without_wake": 0,
+        "receive_calls": 2526,
+        "sample_stride": 64,
+        "sampled_operations": 1263,
+        "wake_during_poll": 0
+      },
+      "verified_operations": 80858
+    },
+    {
+      "bytes_per_second": 650272768.0,
+      "client": {
+        "configured_pause_per_operation_ns": 0,
+        "head_upload_finish_total_ns": 13967608033,
+        "reader_pause_actual_total_ns": 0,
+        "reader_pause_oversleep_total_ns": 0,
+        "response_drain_verify_total_ns": 17475183925,
+        "successful_started_in_window": 79387
+      },
+      "client_receive_wake": {
+        "first_wake_to_next_poll_ns": {
+          "count": 1399,
+          "max_ns": 186166,
+          "sum_ns": 38312009
+        },
+        "pending_polls": 1400,
+        "pending_to_first_wake_ns": {
+          "count": 1399,
+          "max_ns": 370291,
+          "sum_ns": 214704377
+        },
+        "poll_without_wake": 1,
+        "receive_calls": 2480,
+        "sample_stride": 64,
+        "sampled_operations": 1240,
+        "wake_during_poll": 1
+      },
+      "drained_operations": 8,
+      "elapsed_ns": 4000000000,
+      "fast_event_poll": false,
+      "isolated": false,
+      "profile": "bulk-down",
+      "repeat": 2,
+      "server": {
+        "handler_entry_to_head_accepted_ns": {
+          "count": 1240,
+          "max_ns": 51750,
+          "sum_ns": 1714129
+        },
+        "head_accepted_to_request_eof_ns": {
+          "count": 1240,
+          "max_ns": 399375,
+          "sum_ns": 208013724
+        },
+        "request_byte_verification_ns": {
+          "count": 1240,
+          "max_ns": 17125,
+          "sum_ns": 794838
+        },
+        "request_eof_to_first_response_data_accepted_ns": {
+          "count": 1240,
+          "max_ns": 48542,
+          "sum_ns": 2018183
+        },
+        "request_eof_to_response_finish_accepted_ns": {
+          "count": 1240,
+          "max_ns": 48875,
+          "sum_ns": 2694943
+        }
+      },
+      "server_receive_wake": {
+        "first_wake_to_next_poll_ns": {
+          "count": 1747,
+          "max_ns": 108833,
+          "sum_ns": 31486887
+        },
+        "pending_polls": 1747,
+        "pending_to_first_wake_ns": {
+          "count": 1747,
+          "max_ns": 344417,
+          "sum_ns": 169559398
+        },
+        "poll_without_wake": 0,
+        "receive_calls": 2480,
+        "sample_stride": 64,
+        "sampled_operations": 1240,
+        "wake_during_poll": 0
+      },
+      "verified_operations": 79379
+    },
+    {
+      "bytes_per_second": 617152512.0,
+      "client": {
+        "configured_pause_per_operation_ns": 0,
+        "head_upload_finish_total_ns": 12048464394,
+        "reader_pause_actual_total_ns": 0,
+        "reader_pause_oversleep_total_ns": 0,
+        "response_drain_verify_total_ns": 15187552775,
+        "successful_started_in_window": 75344
+      },
+      "client_receive_wake": {
+        "first_wake_to_next_poll_ns": {
+          "count": 1298,
+          "max_ns": 139750,
+          "sum_ns": 32785022
+        },
+        "pending_polls": 1299,
+        "pending_to_first_wake_ns": {
+          "count": 1298,
+          "max_ns": 302917,
+          "sum_ns": 187877003
+        },
+        "poll_without_wake": 1,
+        "receive_calls": 2354,
+        "sample_stride": 64,
+        "sampled_operations": 1177,
+        "wake_during_poll": 1
+      },
+      "drained_operations": 8,
+      "elapsed_ns": 4000000000,
+      "fast_event_poll": false,
+      "isolated": true,
+      "profile": "bulk-down",
+      "repeat": 2,
+      "server": {
+        "handler_entry_to_head_accepted_ns": {
+          "count": 1177,
+          "max_ns": 45500,
+          "sum_ns": 1475450
+        },
+        "head_accepted_to_request_eof_ns": {
+          "count": 1177,
+          "max_ns": 314625,
+          "sum_ns": 179210050
+        },
+        "request_byte_verification_ns": {
+          "count": 1177,
+          "max_ns": 16958,
+          "sum_ns": 747416
+        },
+        "request_eof_to_first_response_data_accepted_ns": {
+          "count": 1177,
+          "max_ns": 23417,
+          "sum_ns": 1974133
+        },
+        "request_eof_to_response_finish_accepted_ns": {
+          "count": 1177,
+          "max_ns": 23709,
+          "sum_ns": 2498418
+        }
+      },
+      "server_receive_wake": {
+        "first_wake_to_next_poll_ns": {
+          "count": 1644,
+          "max_ns": 97125,
+          "sum_ns": 25509470
+        },
+        "pending_polls": 1645,
+        "pending_to_first_wake_ns": {
+          "count": 1644,
+          "max_ns": 288167,
+          "sum_ns": 147629523
+        },
+        "poll_without_wake": 1,
+        "receive_calls": 2354,
+        "sample_stride": 64,
+        "sampled_operations": 1177,
+        "wake_during_poll": 1
+      },
+      "verified_operations": 75336
+    },
+    {
+      "bytes_per_second": 614670336.0,
+      "client": {
+        "configured_pause_per_operation_ns": 0,
+        "head_upload_finish_total_ns": 11887388254,
+        "reader_pause_actual_total_ns": 0,
+        "reader_pause_oversleep_total_ns": 0,
+        "response_drain_verify_total_ns": 15389021028,
+        "successful_started_in_window": 75041
+      },
+      "client_receive_wake": {
+        "first_wake_to_next_poll_ns": {
+          "count": 1172,
+          "max_ns": 107125,
+          "sum_ns": 14976836
+        },
+        "pending_polls": 1172,
+        "pending_to_first_wake_ns": {
+          "count": 1172,
+          "max_ns": 412542,
+          "sum_ns": 225911169
+        },
+        "poll_without_wake": 0,
+        "receive_calls": 1172,
+        "sample_stride": 64,
+        "sampled_operations": 1172,
+        "wake_during_poll": 0
+      },
+      "drained_operations": 8,
+      "elapsed_ns": 4000000000,
+      "fast_event_poll": true,
+      "isolated": true,
+      "profile": "bulk-up",
+      "repeat": 2,
+      "server": {
+        "handler_entry_to_head_accepted_ns": {
+          "count": 1172,
+          "max_ns": 48125,
+          "sum_ns": 1418252
+        },
+        "head_accepted_to_request_eof_ns": {
+          "count": 1172,
+          "max_ns": 858834,
+          "sum_ns": 244585195
+        },
+        "request_byte_verification_ns": {
+          "count": 1172,
+          "max_ns": 38250,
+          "sum_ns": 19345844
+        },
+        "request_eof_to_first_response_data_accepted_ns": {
+          "count": 0,
+          "max_ns": 0,
+          "sum_ns": 0
+        },
+        "request_eof_to_response_finish_accepted_ns": {
+          "count": 1172,
+          "max_ns": 24083,
+          "sum_ns": 999665
+        }
+      },
+      "server_receive_wake": {
+        "first_wake_to_next_poll_ns": {
+          "count": 1571,
+          "max_ns": 128542,
+          "sum_ns": 42991174
+        },
+        "pending_polls": 1572,
+        "pending_to_first_wake_ns": {
+          "count": 1571,
+          "max_ns": 792416,
+          "sum_ns": 171083593
+        },
+        "poll_without_wake": 1,
+        "receive_calls": 3516,
+        "sample_stride": 64,
+        "sampled_operations": 1172,
+        "wake_during_poll": 1
+      },
+      "verified_operations": 75033
+    },
+    {
+      "bytes_per_second": 650821632.0,
+      "client": {
+        "configured_pause_per_operation_ns": 0,
+        "head_upload_finish_total_ns": 13444319525,
+        "reader_pause_actual_total_ns": 0,
+        "reader_pause_oversleep_total_ns": 0,
+        "response_drain_verify_total_ns": 18056921107,
+        "successful_started_in_window": 79454
+      },
+      "client_receive_wake": {
+        "first_wake_to_next_poll_ns": {
+          "count": 1241,
+          "max_ns": 88750,
+          "sum_ns": 18223298
+        },
+        "pending_polls": 1241,
+        "pending_to_first_wake_ns": {
+          "count": 1241,
+          "max_ns": 940458,
+          "sum_ns": 265448419
+        },
+        "poll_without_wake": 0,
+        "receive_calls": 1241,
+        "sample_stride": 64,
+        "sampled_operations": 1241,
+        "wake_during_poll": 0
+      },
+      "drained_operations": 8,
+      "elapsed_ns": 4000000000,
+      "fast_event_poll": true,
+      "isolated": false,
+      "profile": "bulk-up",
+      "repeat": 2,
+      "server": {
+        "handler_entry_to_head_accepted_ns": {
+          "count": 1241,
+          "max_ns": 22041,
+          "sum_ns": 1391868
+        },
+        "head_accepted_to_request_eof_ns": {
+          "count": 1241,
+          "max_ns": 889083,
+          "sum_ns": 288745983
+        },
+        "request_byte_verification_ns": {
+          "count": 1241,
+          "max_ns": 41457,
+          "sum_ns": 20467000
+        },
+        "request_eof_to_first_response_data_accepted_ns": {
+          "count": 0,
+          "max_ns": 0,
+          "sum_ns": 0
+        },
+        "request_eof_to_response_finish_accepted_ns": {
+          "count": 1241,
+          "max_ns": 46583,
+          "sum_ns": 1230080
+        }
+      },
+      "server_receive_wake": {
+        "first_wake_to_next_poll_ns": {
+          "count": 1760,
+          "max_ns": 126000,
+          "sum_ns": 53308321
+        },
+        "pending_polls": 1760,
+        "pending_to_first_wake_ns": {
+          "count": 1760,
+          "max_ns": 845875,
+          "sum_ns": 202466764
+        },
+        "poll_without_wake": 0,
+        "receive_calls": 3723,
+        "sample_stride": 64,
+        "sampled_operations": 1241,
+        "wake_during_poll": 0
+      },
+      "verified_operations": 79446
+    },
+    {
+      "bytes_per_second": 652804096.0,
+      "client": {
+        "configured_pause_per_operation_ns": 0,
+        "head_upload_finish_total_ns": 13457377432,
+        "reader_pause_actual_total_ns": 0,
+        "reader_pause_oversleep_total_ns": 0,
+        "response_drain_verify_total_ns": 18024553161,
+        "successful_started_in_window": 79696
+      },
+      "client_receive_wake": {
+        "first_wake_to_next_poll_ns": {
+          "count": 1245,
+          "max_ns": 96167,
+          "sum_ns": 18149087
+        },
+        "pending_polls": 1245,
+        "pending_to_first_wake_ns": {
+          "count": 1245,
+          "max_ns": 410917,
+          "sum_ns": 260856822
+        },
+        "poll_without_wake": 0,
+        "receive_calls": 1245,
+        "sample_stride": 64,
+        "sampled_operations": 1245,
+        "wake_during_poll": 0
+      },
+      "drained_operations": 8,
+      "elapsed_ns": 4000000000,
+      "fast_event_poll": false,
+      "isolated": false,
+      "profile": "bulk-up",
+      "repeat": 2,
+      "server": {
+        "handler_entry_to_head_accepted_ns": {
+          "count": 1245,
+          "max_ns": 37750,
+          "sum_ns": 1623356
+        },
+        "head_accepted_to_request_eof_ns": {
+          "count": 1245,
+          "max_ns": 406750,
+          "sum_ns": 285565716
+        },
+        "request_byte_verification_ns": {
+          "count": 1245,
+          "max_ns": 44459,
+          "sum_ns": 20394213
+        },
+        "request_eof_to_first_response_data_accepted_ns": {
+          "count": 0,
+          "max_ns": 0,
+          "sum_ns": 0
+        },
+        "request_eof_to_response_finish_accepted_ns": {
+          "count": 1245,
+          "max_ns": 36958,
+          "sum_ns": 1185309
+        }
+      },
+      "server_receive_wake": {
+        "first_wake_to_next_poll_ns": {
+          "count": 1795,
+          "max_ns": 154292,
+          "sum_ns": 53068122
+        },
+        "pending_polls": 1795,
+        "pending_to_first_wake_ns": {
+          "count": 1795,
+          "max_ns": 293084,
+          "sum_ns": 199522298
+        },
+        "poll_without_wake": 0,
+        "receive_calls": 3735,
+        "sample_stride": 64,
+        "sampled_operations": 1245,
+        "wake_during_poll": 0
+      },
+      "verified_operations": 79688
+    },
+    {
+      "bytes_per_second": 608354304.0,
+      "client": {
+        "configured_pause_per_operation_ns": 0,
+        "head_upload_finish_total_ns": 11888577137,
+        "reader_pause_actual_total_ns": 0,
+        "reader_pause_oversleep_total_ns": 0,
+        "response_drain_verify_total_ns": 15404945209,
+        "successful_started_in_window": 74270
+      },
+      "client_receive_wake": {
+        "first_wake_to_next_poll_ns": {
+          "count": 1160,
+          "max_ns": 78625,
+          "sum_ns": 13463211
+        },
+        "pending_polls": 1160,
+        "pending_to_first_wake_ns": {
+          "count": 1160,
+          "max_ns": 353875,
+          "sum_ns": 224454872
+        },
+        "poll_without_wake": 0,
+        "receive_calls": 1160,
+        "sample_stride": 64,
+        "sampled_operations": 1160,
+        "wake_during_poll": 0
+      },
+      "drained_operations": 8,
+      "elapsed_ns": 4000000000,
+      "fast_event_poll": false,
+      "isolated": true,
+      "profile": "bulk-up",
+      "repeat": 2,
+      "server": {
+        "handler_entry_to_head_accepted_ns": {
+          "count": 1160,
+          "max_ns": 20666,
+          "sum_ns": 1291616
+        },
+        "head_accepted_to_request_eof_ns": {
+          "count": 1160,
+          "max_ns": 366375,
+          "sum_ns": 241309226
+        },
+        "request_byte_verification_ns": {
+          "count": 1160,
+          "max_ns": 47875,
+          "sum_ns": 19081923
+        },
+        "request_eof_to_first_response_data_accepted_ns": {
+          "count": 0,
+          "max_ns": 0,
+          "sum_ns": 0
+        },
+        "request_eof_to_response_finish_accepted_ns": {
+          "count": 1160,
+          "max_ns": 26416,
+          "sum_ns": 1072327
+        }
+      },
+      "server_receive_wake": {
+        "first_wake_to_next_poll_ns": {
+          "count": 1594,
+          "max_ns": 135083,
+          "sum_ns": 42642879
+        },
+        "pending_polls": 1594,
+        "pending_to_first_wake_ns": {
+          "count": 1594,
+          "max_ns": 300041,
+          "sum_ns": 168470298
+        },
+        "poll_without_wake": 0,
+        "receive_calls": 3480,
+        "sample_stride": 64,
+        "sampled_operations": 1160,
+        "wake_during_poll": 0
+      },
+      "verified_operations": 74262
+    },
+    {
+      "bytes_per_second": 610091008.0,
+      "client": {
+        "configured_pause_per_operation_ns": 0,
+        "head_upload_finish_total_ns": 11882234332,
+        "reader_pause_actual_total_ns": 0,
+        "reader_pause_oversleep_total_ns": 0,
+        "response_drain_verify_total_ns": 15400253110,
+        "successful_started_in_window": 74482
+      },
+      "client_receive_wake": {
+        "first_wake_to_next_poll_ns": {
+          "count": 1163,
+          "max_ns": 91375,
+          "sum_ns": 14369492
+        },
+        "pending_polls": 1163,
+        "pending_to_first_wake_ns": {
+          "count": 1163,
+          "max_ns": 400250,
+          "sum_ns": 223863513
+        },
+        "poll_without_wake": 0,
+        "receive_calls": 1163,
+        "sample_stride": 64,
+        "sampled_operations": 1163,
+        "wake_during_poll": 0
+      },
+      "drained_operations": 8,
+      "elapsed_ns": 4000000000,
+      "fast_event_poll": false,
+      "isolated": true,
+      "profile": "bulk-up",
+      "repeat": 3,
+      "server": {
+        "handler_entry_to_head_accepted_ns": {
+          "count": 1163,
+          "max_ns": 45708,
+          "sum_ns": 1309944
+        },
+        "head_accepted_to_request_eof_ns": {
+          "count": 1163,
+          "max_ns": 435875,
+          "sum_ns": 242308658
+        },
+        "request_byte_verification_ns": {
+          "count": 1163,
+          "max_ns": 37708,
+          "sum_ns": 18970594
+        },
+        "request_eof_to_first_response_data_accepted_ns": {
+          "count": 0,
+          "max_ns": 0,
+          "sum_ns": 0
+        },
+        "request_eof_to_response_finish_accepted_ns": {
+          "count": 1163,
+          "max_ns": 48208,
+          "sum_ns": 1252486
+        }
+      },
+      "server_receive_wake": {
+        "first_wake_to_next_poll_ns": {
+          "count": 1587,
+          "max_ns": 130000,
+          "sum_ns": 40482362
+        },
+        "pending_polls": 1587,
+        "pending_to_first_wake_ns": {
+          "count": 1587,
+          "max_ns": 324333,
+          "sum_ns": 171397342
+        },
+        "poll_without_wake": 0,
+        "receive_calls": 3489,
+        "sample_stride": 64,
+        "sampled_operations": 1163,
+        "wake_during_poll": 0
+      },
+      "verified_operations": 74474
+    },
+    {
+      "bytes_per_second": 651673600.0,
+      "client": {
+        "configured_pause_per_operation_ns": 0,
+        "head_upload_finish_total_ns": 13472970773,
+        "reader_pause_actual_total_ns": 0,
+        "reader_pause_oversleep_total_ns": 0,
+        "response_drain_verify_total_ns": 18007209283,
+        "successful_started_in_window": 79558
+      },
+      "client_receive_wake": {
+        "first_wake_to_next_poll_ns": {
+          "count": 1243,
+          "max_ns": 127625,
+          "sum_ns": 18144287
+        },
+        "pending_polls": 1243,
+        "pending_to_first_wake_ns": {
+          "count": 1243,
+          "max_ns": 850625,
+          "sum_ns": 262733771
+        },
+        "poll_without_wake": 0,
+        "receive_calls": 1243,
+        "sample_stride": 64,
+        "sampled_operations": 1243,
+        "wake_during_poll": 0
+      },
+      "drained_operations": 8,
+      "elapsed_ns": 4000000000,
+      "fast_event_poll": false,
+      "isolated": false,
+      "profile": "bulk-up",
+      "repeat": 3,
+      "server": {
+        "handler_entry_to_head_accepted_ns": {
+          "count": 1243,
+          "max_ns": 39542,
+          "sum_ns": 1427203
+        },
+        "head_accepted_to_request_eof_ns": {
+          "count": 1243,
+          "max_ns": 439125,
+          "sum_ns": 287206873
+        },
+        "request_byte_verification_ns": {
+          "count": 1243,
+          "max_ns": 40208,
+          "sum_ns": 20377849
+        },
+        "request_eof_to_first_response_data_accepted_ns": {
+          "count": 0,
+          "max_ns": 0,
+          "sum_ns": 0
+        },
+        "request_eof_to_response_finish_accepted_ns": {
+          "count": 1243,
+          "max_ns": 28542,
+          "sum_ns": 1219889
+        }
+      },
+      "server_receive_wake": {
+        "first_wake_to_next_poll_ns": {
+          "count": 1759,
+          "max_ns": 173291,
+          "sum_ns": 52897011
+        },
+        "pending_polls": 1759,
+        "pending_to_first_wake_ns": {
+          "count": 1759,
+          "max_ns": 367459,
+          "sum_ns": 201082020
+        },
+        "poll_without_wake": 0,
+        "receive_calls": 3729,
+        "sample_stride": 64,
+        "sampled_operations": 1243,
+        "wake_during_poll": 0
+      },
+      "verified_operations": 79550
+    },
+    {
+      "bytes_per_second": 653221888.0,
+      "client": {
+        "configured_pause_per_operation_ns": 0,
+        "head_upload_finish_total_ns": 13443775599,
+        "reader_pause_actual_total_ns": 0,
+        "reader_pause_oversleep_total_ns": 0,
+        "response_drain_verify_total_ns": 18055010565,
+        "successful_started_in_window": 79747
+      },
+      "client_receive_wake": {
+        "first_wake_to_next_poll_ns": {
+          "count": 1246,
+          "max_ns": 89458,
+          "sum_ns": 17548789
+        },
+        "pending_polls": 1246,
+        "pending_to_first_wake_ns": {
+          "count": 1246,
+          "max_ns": 378083,
+          "sum_ns": 260576629
+        },
+        "poll_without_wake": 0,
+        "receive_calls": 1246,
+        "sample_stride": 64,
+        "sampled_operations": 1246,
+        "wake_during_poll": 0
+      },
+      "drained_operations": 8,
+      "elapsed_ns": 4000000000,
+      "fast_event_poll": true,
+      "isolated": false,
+      "profile": "bulk-up",
+      "repeat": 3,
+      "server": {
+        "handler_entry_to_head_accepted_ns": {
+          "count": 1246,
+          "max_ns": 71291,
+          "sum_ns": 1634193
+        },
+        "head_accepted_to_request_eof_ns": {
+          "count": 1246,
+          "max_ns": 447500,
+          "sum_ns": 284893833
+        },
+        "request_byte_verification_ns": {
+          "count": 1246,
+          "max_ns": 47749,
+          "sum_ns": 20430166
+        },
+        "request_eof_to_first_response_data_accepted_ns": {
+          "count": 0,
+          "max_ns": 0,
+          "sum_ns": 0
+        },
+        "request_eof_to_response_finish_accepted_ns": {
+          "count": 1246,
+          "max_ns": 47375,
+          "sum_ns": 1228402
+        }
+      },
+      "server_receive_wake": {
+        "first_wake_to_next_poll_ns": {
+          "count": 1773,
+          "max_ns": 150834,
+          "sum_ns": 52642163
+        },
+        "pending_polls": 1774,
+        "pending_to_first_wake_ns": {
+          "count": 1773,
+          "max_ns": 302458,
+          "sum_ns": 199772713
+        },
+        "poll_without_wake": 1,
+        "receive_calls": 3738,
+        "sample_stride": 64,
+        "sampled_operations": 1246,
+        "wake_during_poll": 1
+      },
+      "verified_operations": 79739
+    },
+    {
+      "bytes_per_second": 607739904.0,
+      "client": {
+        "configured_pause_per_operation_ns": 0,
+        "head_upload_finish_total_ns": 11849721938,
+        "reader_pause_actual_total_ns": 0,
+        "reader_pause_oversleep_total_ns": 0,
+        "response_drain_verify_total_ns": 15432480770,
+        "successful_started_in_window": 74195
+      },
+      "client_receive_wake": {
+        "first_wake_to_next_poll_ns": {
+          "count": 1159,
+          "max_ns": 109459,
+          "sum_ns": 13487412
+        },
+        "pending_polls": 1159,
+        "pending_to_first_wake_ns": {
+          "count": 1159,
+          "max_ns": 391458,
+          "sum_ns": 222631711
+        },
+        "poll_without_wake": 0,
+        "receive_calls": 1159,
+        "sample_stride": 64,
+        "sampled_operations": 1159,
+        "wake_during_poll": 0
+      },
+      "drained_operations": 8,
+      "elapsed_ns": 4000000000,
+      "fast_event_poll": true,
+      "isolated": true,
+      "profile": "bulk-up",
+      "repeat": 3,
+      "server": {
+        "handler_entry_to_head_accepted_ns": {
+          "count": 1159,
+          "max_ns": 34333,
+          "sum_ns": 1292241
+        },
+        "head_accepted_to_request_eof_ns": {
+          "count": 1159,
+          "max_ns": 396916,
+          "sum_ns": 241483428
+        },
+        "request_byte_verification_ns": {
+          "count": 1159,
+          "max_ns": 58833,
+          "sum_ns": 19156890
+        },
+        "request_eof_to_first_response_data_accepted_ns": {
+          "count": 0,
+          "max_ns": 0,
+          "sum_ns": 0
+        },
+        "request_eof_to_response_finish_accepted_ns": {
+          "count": 1159,
+          "max_ns": 40208,
+          "sum_ns": 1125368
+        }
+      },
+      "server_receive_wake": {
+        "first_wake_to_next_poll_ns": {
+          "count": 1583,
+          "max_ns": 128041,
+          "sum_ns": 42730351
+        },
+        "pending_polls": 1584,
+        "pending_to_first_wake_ns": {
+          "count": 1583,
+          "max_ns": 277084,
+          "sum_ns": 168459771
+        },
+        "poll_without_wake": 1,
+        "receive_calls": 3477,
+        "sample_stride": 64,
+        "sampled_operations": 1159,
+        "wake_during_poll": 1
+      },
+      "verified_operations": 74187
+    },
+    {
+      "bytes_per_second": 614285312.0,
+      "client": {
+        "configured_pause_per_operation_ns": 0,
+        "head_upload_finish_total_ns": 12035368956,
+        "reader_pause_actual_total_ns": 0,
+        "reader_pause_oversleep_total_ns": 0,
+        "response_drain_verify_total_ns": 15193637106,
+        "successful_started_in_window": 74994
+      },
+      "client_receive_wake": {
+        "first_wake_to_next_poll_ns": {
+          "count": 1286,
+          "max_ns": 120667,
+          "sum_ns": 33036434
+        },
+        "pending_polls": 1286,
+        "pending_to_first_wake_ns": {
+          "count": 1286,
+          "max_ns": 303417,
+          "sum_ns": 188001653
+        },
+        "poll_without_wake": 0,
+        "receive_calls": 2342,
+        "sample_stride": 64,
+        "sampled_operations": 1171,
+        "wake_during_poll": 0
+      },
+      "drained_operations": 8,
+      "elapsed_ns": 4000000000,
+      "fast_event_poll": false,
+      "isolated": true,
+      "profile": "bulk-down",
+      "repeat": 3,
+      "server": {
+        "handler_entry_to_head_accepted_ns": {
+          "count": 1171,
+          "max_ns": 35958,
+          "sum_ns": 1422557
+        },
+        "head_accepted_to_request_eof_ns": {
+          "count": 1171,
+          "max_ns": 374291,
+          "sum_ns": 179527425
+        },
+        "request_byte_verification_ns": {
+          "count": 1171,
+          "max_ns": 10667,
+          "sum_ns": 719886
+        },
+        "request_eof_to_first_response_data_accepted_ns": {
+          "count": 1171,
+          "max_ns": 42292,
+          "sum_ns": 1921120
+        },
+        "request_eof_to_response_finish_accepted_ns": {
+          "count": 1171,
+          "max_ns": 42583,
+          "sum_ns": 2481595
+        }
+      },
+      "server_receive_wake": {
+        "first_wake_to_next_poll_ns": {
+          "count": 1674,
+          "max_ns": 110875,
+          "sum_ns": 26405292
+        },
+        "pending_polls": 1674,
+        "pending_to_first_wake_ns": {
+          "count": 1674,
+          "max_ns": 290750,
+          "sum_ns": 147303861
+        },
+        "poll_without_wake": 0,
+        "receive_calls": 2342,
+        "sample_stride": 64,
+        "sampled_operations": 1171,
+        "wake_during_poll": 0
+      },
+      "verified_operations": 74986
+    },
+    {
+      "bytes_per_second": 661651456.0,
+      "client": {
+        "configured_pause_per_operation_ns": 0,
+        "head_upload_finish_total_ns": 13965606590,
+        "reader_pause_actual_total_ns": 0,
+        "reader_pause_oversleep_total_ns": 0,
+        "response_drain_verify_total_ns": 17475073934,
+        "successful_started_in_window": 80776
+      },
+      "client_receive_wake": {
+        "first_wake_to_next_poll_ns": {
+          "count": 1409,
+          "max_ns": 140959,
+          "sum_ns": 37644573
+        },
+        "pending_polls": 1409,
+        "pending_to_first_wake_ns": {
+          "count": 1409,
+          "max_ns": 326875,
+          "sum_ns": 214332577
+        },
+        "poll_without_wake": 0,
+        "receive_calls": 2524,
+        "sample_stride": 64,
+        "sampled_operations": 1262,
+        "wake_during_poll": 0
+      },
+      "drained_operations": 8,
+      "elapsed_ns": 4000000000,
+      "fast_event_poll": false,
+      "isolated": false,
+      "profile": "bulk-down",
+      "repeat": 3,
+      "server": {
+        "handler_entry_to_head_accepted_ns": {
+          "count": 1262,
+          "max_ns": 40791,
+          "sum_ns": 1767198
+        },
+        "head_accepted_to_request_eof_ns": {
+          "count": 1262,
+          "max_ns": 415708,
+          "sum_ns": 206440918
+        },
+        "request_byte_verification_ns": {
+          "count": 1262,
+          "max_ns": 22333,
+          "sum_ns": 805720
+        },
+        "request_eof_to_first_response_data_accepted_ns": {
+          "count": 1262,
+          "max_ns": 47917,
+          "sum_ns": 2022122
+        },
+        "request_eof_to_response_finish_accepted_ns": {
+          "count": 1262,
+          "max_ns": 48167,
+          "sum_ns": 2610467
+        }
+      },
+      "server_receive_wake": {
+        "first_wake_to_next_poll_ns": {
+          "count": 1758,
+          "max_ns": 105959,
+          "sum_ns": 29430422
+        },
+        "pending_polls": 1758,
+        "pending_to_first_wake_ns": {
+          "count": 1758,
+          "max_ns": 347875,
+          "sum_ns": 170565426
+        },
+        "poll_without_wake": 0,
+        "receive_calls": 2524,
+        "sample_stride": 64,
+        "sampled_operations": 1262,
+        "wake_during_poll": 0
+      },
+      "verified_operations": 80768
+    },
+    {
+      "bytes_per_second": 662167552.0,
+      "client": {
+        "configured_pause_per_operation_ns": 0,
+        "head_upload_finish_total_ns": 14014182968,
+        "reader_pause_actual_total_ns": 0,
+        "reader_pause_oversleep_total_ns": 0,
+        "response_drain_verify_total_ns": 17448677536,
+        "successful_started_in_window": 80839
+      },
+      "client_receive_wake": {
+        "first_wake_to_next_poll_ns": {
+          "count": 1428,
+          "max_ns": 157500,
+          "sum_ns": 39902259
+        },
+        "pending_polls": 1428,
+        "pending_to_first_wake_ns": {
+          "count": 1428,
+          "max_ns": 771834,
+          "sum_ns": 212582232
+        },
+        "poll_without_wake": 0,
+        "receive_calls": 2526,
+        "sample_stride": 64,
+        "sampled_operations": 1263,
+        "wake_during_poll": 0
+      },
+      "drained_operations": 8,
+      "elapsed_ns": 4000000000,
+      "fast_event_poll": true,
+      "isolated": false,
+      "profile": "bulk-down",
+      "repeat": 3,
+      "server": {
+        "handler_entry_to_head_accepted_ns": {
+          "count": 1263,
+          "max_ns": 45500,
+          "sum_ns": 1651438
+        },
+        "head_accepted_to_request_eof_ns": {
+          "count": 1263,
+          "max_ns": 841667,
+          "sum_ns": 211467175
+        },
+        "request_byte_verification_ns": {
+          "count": 1263,
+          "max_ns": 9000,
+          "sum_ns": 797378
+        },
+        "request_eof_to_first_response_data_accepted_ns": {
+          "count": 1263,
+          "max_ns": 45459,
+          "sum_ns": 2149319
+        },
+        "request_eof_to_response_finish_accepted_ns": {
+          "count": 1263,
+          "max_ns": 46750,
+          "sum_ns": 2714374
+        }
+      },
+      "server_receive_wake": {
+        "first_wake_to_next_poll_ns": {
+          "count": 1773,
+          "max_ns": 119042,
+          "sum_ns": 31135571
+        },
+        "pending_polls": 1773,
+        "pending_to_first_wake_ns": {
+          "count": 1773,
+          "max_ns": 795833,
+          "sum_ns": 174030132
+        },
+        "poll_without_wake": 0,
+        "receive_calls": 2526,
+        "sample_stride": 64,
+        "sampled_operations": 1263,
+        "wake_during_poll": 0
+      },
+      "verified_operations": 80831
+    },
+    {
+      "bytes_per_second": 610689024.0,
+      "client": {
+        "configured_pause_per_operation_ns": 0,
+        "head_upload_finish_total_ns": 12113385551,
+        "reader_pause_actual_total_ns": 0,
+        "reader_pause_oversleep_total_ns": 0,
+        "response_drain_verify_total_ns": 15127806763,
+        "successful_started_in_window": 74555
+      },
+      "client_receive_wake": {
+        "first_wake_to_next_poll_ns": {
+          "count": 1275,
+          "max_ns": 125875,
+          "sum_ns": 33854070
+        },
+        "pending_polls": 1275,
+        "pending_to_first_wake_ns": {
+          "count": 1275,
+          "max_ns": 355833,
+          "sum_ns": 186293910
+        },
+        "poll_without_wake": 0,
+        "receive_calls": 2328,
+        "sample_stride": 64,
+        "sampled_operations": 1164,
+        "wake_during_poll": 0
+      },
+      "drained_operations": 8,
+      "elapsed_ns": 4000000000,
+      "fast_event_poll": true,
+      "isolated": true,
+      "profile": "bulk-down",
+      "repeat": 3,
+      "server": {
+        "handler_entry_to_head_accepted_ns": {
+          "count": 1164,
+          "max_ns": 49459,
+          "sum_ns": 1702033
+        },
+        "head_accepted_to_request_eof_ns": {
+          "count": 1164,
+          "max_ns": 355500,
+          "sum_ns": 179405319
+        },
+        "request_byte_verification_ns": {
+          "count": 1164,
+          "max_ns": 14500,
+          "sum_ns": 726338
+        },
+        "request_eof_to_first_response_data_accepted_ns": {
+          "count": 1164,
+          "max_ns": 49292,
+          "sum_ns": 1871481
+        },
+        "request_eof_to_response_finish_accepted_ns": {
+          "count": 1164,
+          "max_ns": 49583,
+          "sum_ns": 2372260
+        }
+      },
+      "server_receive_wake": {
+        "first_wake_to_next_poll_ns": {
+          "count": 1669,
+          "max_ns": 114959,
+          "sum_ns": 26800580
+        },
+        "pending_polls": 1670,
+        "pending_to_first_wake_ns": {
+          "count": 1669,
+          "max_ns": 280250,
+          "sum_ns": 146304431
+        },
+        "poll_without_wake": 1,
+        "receive_calls": 2328,
+        "sample_stride": 64,
+        "sampled_operations": 1164,
+        "wake_during_poll": 1
+      },
+      "verified_operations": 74547
+    },
+    {
+      "bytes_per_second": 662495232.0,
+      "client": {
+        "configured_pause_per_operation_ns": 0,
+        "head_upload_finish_total_ns": 14056442952,
+        "reader_pause_actual_total_ns": 0,
+        "reader_pause_oversleep_total_ns": 0,
+        "response_drain_verify_total_ns": 17412801948,
+        "successful_started_in_window": 80879
+      },
+      "client_receive_wake": {
+        "first_wake_to_next_poll_ns": {
+          "count": 1453,
+          "max_ns": 161584,
+          "sum_ns": 39211643
+        },
+        "pending_polls": 1455,
+        "pending_to_first_wake_ns": {
+          "count": 1453,
+          "max_ns": 327500,
+          "sum_ns": 214953634
+        },
+        "poll_without_wake": 2,
+        "receive_calls": 2526,
+        "sample_stride": 64,
+        "sampled_operations": 1263,
+        "wake_during_poll": 2
+      },
+      "drained_operations": 8,
+      "elapsed_ns": 4000000000,
+      "fast_event_poll": true,
+      "isolated": false,
+      "profile": "bulk-down",
+      "repeat": 4,
+      "server": {
+        "handler_entry_to_head_accepted_ns": {
+          "count": 1263,
+          "max_ns": 33417,
+          "sum_ns": 1749544
+        },
+        "head_accepted_to_request_eof_ns": {
+          "count": 1263,
+          "max_ns": 822917,
+          "sum_ns": 212014593
+        },
+        "request_byte_verification_ns": {
+          "count": 1263,
+          "max_ns": 12375,
+          "sum_ns": 798072
+        },
+        "request_eof_to_first_response_data_accepted_ns": {
+          "count": 1263,
+          "max_ns": 36500,
+          "sum_ns": 2121243
+        },
+        "request_eof_to_response_finish_accepted_ns": {
+          "count": 1263,
+          "max_ns": 45541,
+          "sum_ns": 2771235
+        }
+      },
+      "server_receive_wake": {
+        "first_wake_to_next_poll_ns": {
+          "count": 1771,
+          "max_ns": 138459,
+          "sum_ns": 31595901
+        },
+        "pending_polls": 1773,
+        "pending_to_first_wake_ns": {
+          "count": 1771,
+          "max_ns": 819791,
+          "sum_ns": 173459294
+        },
+        "poll_without_wake": 2,
+        "receive_calls": 2526,
+        "sample_stride": 64,
+        "sampled_operations": 1263,
+        "wake_during_poll": 2
+      },
+      "verified_operations": 80871
+    },
+    {
+      "bytes_per_second": 610557952.0,
+      "client": {
+        "configured_pause_per_operation_ns": 0,
+        "head_upload_finish_total_ns": 12068996918,
+        "reader_pause_actual_total_ns": 0,
+        "reader_pause_oversleep_total_ns": 0,
+        "response_drain_verify_total_ns": 15163355771,
+        "successful_started_in_window": 74539
+      },
+      "client_receive_wake": {
+        "first_wake_to_next_poll_ns": {
+          "count": 1289,
+          "max_ns": 130500,
+          "sum_ns": 32231321
+        },
+        "pending_polls": 1289,
+        "pending_to_first_wake_ns": {
+          "count": 1289,
+          "max_ns": 331125,
+          "sum_ns": 183622510
+        },
+        "poll_without_wake": 0,
+        "receive_calls": 2328,
+        "sample_stride": 64,
+        "sampled_operations": 1164,
+        "wake_during_poll": 0
+      },
+      "drained_operations": 8,
+      "elapsed_ns": 4000000000,
+      "fast_event_poll": false,
+      "isolated": true,
+      "profile": "bulk-down",
+      "repeat": 4,
+      "server": {
+        "handler_entry_to_head_accepted_ns": {
+          "count": 1164,
+          "max_ns": 31750,
+          "sum_ns": 1532970
+        },
+        "head_accepted_to_request_eof_ns": {
+          "count": 1164,
+          "max_ns": 335459,
+          "sum_ns": 178179363
+        },
+        "request_byte_verification_ns": {
+          "count": 1164,
+          "max_ns": 19667,
+          "sum_ns": 769450
+        },
+        "request_eof_to_first_response_data_accepted_ns": {
+          "count": 1164,
+          "max_ns": 50292,
+          "sum_ns": 2234004
+        },
+        "request_eof_to_response_finish_accepted_ns": {
+          "count": 1164,
+          "max_ns": 50542,
+          "sum_ns": 2746874
+        }
+      },
+      "server_receive_wake": {
+        "first_wake_to_next_poll_ns": {
+          "count": 1661,
+          "max_ns": 110166,
+          "sum_ns": 25895542
+        },
+        "pending_polls": 1661,
+        "pending_to_first_wake_ns": {
+          "count": 1661,
+          "max_ns": 300167,
+          "sum_ns": 145943546
+        },
+        "poll_without_wake": 0,
+        "receive_calls": 2328,
+        "sample_stride": 64,
+        "sampled_operations": 1164,
+        "wake_during_poll": 0
+      },
+      "verified_operations": 74531
+    },
+    {
+      "bytes_per_second": 615276544.0,
+      "client": {
+        "configured_pause_per_operation_ns": 0,
+        "head_upload_finish_total_ns": 12091983453,
+        "reader_pause_actual_total_ns": 0,
+        "reader_pause_oversleep_total_ns": 0,
+        "response_drain_verify_total_ns": 15180834242,
+        "successful_started_in_window": 75115
+      },
+      "client_receive_wake": {
+        "first_wake_to_next_poll_ns": {
+          "count": 1313,
+          "max_ns": 121833,
+          "sum_ns": 34052272
+        },
+        "pending_polls": 1313,
+        "pending_to_first_wake_ns": {
+          "count": 1313,
+          "max_ns": 700291,
+          "sum_ns": 185727707
+        },
+        "poll_without_wake": 0,
+        "receive_calls": 2346,
+        "sample_stride": 64,
+        "sampled_operations": 1173,
+        "wake_during_poll": 0
+      },
+      "drained_operations": 8,
+      "elapsed_ns": 4000000000,
+      "fast_event_poll": true,
+      "isolated": true,
+      "profile": "bulk-down",
+      "repeat": 4,
+      "server": {
+        "handler_entry_to_head_accepted_ns": {
+          "count": 1173,
+          "max_ns": 55584,
+          "sum_ns": 1633569
+        },
+        "head_accepted_to_request_eof_ns": {
+          "count": 1173,
+          "max_ns": 336500,
+          "sum_ns": 178769233
+        },
+        "request_byte_verification_ns": {
+          "count": 1173,
+          "max_ns": 17083,
+          "sum_ns": 752811
+        },
+        "request_eof_to_first_response_data_accepted_ns": {
+          "count": 1173,
+          "max_ns": 52834,
+          "sum_ns": 2030874
+        },
+        "request_eof_to_response_finish_accepted_ns": {
+          "count": 1173,
+          "max_ns": 53125,
+          "sum_ns": 2684003
+        }
+      },
+      "server_receive_wake": {
+        "first_wake_to_next_poll_ns": {
+          "count": 1668,
+          "max_ns": 110584,
+          "sum_ns": 26938433
+        },
+        "pending_polls": 1668,
+        "pending_to_first_wake_ns": {
+          "count": 1668,
+          "max_ns": 293834,
+          "sum_ns": 145981196
+        },
+        "poll_without_wake": 0,
+        "receive_calls": 2346,
+        "sample_stride": 64,
+        "sampled_operations": 1173,
+        "wake_during_poll": 0
+      },
+      "verified_operations": 75107
+    },
+    {
+      "bytes_per_second": 660135936.0,
+      "client": {
+        "configured_pause_per_operation_ns": 0,
+        "head_upload_finish_total_ns": 13912982641,
+        "reader_pause_actual_total_ns": 0,
+        "reader_pause_oversleep_total_ns": 0,
+        "response_drain_verify_total_ns": 17539793275,
+        "successful_started_in_window": 80591
+      },
+      "client_receive_wake": {
+        "first_wake_to_next_poll_ns": {
+          "count": 1409,
+          "max_ns": 146958,
+          "sum_ns": 38129962
+        },
+        "pending_polls": 1409,
+        "pending_to_first_wake_ns": {
+          "count": 1409,
+          "max_ns": 326500,
+          "sum_ns": 216548580
+        },
+        "poll_without_wake": 0,
+        "receive_calls": 2518,
+        "sample_stride": 64,
+        "sampled_operations": 1259,
+        "wake_during_poll": 0
+      },
+      "drained_operations": 8,
+      "elapsed_ns": 4000000000,
+      "fast_event_poll": false,
+      "isolated": false,
+      "profile": "bulk-down",
+      "repeat": 4,
+      "server": {
+        "handler_entry_to_head_accepted_ns": {
+          "count": 1259,
+          "max_ns": 26000,
+          "sum_ns": 1593200
+        },
+        "head_accepted_to_request_eof_ns": {
+          "count": 1259,
+          "max_ns": 357834,
+          "sum_ns": 212081699
+        },
+        "request_byte_verification_ns": {
+          "count": 1259,
+          "max_ns": 12041,
+          "sum_ns": 808581
+        },
+        "request_eof_to_first_response_data_accepted_ns": {
+          "count": 1259,
+          "max_ns": 45416,
+          "sum_ns": 2091667
+        },
+        "request_eof_to_response_finish_accepted_ns": {
+          "count": 1259,
+          "max_ns": 47416,
+          "sum_ns": 2639249
+        }
+      },
+      "server_receive_wake": {
+        "first_wake_to_next_poll_ns": {
+          "count": 1812,
+          "max_ns": 113833,
+          "sum_ns": 31421314
+        },
+        "pending_polls": 1812,
+        "pending_to_first_wake_ns": {
+          "count": 1812,
+          "max_ns": 318833,
+          "sum_ns": 173606333
+        },
+        "poll_without_wake": 0,
+        "receive_calls": 2518,
+        "sample_stride": 64,
+        "sampled_operations": 1259,
+        "wake_during_poll": 0
+      },
+      "verified_operations": 80583
+    },
+    {
+      "bytes_per_second": 651206656.0,
+      "client": {
+        "configured_pause_per_operation_ns": 0,
+        "head_upload_finish_total_ns": 13450338926,
+        "reader_pause_actual_total_ns": 0,
+        "reader_pause_oversleep_total_ns": 0,
+        "response_drain_verify_total_ns": 18055055003,
+        "successful_started_in_window": 79501
+      },
+      "client_receive_wake": {
+        "first_wake_to_next_poll_ns": {
+          "count": 1242,
+          "max_ns": 105167,
+          "sum_ns": 18525800
+        },
+        "pending_polls": 1242,
+        "pending_to_first_wake_ns": {
+          "count": 1242,
+          "max_ns": 388958,
+          "sum_ns": 263002953
+        },
+        "poll_without_wake": 0,
+        "receive_calls": 1242,
+        "sample_stride": 64,
+        "sampled_operations": 1242,
+        "wake_during_poll": 0
+      },
+      "drained_operations": 8,
+      "elapsed_ns": 4000000000,
+      "fast_event_poll": true,
+      "isolated": false,
+      "profile": "bulk-up",
+      "repeat": 4,
+      "server": {
+        "handler_entry_to_head_accepted_ns": {
+          "count": 1242,
+          "max_ns": 29708,
+          "sum_ns": 1423734
+        },
+        "head_accepted_to_request_eof_ns": {
+          "count": 1242,
+          "max_ns": 396750,
+          "sum_ns": 286430786
+        },
+        "request_byte_verification_ns": {
+          "count": 1242,
+          "max_ns": 42666,
+          "sum_ns": 20367895
+        },
+        "request_eof_to_first_response_data_accepted_ns": {
+          "count": 0,
+          "max_ns": 0,
+          "sum_ns": 0
+        },
+        "request_eof_to_response_finish_accepted_ns": {
+          "count": 1242,
+          "max_ns": 26167,
+          "sum_ns": 1142699
+        }
+      },
+      "server_receive_wake": {
+        "first_wake_to_next_poll_ns": {
+          "count": 1778,
+          "max_ns": 153125,
+          "sum_ns": 54252450
+        },
+        "pending_polls": 1779,
+        "pending_to_first_wake_ns": {
+          "count": 1778,
+          "max_ns": 329125,
+          "sum_ns": 199891866
+        },
+        "poll_without_wake": 1,
+        "receive_calls": 3726,
+        "sample_stride": 64,
+        "sampled_operations": 1242,
+        "wake_during_poll": 1
+      },
+      "verified_operations": 79493
+    },
+    {
+      "bytes_per_second": 600834048.0,
+      "client": {
+        "configured_pause_per_operation_ns": 0,
+        "head_upload_finish_total_ns": 11837527808,
+        "reader_pause_actual_total_ns": 0,
+        "reader_pause_oversleep_total_ns": 0,
+        "response_drain_verify_total_ns": 15359613450,
+        "successful_started_in_window": 73352
+      },
+      "client_receive_wake": {
+        "first_wake_to_next_poll_ns": {
+          "count": 1146,
+          "max_ns": 117542,
+          "sum_ns": 14170103
+        },
+        "pending_polls": 1146,
+        "pending_to_first_wake_ns": {
+          "count": 1146,
+          "max_ns": 4627500,
+          "sum_ns": 226532884
+        },
+        "poll_without_wake": 0,
+        "receive_calls": 1146,
+        "sample_stride": 64,
+        "sampled_operations": 1146,
+        "wake_during_poll": 0
+      },
+      "drained_operations": 8,
+      "elapsed_ns": 4000000000,
+      "fast_event_poll": false,
+      "isolated": true,
+      "profile": "bulk-up",
+      "repeat": 4,
+      "server": {
+        "handler_entry_to_head_accepted_ns": {
+          "count": 1146,
+          "max_ns": 36417,
+          "sum_ns": 1301075
+        },
+        "head_accepted_to_request_eof_ns": {
+          "count": 1146,
+          "max_ns": 3529084,
+          "sum_ns": 245897693
+        },
+        "request_byte_verification_ns": {
+          "count": 1146,
+          "max_ns": 44375,
+          "sum_ns": 18852148
+        },
+        "request_eof_to_first_response_data_accepted_ns": {
+          "count": 0,
+          "max_ns": 0,
+          "sum_ns": 0
+        },
+        "request_eof_to_response_finish_accepted_ns": {
+          "count": 1146,
+          "max_ns": 44708,
+          "sum_ns": 989557
+        }
+      },
+      "server_receive_wake": {
+        "first_wake_to_next_poll_ns": {
+          "count": 1589,
+          "max_ns": 450833,
+          "sum_ns": 42200385
+        },
+        "pending_polls": 1589,
+        "pending_to_first_wake_ns": {
+          "count": 1589,
+          "max_ns": 3501167,
+          "sum_ns": 173155934
+        },
+        "poll_without_wake": 0,
+        "receive_calls": 3438,
+        "sample_stride": 64,
+        "sampled_operations": 1146,
+        "wake_during_poll": 0
+      },
+      "verified_operations": 73344
+    },
+    {
+      "bytes_per_second": 607502336.0,
+      "client": {
+        "configured_pause_per_operation_ns": 0,
+        "head_upload_finish_total_ns": 11885270451,
+        "reader_pause_actual_total_ns": 0,
+        "reader_pause_oversleep_total_ns": 0,
+        "response_drain_verify_total_ns": 15371395387,
+        "successful_started_in_window": 74166
+      },
+      "client_receive_wake": {
+        "first_wake_to_next_poll_ns": {
+          "count": 1158,
+          "max_ns": 92084,
+          "sum_ns": 15279897
+        },
+        "pending_polls": 1158,
+        "pending_to_first_wake_ns": {
+          "count": 1158,
+          "max_ns": 425667,
+          "sum_ns": 224406973
+        },
+        "poll_without_wake": 0,
+        "receive_calls": 1158,
+        "sample_stride": 64,
+        "sampled_operations": 1158,
+        "wake_during_poll": 0
+      },
+      "drained_operations": 8,
+      "elapsed_ns": 4000000000,
+      "fast_event_poll": true,
+      "isolated": true,
+      "profile": "bulk-up",
+      "repeat": 4,
+      "server": {
+        "handler_entry_to_head_accepted_ns": {
+          "count": 1158,
+          "max_ns": 46791,
+          "sum_ns": 1441958
+        },
+        "head_accepted_to_request_eof_ns": {
+          "count": 1158,
+          "max_ns": 433291,
+          "sum_ns": 242798098
+        },
+        "request_byte_verification_ns": {
+          "count": 1158,
+          "max_ns": 57708,
+          "sum_ns": 19108431
+        },
+        "request_eof_to_first_response_data_accepted_ns": {
+          "count": 0,
+          "max_ns": 0,
+          "sum_ns": 0
+        },
+        "request_eof_to_response_finish_accepted_ns": {
+          "count": 1158,
+          "max_ns": 31708,
+          "sum_ns": 1145521
+        }
+      },
+      "server_receive_wake": {
+        "first_wake_to_next_poll_ns": {
+          "count": 1602,
+          "max_ns": 127458,
+          "sum_ns": 42288359
+        },
+        "pending_polls": 1602,
+        "pending_to_first_wake_ns": {
+          "count": 1602,
+          "max_ns": 289500,
+          "sum_ns": 169882245
+        },
+        "poll_without_wake": 0,
+        "receive_calls": 3474,
+        "sample_stride": 64,
+        "sampled_operations": 1158,
+        "wake_during_poll": 0
+      },
+      "verified_operations": 74158
+    },
+    {
+      "bytes_per_second": 654901248.0,
+      "client": {
+        "configured_pause_per_operation_ns": 0,
+        "head_upload_finish_total_ns": 13480683903,
+        "reader_pause_actual_total_ns": 0,
+        "reader_pause_oversleep_total_ns": 0,
+        "response_drain_verify_total_ns": 18001700589,
+        "successful_started_in_window": 79952
+      },
+      "client_receive_wake": {
+        "first_wake_to_next_poll_ns": {
+          "count": 1249,
+          "max_ns": 82875,
+          "sum_ns": 17736872
+        },
+        "pending_polls": 1249,
+        "pending_to_first_wake_ns": {
+          "count": 1249,
+          "max_ns": 492584,
+          "sum_ns": 261942339
+        },
+        "poll_without_wake": 0,
+        "receive_calls": 1249,
+        "sample_stride": 64,
+        "sampled_operations": 1249,
+        "wake_during_poll": 0
+      },
+      "drained_operations": 8,
+      "elapsed_ns": 4000000000,
+      "fast_event_poll": false,
+      "isolated": false,
+      "profile": "bulk-up",
+      "repeat": 4,
+      "server": {
+        "handler_entry_to_head_accepted_ns": {
+          "count": 1249,
+          "max_ns": 46750,
+          "sum_ns": 1554103
+        },
+        "head_accepted_to_request_eof_ns": {
+          "count": 1249,
+          "max_ns": 899500,
+          "sum_ns": 287339249
+        },
+        "request_byte_verification_ns": {
+          "count": 1249,
+          "max_ns": 58875,
+          "sum_ns": 20466455
+        },
+        "request_eof_to_first_response_data_accepted_ns": {
+          "count": 0,
+          "max_ns": 0,
+          "sum_ns": 0
+        },
+        "request_eof_to_response_finish_accepted_ns": {
+          "count": 1249,
+          "max_ns": 39208,
+          "sum_ns": 1318198
+        }
+      },
+      "server_receive_wake": {
+        "first_wake_to_next_poll_ns": {
+          "count": 1806,
+          "max_ns": 161958,
+          "sum_ns": 53024654
+        },
+        "pending_polls": 1806,
+        "pending_to_first_wake_ns": {
+          "count": 1806,
+          "max_ns": 838917,
+          "sum_ns": 201109123
+        },
+        "poll_without_wake": 0,
+        "receive_calls": 3747,
+        "sample_stride": 64,
+        "sampled_operations": 1249,
+        "wake_during_poll": 0
+      },
+      "verified_operations": 79944
+    }
+  ]
+}

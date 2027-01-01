@@ -1,0 +1,25 @@
+diff --git a/crates/tunnel-transport/examples/mesh_bench/main.rs b/crates/tunnel-transport/examples/mesh_bench/main.rs
+index 4de66ef96..da2693214 100644
+--- a/crates/tunnel-transport/examples/mesh_bench/main.rs
++++ b/crates/tunnel-transport/examples/mesh_bench/main.rs
+@@ -147 +147,2 @@ fn main() -> Result<(), Error> {
+-    let runtime = tokio::runtime::Builder::new_multi_thread()
++    let mut runtime = tokio::runtime::Builder::new_multi_thread();
++    runtime
+@@ -149,2 +150,14 @@ fn main() -> Result<(), Error> {
+-        .enable_all()
+-        .build()?;
++        .enable_all();
++    if let Some(interval) = options.0.get("h2-event-interval") {
++        if !matches!(command.as_str(), "client" | "server")
++            || options.text("mode", "h3") != "http2"
++            || options.text("adapter", "relay") != "relay"
++        {
++            return Err("--h2-event-interval requires a native H2 client or server".into());
++        }
++        let interval: std::num::NonZeroU32 = interval
++            .parse()
++            .map_err(|_| "--h2-event-interval requires a positive 32-bit integer")?;
++        runtime.event_interval(interval.get());
++    }
++    let runtime = runtime.build()?;

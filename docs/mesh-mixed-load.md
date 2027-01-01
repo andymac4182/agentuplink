@@ -737,6 +737,33 @@ both arms. Absolute throughput rose on both profiles with full payload
 verification. Both builds missed every original throughput floor in
 this comparison. The patch remains a fixture experiment.
 
+### Poll the Tokio I/O driver more frequently on native H2
+
+The [event interval patch](experiments/h2-tokio-event-interval.patch)
+adds an optional `--h2-event-interval` for the benchmark's native H2
+client and server. Apply it after restoring the
+[receive wake experiment](experiments/h2-receive-wake.patch). The
+candidate uses 15 instead of the locked Tokio default of 61 on both
+endpoints. Both settings use the two-worker runtime and the existing
+stream and byte budgets.
+
+All [32 matched windows](evidence/mesh-mixed/h2-tokio-event-interval.json)
+verified 2,475,911 in-window operations and 256 in drain. The same
+binary and receive diagnostics ran in both arms. Formatting, strict
+focused Clippy, 25 example tests and three socketless CLI rejection
+checks passed.
+
+| Profile | Default interval median isolated/shared rate | Interval 15 median isolated/shared rate | Throughput change, shared / isolated |
+| --- | ---: | ---: | ---: |
+| Bulk upload | 93.08% | 93.16% | −0.08% / +0.39% |
+| Bulk download | 92.85% | 92.53% | +0.22% / −0.28% |
+
+Both settings missed all eight original throughput floors. Median
+aggregate receive waiting before wake changed by at most 2.5 µs
+per sampled operation across the endpoint, profile and admission
+groups. Wake-to-poll time changed by at most 1.3 µs. This interval
+gave no consistent throughput improvement.
+
 ## Eight-stream holdout
 
 The split pool missed **1 of 32 latency limits** and
