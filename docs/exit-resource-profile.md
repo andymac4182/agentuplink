@@ -7161,3 +7161,35 @@ Both use the same MCP fixture. Pass the resulting CSV to the
 existing four-metric fivefold checker with both 512-round
 workloads. The candidate score remains separate from the
 published-release score.
+
+#### Run the four-metric checker on the hybrid release
+
+The paired release score compares the exact clean `1b1c6975b`
+control against the `e414b846d` relay and `81e9c805e` exit.
+Both had one worker and used the same checksum-pinned MCP
+fixture. The candidate enabled relay 512/32 and exit 64/8 event
+limits and the transient TLS helper. All 16 arms verified
+393,216 exchanges with zero warm-up rechecks. The sampler used
+the standard external heap and per-thread stack tools.
+
+| Workload | Instructions/exchange | Switches/exchange | Open heap bytes | Touched stack KiB |
+| --- | ---: | ---: | ---: | ---: |
+| 32 × 16 KiB | 770,363 → 645,722 | 1.682 → 0.801 | 6,027,640 → 1,940,064 | 544 → 208 |
+| 64 × 1 KiB | 210,902 → 179,079 | 1.052 → 0.968 | 6,135,424 → 2,370,896 | 544 → 208 |
+
+Every metric fell in all eight pairs. The
+[fivefold checker](evidence/mesh/combined-resource-experiment/fivefold.txt)
+passed zero of eight criteria. The heap improvements were 3.11× and
+2.59× and the stack improvement was 2.62× on both workloads. The
+checker reports that instructions still need a further 76% reduction,
+switches 58–78%, open heap 38–48%, and touched stack 48%.
+
+Median throughput rose from 2,261 to 16,540 exchanges/s on the
+32-stream workload and from 26,885 to 28,058 on the 64-stream
+workload. Median p99 moved from 81.05 to 2.15 ms and from 2.05 to
+2.31 ms, respectively. The candidate remains an experiment. The
+published main branch has also advanced through the TCP context
+and Redis changes, and needs a separate ordinary release score.
+
+[Paired samples](evidence/mesh/combined-resource-experiment/fivefold-paired.csv)
+[Host and binary pins](evidence/mesh/combined-resource-experiment/fivefold-host.txt)
