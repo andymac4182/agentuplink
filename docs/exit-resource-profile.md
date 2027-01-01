@@ -5499,6 +5499,25 @@ Small-message switches rose slightly and touched stack was identical
 in every arm. The patch remains experimental pending a repeat
 comparison and live rotation and recovery qualification.
 
+
+### Confirmed exit stream lookup
+
+The [exit change](../crates/tunnel-exit-core/src/m2_runtime/data_io.rs)
+uses the same stream lookup to pop and classify a confirmed ready frame.
+It preserves credit accounting and finishes the borrow before dispatch.
+Twenty-three in-memory queue-boundary tests and strict exit-core Clippy
+passed before publication at `6d085e5ce`.
+
+The [exit-only screen](evidence/mesh/exit-ready-lookup/receipt.json)
+compared the qualified `8eb5d1dd0` snapshot with `a742fb987` using identical
+relay and MCP fixture binaries. Four alternating small-message pairs
+verified 262,144 exchanges. The [paired values](evidence/mesh/exit-ready-lookup/paired.csv)
+show combined instructions around 179,000 per exchange in both arms,
+switches moving from 0.968 to 0.954, open heap falling by 14.7 KiB and
+both arms touching 240 KiB of stack. Exit instruction medians were
+61,257 and 61,386 per exchange. The lookup cleanup is published, and
+the full resource target remains open.
+
 ### Checking the fivefold goal
 
 Before building or reserving a runner for the full comparison, verify

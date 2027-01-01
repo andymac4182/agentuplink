@@ -1,0 +1,40 @@
+{
+  "baseline_revision": "8eb5d1dd0a1619eac7dccccb8e438f41c1f21998",
+  "binary_sha256": {
+    "baseline": {
+      "tunnel-exit-node": "1f0d5362fe431fbcd5fb95fb5e91769a00c4882e89082bbeaf6fc24d9a747aa2",
+      "tunnel-mcp-fixture": "fd4c3ee2704121ccb900972907389f2bf13e5680bec2f71733308e5a6421d81e",
+      "tunnel-relay": "36e32adc3a06bc97ce7d47fda9f4ff439671563ee9bb1e19069aa3e98c32afe4"
+    },
+    "candidate": {
+      "tunnel-exit-node": "05c786e1e6c60a66991ee47141b4ec7df6c1a98caecf85d3caa8c32ac6474986",
+      "tunnel-mcp-fixture": "fd4c3ee2704121ccb900972907389f2bf13e5680bec2f71733308e5a6421d81e",
+      "tunnel-relay": "36e32adc3a06bc97ce7d47fda9f4ff439671563ee9bb1e19069aa3e98c32afe4"
+    }
+  },
+  "candidate_revision": "a742fb987ff953567d2722c9504b9c5004bc5456",
+  "completed_at": "2027-01-01T13:53:12Z",
+  "environment": "physical arm64 macOS, one runtime worker per process, two reserved CPUs",
+  "median_exit_instructions_per_exchange": {
+    "base": 61256.52813720703,
+    "candidate": 61386.172927856445
+  },
+  "median_p99_ms": {
+    "base": 3.007021,
+    "candidate": 2.0994165000000002
+  },
+  "pairs": 4,
+  "preparation_retry": "The first invocation exited before collecting any samples because its Python interpreter lacked websockets. The fixture cleaned up and the scored run used the qualified benchmark environment.",
+  "profiles": [
+    [
+      64,
+      1024,
+      512
+    ]
+  ],
+  "published_cleanup_revision": "6d085e5ce4a0fc55ad7db7230e056aeb12d412dd",
+  "python": "3.13 benchmark environment with websockets 16.1.1",
+  "raw_metrics_sha256": "69017621a39b883378a841a97c07edc694c45b7e3534598867a30e16cf7d273a",
+  "started_at": "2027-01-01T13:51:18Z",
+  "verified_exchanges": 262144
+}
