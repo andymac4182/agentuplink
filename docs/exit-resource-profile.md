@@ -6788,3 +6788,31 @@ one thread and does not provide an official memory score.
 [Paired samples](evidence/mesh/relay-split-io-capacity/heap-paired.jsonl)
 [Summary](evidence/mesh/relay-split-io-capacity/heap-summary.csv)
 [Host and reporter pin](evidence/mesh/relay-split-io-capacity/heap-host.txt)
+
+### Widen the relay's idle I/O event limit
+
+A second counter screen used the same pinned experimental binaries for all
+arms and kept the split busy limit at 32. It compared the default runtime
+with 256 and 512 idle events. Six counterbalanced blocks per workload
+verified 884,736 exchanges across 36 arms with no warm-up rechecks.
+
+| Workload | Default switches per exchange | 256/32 | 512/32 | Default p99 (ms) | 256/32 p99 (ms) | 512/32 p99 (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 × 16 KiB | 0.7369 | 0.7361 | 0.7243 | 1.888 | 2.015 | 1.947 |
+| 64 × 1 KiB | 0.9573 | 0.9667 | 0.9528 | 2.141 | 2.174 | 2.094 |
+
+The wider limit had fewer switches than the narrower split in four of six
+blocks for each workload. Against default, wide bulk throughput increased
+3.61% at the median while p99 increased 3.13%. Small-exchange throughput
+decreased 1.01% and p99 decreased 2.20%. Retired instructions decreased
+0.21% for bulk and were effectively flat for small exchanges.
+
+Both system memory tools timed out in the independent preflight. This
+screen measured counters and latency. The wider limit remains experimental.
+
+[Driver](experiments/compare-wide-split-io.py)
+[Summarizer](experiments/summarize-wide-split-io.py)
+[Paired samples](evidence/mesh/relay-split-io-capacity/wide-paired.csv)
+[Summary](evidence/mesh/relay-split-io-capacity/wide-summary.csv)
+[Host](evidence/mesh/relay-split-io-capacity/wide-host.txt)
+[Memory preflight](evidence/mesh/relay-split-io-capacity/wide-memory-preflight.txt)
