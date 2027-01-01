@@ -1,0 +1,4 @@
+{"profile_endpoints": ["exit", "relay"], "rounds": 384, "size": 32768, "streams": 8, "verified": 3072}
+{"profile_endpoints": ["exit", "relay"], "rounds": 768, "size": 4096, "streams": 16, "verified": 12288}
+{"profile_endpoints": ["exit", "relay"], "rounds": 512, "size": 2048, "streams": 24, "verified": 12288}
+{"profile_endpoints": ["exit", "relay"], "rounds": 256, "size": 8192, "streams": 48, "verified": 12288}

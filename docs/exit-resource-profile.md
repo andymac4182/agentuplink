@@ -5828,3 +5828,41 @@ mbx reserve --cpus 2 -- python3 -IB scripts/auth_resource_pair.py \
 python3 -IB scripts/compare_auth_resources.py paired.csv base candidate \
   --pairs 4 --workers 1 --case 32 16384 512 --case 64 1024 512
 ```
+
+### Profile-guided release build experiment
+
+The release source is `fb2fc37fbfa0dfc06ee04a564ad1cbd61d3a9b5d`.
+Rust 1.100.1 compiled the instrumented relay and exit with
+`-Cprofile-generate`. A small release smoke verified that the
+matching LLVM 23.1.5 tool could merge execution profiles and
+that the compiler could consume the result with `-Cprofile-use`.
+
+The physical arm64 Mac completed four authenticated training
+fixtures, with one instance of each server per fixture and
+39,936 verified exchanges in all. Workloads were 8 × 32 KiB,
+16 × 4 KiB, 24 × 2 KiB and 48 × 8 KiB. All eight server process
+profiles merged successfully. The [training receipt](evidence/mesh/profile-guided-release/training.jsonl)
+lists the round and verified counts. The [host record](evidence/mesh/profile-guided-release/training-host.txt)
+pins both instrumented builds, the fixture, and the merged profile.
+
+Build both server packages from the pinned source together through
+MBX with the locked release profile. Set
+`RUSTFLAGS="-Cprofile-generate=$out/build-profiles"` for the
+instrumented build. Add the matching Rust toolchain's `llvm-tools`
+component and use its `llvm-profdata` for the merge. With the two
+instrumented executables beside the pinned MCP fixture, run the
+[training driver](experiments/profile-guided-release-train.py) and the
+[merge helper](experiments/profile-guided-release-merge.py).
+
+```sh
+mbx reserve --cpus 2 -- python3 -IB docs/experiments/profile-guided-release-train.py \
+  scripts/auth_resource_profile.py PINNED_INSTRUMENTED "$out/training-raw" > "$out/training.jsonl"
+python3 -IB docs/experiments/profile-guided-release-merge.py \
+  PINNED_LLVM_PROFDATA "$out/training-raw" "$out/training.jsonl" "$out/training.profdata"
+```
+
+Build the two servers again with
+`RUSTFLAGS="-Cprofile-use=$out/training.profdata"` and compare those
+executables against the ordinary release from the same source. The
+matched 32 × 16 KiB and 64 × 1 KiB comparison is pending. The training
+receipt establishes verified traffic and valid compiler profiles.

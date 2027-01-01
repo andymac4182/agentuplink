@@ -1,0 +1,14 @@
+Physical arm64 Mac, Rust 1.100.1, LLVM 23.1.5
+fb2fc37fbfa0dfc06ee04a564ad1cbd61d3a9b5d
+Fri Jan  1 16:02:34 UTC 2027
+Fri Jan  1 16:02:51 UTC 2027
+1d3b140cf9535041314a9ae9d55c3aafc600b6fd2d3bd6a656258b1671dafecb  tunnel-exit-node
+fd4c3ee2704121ccb900972907389f2bf13e5680bec2f71733308e5a6421d81e  tunnel-mcp-fixture
+20384940ea91062acd3f07c01ff4327a813c52cdc14e4830bf7db47f4d66fb02  tunnel-relay
+7a97609af2617ee5e863ccbdc0d5a35121344f925f9755a5376c277c5072c00b  training.profdata
+Instrumentation level: IR  entry_first = 0  instrument_loop_entries = 0
+Total functions: 144784
+Maximum function count: 411574008
+Maximum internal block count: 142599708
+Total number of blocks: 1835395
+Total count: 970761790
