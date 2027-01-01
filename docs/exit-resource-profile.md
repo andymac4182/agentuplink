@@ -6413,3 +6413,44 @@ original exit and fixture. Run the
 [prologue reader](experiments/in-place-tls-accept-prologues.py) and
 [phase runner](experiments/startup-future-region-phases.py) with both
 pinned binary directories.
+
+#### Combine in-place TLS accept with the transient handshake helper
+
+The combined release at `bd165e3f9` applies the in-place accept patch
+on top of the helper release at `97ea15fea`. Both experimental arms
+enable the helper. All three arms use the original exit and MCP fixture.
+The four loopback tests, eleven helper tests, formatting and strict
+focused Clippy passed.
+
+The 18 independent phase fixtures verified 13,824 exchanges across
+both payload sizes and all three TLS arrival orders. Every matched
+phase agreed across workload sizes and every available arrival order.
+
+| Phase | Production KiB | Helper only KiB | Helper and in-place accept KiB |
+| --- | ---: | ---: | ---: |
+| Listening, relay only | 144 | 144 | 144 |
+| Verified public or device TLS, relay only | 176 | 256 | 256 |
+| Authenticated ready, combined | 240 | 208 | 208 |
+| Streams open, combined | 240 | 224 | 208 |
+| Streams closed, combined | 240 | 224 | 208 |
+
+With streams open, the relay used 144 KiB in the combined candidate
+and 160 KiB with the helper alone. The exit stayed at 64 KiB. The
+combined candidate saved one further 16 KiB page in all six
+configurations. The startup snapshots still include the helper's
+transient stack. These Darwin region measurements provide stack
+attribution. The deployment configuration and four-metric gate have
+yet to be verified for the candidate.
+[Phase records](evidence/mesh/combined-tls-accept-helper/region-phases.jsonl)
+[Host and executable pins](evidence/mesh/combined-tls-accept-helper/host-and-pins.txt)
+
+Apply the [helper patch](experiments/current-transient-tls-handshake.patch)
+at `fb2fc37fb`, then the [in-place accept patch](experiments/in-place-tls-accept-future.patch)
+to reproduce the combined source. Build both relay releases through MBX.
+The [driver](experiments/combined-tls-accept-helper-phases.py) takes the
+source directory and the three pinned binary directories.
+
+```sh
+mbx reserve --cpus 2 -- python3 -IB docs/experiments/combined-tls-accept-helper-phases.py \
+  "$PWD" PINNED_PRODUCTION PINNED_HELPER PINNED_COMBINED
+```
