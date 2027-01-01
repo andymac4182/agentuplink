@@ -6454,3 +6454,34 @@ source directory and the three pinned binary directories.
 mbx reserve --cpus 2 -- python3 -IB docs/experiments/combined-tls-accept-helper-phases.py \
   "$PWD" PINNED_PRODUCTION PINNED_HELPER PINNED_COMBINED
 ```
+
+#### Reduce stack reservations in relay command dispatch
+
+The [compact command patch](experiments/compact-relay-command-stack.patch)
+separates the normal `serve --config` path from administrative commands
+and initializes both the main and configuration-startup futures in their
+pinned allocations. The administrative path keeps the original argument
+arms and has its own allocation when selected. Formatting, strict
+relay binary Clippy and the optimized release build passed at
+`dd9eebd90`, on top of `bd165e3f9`.
+
+| Function | Combined TLS candidate, bytes | Compact command candidate, bytes |
+| --- | ---: | ---: |
+| Main future constructor stack reservation | 27,824 | 16 |
+| Main future allocation requested | 27,792 | 12,480 |
+| Configuration-startup constructor stack reservation | 27,392 | 32 |
+| Configuration-startup allocation requested | 27,360 | 27,360 |
+| Serving poll stack reservation | 10,592 | 10,592 |
+
+The original standalone command poll reserved 14,640 bytes. The compact
+binary has no separate poll symbol for its foreground dispatcher, and
+the separately allocated administrative branch has a 14,656-byte poll
+frame. These are release-code observations. The authenticated region
+fixtures and matching CLI checks are pending.
+[Prologues](evidence/mesh/compact-relay-command-stack/prologues.txt)
+[Host and executable pins](evidence/mesh/compact-relay-command-stack/host-and-pins.txt)
+
+Build the [compact command patch](experiments/compact-relay-command-stack.patch)
+on the combined TLS candidate through MBX. The
+[prologue reader](experiments/compact-relay-command-prologues.py)
+accepts the two pinned binary directories.

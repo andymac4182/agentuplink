@@ -1,0 +1,252 @@
+control main_task 0x1002240d4
+1002240d4: a9be4ff4    	stp	x20, x19, [sp, #-0x20]!
+1002240d8: a9017bfd    	stp	x29, x30, [sp, #0x10]
+1002240dc: 910043fd    	add	x29, sp, #0x10
+1002240e0: d1401be9    	sub	x9, sp, #0x6, lsl #12   ; =0x6000
+1002240e4: d14007ff    	sub	sp, sp, #0x1, lsl #12   ; =0x1000
+1002240e8: f94003ff    	ldr	xzr, [sp]
+1002240ec: eb2963ff    	cmp	sp, x9
+1002240f0: 54ffffa1    	b.ne	0x1002240e4 <__RNvCs3nUNQrmBBoT_12tunnel_relay9main_task+0x10>
+1002240f4: d13243ff    	sub	sp, sp, #0xc90
+1002240f8: f94003ff    	ldr	xzr, [sp]
+1002240fc: 528d9108    	mov	w8, #0x6c88             ; =27784
+100224100: 910003e9    	mov	x9, sp
+100224104: 3828693f    	strb	wzr, [x9, x8]
+100224108: 941a99b2    	bl	0x1008ca7d0 <__RNvCs6dWlJzLIJ2Z_7___rustc35___rust_no_alloc_shim_is_unstable_v2>
+10022410c: 528d9200    	mov	w0, #0x6c90             ; =27792
+100224110: 52800101    	mov	w1, #0x8                ; =8
+100224114: 941a99ab    	bl	0x1008ca7c0 <__RNvCs6dWlJzLIJ2Z_7___rustc12___rust_alloc>
+100224118: b4000160    	cbz	x0, 0x100224144 <__RNvCs3nUNQrmBBoT_12tunnel_relay9main_task+0x70>
+10022411c: 910003e1    	mov	x1, sp
+100224120: aa0003f3    	mov	x19, x0
+100224124: 528d9202    	mov	w2, #0x6c90             ; =27792
+100224128: 9479174b    	bl	0x102069e54 <dyld_stub_binder+0x102069e54>
+10022412c: aa1303e0    	mov	x0, x19
+100224130: 91401bff    	add	sp, sp, #0x6, lsl #12   ; =0x6000
+control startup_task 0x100220ecc
+100220ecc: a9be4ff4    	stp	x20, x19, [sp, #-0x20]!
+100220ed0: a9017bfd    	stp	x29, x30, [sp, #0x10]
+100220ed4: 910043fd    	add	x29, sp, #0x10
+100220ed8: d1401be9    	sub	x9, sp, #0x6, lsl #12   ; =0x6000
+100220edc: d14007ff    	sub	sp, sp, #0x1, lsl #12   ; =0x1000
+100220ee0: f94003ff    	ldr	xzr, [sp]
+100220ee4: eb2963ff    	cmp	sp, x9
+100220ee8: 54ffffa1    	b.ne	0x100220edc <__RNvCs3nUNQrmBBoT_12tunnel_relay12startup_task+0x10>
+100220eec: d12b83ff    	sub	sp, sp, #0xae0
+100220ef0: f94003ff    	ldr	xzr, [sp]
+100220ef4: a90007e0    	stp	x0, x1, [sp]
+100220ef8: 528d5b08    	mov	w8, #0x6ad8             ; =27352
+100220efc: 910003e9    	mov	x9, sp
+100220f00: 3828693f    	strb	wzr, [x9, x8]
+100220f04: 941aa633    	bl	0x1008ca7d0 <__RNvCs6dWlJzLIJ2Z_7___rustc35___rust_no_alloc_shim_is_unstable_v2>
+100220f08: 528d5c00    	mov	w0, #0x6ae0             ; =27360
+100220f0c: 52800101    	mov	w1, #0x8                ; =8
+100220f10: 941aa62c    	bl	0x1008ca7c0 <__RNvCs6dWlJzLIJ2Z_7___rustc12___rust_alloc>
+100220f14: b4000160    	cbz	x0, 0x100220f40 <__RNvCs3nUNQrmBBoT_12tunnel_relay12startup_task+0x74>
+100220f18: 910003e1    	mov	x1, sp
+100220f1c: aa0003f3    	mov	x19, x0
+100220f20: 528d5c02    	mov	w2, #0x6ae0             ; =27360
+100220f24: 947923cc    	bl	0x102069e54 <dyld_stub_binder+0x102069e54>
+100220f28: aa1303e0    	mov	x0, x19
+control run poll 0x10006b464
+10006b464: a9ba6ffc    	stp	x28, x27, [sp, #-0x60]!
+10006b468: a90167fa    	stp	x26, x25, [sp, #0x10]
+10006b46c: a9025ff8    	stp	x24, x23, [sp, #0x20]
+10006b470: a90357f6    	stp	x22, x21, [sp, #0x30]
+10006b474: a9044ff4    	stp	x20, x19, [sp, #0x40]
+10006b478: a9057bfd    	stp	x29, x30, [sp, #0x50]
+10006b47c: 910143fd    	add	x29, sp, #0x50
+10006b480: d14007ff    	sub	sp, sp, #0x1, lsl #12   ; =0x1000
+10006b484: f94003ff    	ldr	xzr, [sp]
+10006b488: d14007ff    	sub	sp, sp, #0x1, lsl #12   ; =0x1000
+10006b48c: f94003ff    	ldr	xzr, [sp]
+10006b490: d14007ff    	sub	sp, sp, #0x1, lsl #12   ; =0x1000
+10006b494: f94003ff    	ldr	xzr, [sp]
+10006b498: d12343ff    	sub	sp, sp, #0x8d0
+10006b49c: f94003ff    	ldr	xzr, [sp]
+10006b4a0: 91400bf5    	add	x21, sp, #0x2, lsl #12  ; =0x2000
+10006b4a4: 912f42b5    	add	x21, x21, #0xbd0
+10006b4a8: 911f43f6    	add	x22, sp, #0x7d0
+10006b4ac: 911a43f9    	add	x25, sp, #0x690
+10006b4b0: 910d83f4    	add	x20, sp, #0x360
+10006b4b4: 5287be08    	mov	w8, #0x3df0             ; =15856
+10006b4b8: 8b080038    	add	x24, x1, x8
+10006b4bc: 52854408    	mov	w8, #0x2a20             ; =10784
+10006b4c0: 8b08003a    	add	x26, x1, x8
+control administrative poll (no standalone symbol)
+control serve poll 0x100072fd4
+100072fd4: a9ba6ffc    	stp	x28, x27, [sp, #-0x60]!
+100072fd8: a90167fa    	stp	x26, x25, [sp, #0x10]
+100072fdc: a9025ff8    	stp	x24, x23, [sp, #0x20]
+100072fe0: a90357f6    	stp	x22, x21, [sp, #0x30]
+100072fe4: a9044ff4    	stp	x20, x19, [sp, #0x40]
+100072fe8: a9057bfd    	stp	x29, x30, [sp, #0x50]
+100072fec: 910143fd    	add	x29, sp, #0x50
+100072ff0: d14007ff    	sub	sp, sp, #0x1, lsl #12   ; =0x1000
+100072ff4: f94003ff    	ldr	xzr, [sp]
+100072ff8: d14007ff    	sub	sp, sp, #0x1, lsl #12   ; =0x1000
+100072ffc: f94003ff    	ldr	xzr, [sp]
+100073000: d12403ff    	sub	sp, sp, #0x900
+100073004: f94003ff    	ldr	xzr, [sp]
+100073008: a9050be0    	stp	x0, x2, [sp, #0x50]
+10007300c: 913e23f7    	add	x23, sp, #0xf88
+100073010: 52860b28    	mov	w8, #0x3059             ; =12377
+100073014: 8b080035    	add	x21, x1, x8
+100073018: 52836808    	mov	w8, #0x1b40             ; =6976
+10007301c: 8b08003c    	add	x28, x1, x8
+100073020: 394d4828    	ldrb	w8, [x1, #0x352]
+100073024: aa0103f3    	mov	x19, x1
+100073028: f00114c9    	adrp	x9, 0x10230e000 <dyld_stub_binder+0x10230e000>
+10007302c: 91070929    	add	x9, x9, #0x1c2
+100073030: 100000aa    	adr	x10, 0x100073044 <__RNCNvCs3nUNQrmBBoT_12tunnel_relay5serve0B3_+0x70>
+control start_serving poll 0x10005fd60
+10005fd60: a9ba6ffc    	stp	x28, x27, [sp, #-0x60]!
+10005fd64: a90167fa    	stp	x26, x25, [sp, #0x10]
+10005fd68: a9025ff8    	stp	x24, x23, [sp, #0x20]
+10005fd6c: a90357f6    	stp	x22, x21, [sp, #0x30]
+10005fd70: a9044ff4    	stp	x20, x19, [sp, #0x40]
+10005fd74: a9057bfd    	stp	x29, x30, [sp, #0x50]
+10005fd78: 910143fd    	add	x29, sp, #0x50
+10005fd7c: d14007ff    	sub	sp, sp, #0x1, lsl #12   ; =0x1000
+10005fd80: f94003ff    	ldr	xzr, [sp]
+10005fd84: d14007ff    	sub	sp, sp, #0x1, lsl #12   ; =0x1000
+10005fd88: f94003ff    	ldr	xzr, [sp]
+10005fd8c: d12643ff    	sub	sp, sp, #0x990
+10005fd90: f94003ff    	ldr	xzr, [sp]
+10005fd94: aa0203f6    	mov	x22, x2
+10005fd98: aa0103f3    	mov	x19, x1
+10005fd9c: aa0003fc    	mov	x28, x0
+10005fda0: 528d5b1b    	mov	w27, #0x6ad8            ; =27352
+10005fda4: 912da035    	add	x21, x1, #0xb68
+10005fda8: 387b6828    	ldrb	w8, [x1, x27]
+10005fdac: 7100051f    	cmp	w8, #0x1
+10005fdb0: 5400090c    	b.gt	0x10005fed0 <__RNCNvCs3nUNQrmBBoT_12tunnel_relay13start_serving0B3_+0x170>
+10005fdb4: 3500a268    	cbnz	w8, 0x100061200 <__RNCNvCs3nUNQrmBBoT_12tunnel_relay13start_serving0B3_+0x14a0>
+10005fdb8: a9405e74    	ldp	x20, x23, [x19]
+10005fdbc: 910103f5    	add	x21, sp, #0x40
+candidate main_task 0x1007f8b74
+1007f8b74: a9bf7bfd    	stp	x29, x30, [sp, #-0x10]!
+1007f8b78: 910003fd    	mov	x29, sp
+1007f8b7c: 940271d7    	bl	0x1008952d8 <__RNvCs6dWlJzLIJ2Z_7___rustc35___rust_no_alloc_shim_is_unstable_v2>
+1007f8b80: 52861800    	mov	w0, #0x30c0             ; =12480
+1007f8b84: 52800101    	mov	w1, #0x8                ; =8
+1007f8b88: 940271d0    	bl	0x1008952c8 <__RNvCs6dWlJzLIJ2Z_7___rustc12___rust_alloc>
+1007f8b8c: b40000a0    	cbz	x0, 0x1007f8ba0 <__RNvCs3nUNQrmBBoT_12tunnel_relay9main_task+0x2c>
+1007f8b90: 52861708    	mov	w8, #0x30b8             ; =12472
+1007f8b94: 3828681f    	strb	wzr, [x0, x8]
+1007f8b98: a8c17bfd    	ldp	x29, x30, [sp], #0x10
+1007f8b9c: d65f03c0    	ret
+1007f8ba0: 52800100    	mov	w0, #0x8                ; =8
+1007f8ba4: 52861801    	mov	w1, #0x30c0             ; =12480
+1007f8ba8: 9460eb9e    	bl	0x102033a20 <__RNvNtCsknDr5v74dwp_5alloc5alloc18handle_alloc_error>
+1007f8bac: a9ba6ffc    	stp	x28, x27, [sp, #-0x60]!
+1007f8bb0: a90167fa    	stp	x26, x25, [sp, #0x10]
+1007f8bb4: a9025ff8    	stp	x24, x23, [sp, #0x20]
+1007f8bb8: a90357f6    	stp	x22, x21, [sp, #0x30]
+1007f8bbc: a9044ff4    	stp	x20, x19, [sp, #0x40]
+1007f8bc0: a9057bfd    	stp	x29, x30, [sp, #0x50]
+1007f8bc4: 910143fd    	add	x29, sp, #0x50
+1007f8bc8: aa0203f3    	mov	x19, x2
+1007f8bcc: aa0103f4    	mov	x20, x1
+1007f8bd0: aa0003f5    	mov	x21, x0
+candidate startup_task 0x1007f56f8
+1007f56f8: a9be4ff4    	stp	x20, x19, [sp, #-0x20]!
+1007f56fc: a9017bfd    	stp	x29, x30, [sp, #0x10]
+1007f5700: 910043fd    	add	x29, sp, #0x10
+1007f5704: aa0103f3    	mov	x19, x1
+1007f5708: aa0003f4    	mov	x20, x0
+1007f570c: 94027ef3    	bl	0x1008952d8 <__RNvCs6dWlJzLIJ2Z_7___rustc35___rust_no_alloc_shim_is_unstable_v2>
+1007f5710: 528d5c00    	mov	w0, #0x6ae0             ; =27360
+1007f5714: 52800101    	mov	w1, #0x8                ; =8
+1007f5718: 94027eec    	bl	0x1008952c8 <__RNvCs6dWlJzLIJ2Z_7___rustc12___rust_alloc>
+1007f571c: b40000e0    	cbz	x0, 0x1007f5738 <__RNvCs3nUNQrmBBoT_12tunnel_relay12startup_task+0x40>
+1007f5720: a9004c14    	stp	x20, x19, [x0]
+1007f5724: 528d5b08    	mov	w8, #0x6ad8             ; =27352
+1007f5728: 3828681f    	strb	wzr, [x0, x8]
+1007f572c: a9417bfd    	ldp	x29, x30, [sp, #0x10]
+1007f5730: a8c24ff4    	ldp	x20, x19, [sp], #0x20
+1007f5734: d65f03c0    	ret
+1007f5738: 52800100    	mov	w0, #0x8                ; =8
+1007f573c: 528d5c01    	mov	w1, #0x6ae0             ; =27360
+1007f5740: 9460f8b8    	bl	0x102033a20 <__RNvNtCsknDr5v74dwp_5alloc5alloc18handle_alloc_error>
+1007f5744: d100c3ff    	sub	sp, sp, #0x30
+1007f5748: a9014ff4    	stp	x20, x19, [sp, #0x10]
+1007f574c: a9027bfd    	stp	x29, x30, [sp, #0x20]
+1007f5750: 910083fd    	add	x29, sp, #0x20
+1007f5754: aa0003f3    	mov	x19, x0
+candidate run poll (no standalone symbol)
+candidate administrative poll 0x10006b138
+10006b138: a9ba6ffc    	stp	x28, x27, [sp, #-0x60]!
+10006b13c: a90167fa    	stp	x26, x25, [sp, #0x10]
+10006b140: a9025ff8    	stp	x24, x23, [sp, #0x20]
+10006b144: a90357f6    	stp	x22, x21, [sp, #0x30]
+10006b148: a9044ff4    	stp	x20, x19, [sp, #0x40]
+10006b14c: a9057bfd    	stp	x29, x30, [sp, #0x50]
+10006b150: 910143fd    	add	x29, sp, #0x50
+10006b154: d14007ff    	sub	sp, sp, #0x1, lsl #12   ; =0x1000
+10006b158: f94003ff    	ldr	xzr, [sp]
+10006b15c: d14007ff    	sub	sp, sp, #0x1, lsl #12   ; =0x1000
+10006b160: f94003ff    	ldr	xzr, [sp]
+10006b164: d14007ff    	sub	sp, sp, #0x1, lsl #12   ; =0x1000
+10006b168: f94003ff    	ldr	xzr, [sp]
+10006b16c: d12383ff    	sub	sp, sp, #0x8e0
+10006b170: f94003ff    	ldr	xzr, [sp]
+10006b174: a90203e2    	stp	x2, x0, [sp, #0x20]
+10006b178: 91400ff9    	add	x25, sp, #0x3, lsl #12  ; =0x3000
+10006b17c: 911ea339    	add	x25, x25, #0x7a8
+10006b180: 91400bfa    	add	x26, sp, #0x2, lsl #12  ; =0x2000
+10006b184: 912f835a    	add	x26, x26, #0xbe0
+10006b188: 911f83f7    	add	x23, sp, #0x7e0
+10006b18c: 911d03f5    	add	x21, sp, #0x740
+10006b190: 911a83f4    	add	x20, sp, #0x6a0
+10006b194: 910dc3f6    	add	x22, sp, #0x370
+candidate serve poll 0x1000728fc
+1000728fc: a9ba6ffc    	stp	x28, x27, [sp, #-0x60]!
+100072900: a90167fa    	stp	x26, x25, [sp, #0x10]
+100072904: a9025ff8    	stp	x24, x23, [sp, #0x20]
+100072908: a90357f6    	stp	x22, x21, [sp, #0x30]
+10007290c: a9044ff4    	stp	x20, x19, [sp, #0x40]
+100072910: a9057bfd    	stp	x29, x30, [sp, #0x50]
+100072914: 910143fd    	add	x29, sp, #0x50
+100072918: d14007ff    	sub	sp, sp, #0x1, lsl #12   ; =0x1000
+10007291c: f94003ff    	ldr	xzr, [sp]
+100072920: d14007ff    	sub	sp, sp, #0x1, lsl #12   ; =0x1000
+100072924: f94003ff    	ldr	xzr, [sp]
+100072928: d12403ff    	sub	sp, sp, #0x900
+10007292c: f94003ff    	ldr	xzr, [sp]
+100072930: a9050be0    	stp	x0, x2, [sp, #0x50]
+100072934: 913e23f7    	add	x23, sp, #0xf88
+100072938: 52860b28    	mov	w8, #0x3059             ; =12377
+10007293c: 8b080035    	add	x21, x1, x8
+100072940: 52836808    	mov	w8, #0x1b40             ; =6976
+100072944: 8b08003c    	add	x28, x1, x8
+100072948: 394d4828    	ldrb	w8, [x1, #0x352]
+10007294c: aa0103f3    	mov	x19, x1
+100072950: 90011309    	adrp	x9, 0x1022d2000 <dyld_stub_binder+0x1022d2000>
+100072954: 9106f929    	add	x9, x9, #0x1be
+100072958: 100000aa    	adr	x10, 0x10007296c <__RNCNvCs3nUNQrmBBoT_12tunnel_relay5serve0B3_+0x70>
+candidate start_serving poll 0x10005fa34
+10005fa34: a9ba6ffc    	stp	x28, x27, [sp, #-0x60]!
+10005fa38: a90167fa    	stp	x26, x25, [sp, #0x10]
+10005fa3c: a9025ff8    	stp	x24, x23, [sp, #0x20]
+10005fa40: a90357f6    	stp	x22, x21, [sp, #0x30]
+10005fa44: a9044ff4    	stp	x20, x19, [sp, #0x40]
+10005fa48: a9057bfd    	stp	x29, x30, [sp, #0x50]
+10005fa4c: 910143fd    	add	x29, sp, #0x50
+10005fa50: d14007ff    	sub	sp, sp, #0x1, lsl #12   ; =0x1000
+10005fa54: f94003ff    	ldr	xzr, [sp]
+10005fa58: d14007ff    	sub	sp, sp, #0x1, lsl #12   ; =0x1000
+10005fa5c: f94003ff    	ldr	xzr, [sp]
+10005fa60: d12643ff    	sub	sp, sp, #0x990
+10005fa64: f94003ff    	ldr	xzr, [sp]
+10005fa68: aa0203f6    	mov	x22, x2
+10005fa6c: aa0103f3    	mov	x19, x1
+10005fa70: aa0003fc    	mov	x28, x0
+10005fa74: 528d5b1b    	mov	w27, #0x6ad8            ; =27352
+10005fa78: 912da035    	add	x21, x1, #0xb68
+10005fa7c: 387b6828    	ldrb	w8, [x1, x27]
+10005fa80: 7100051f    	cmp	w8, #0x1
+10005fa84: 5400090c    	b.gt	0x10005fba4 <__RNCNvCs3nUNQrmBBoT_12tunnel_relay13start_serving0B3_+0x170>
+10005fa88: 3500a268    	cbnz	w8, 0x100060ed4 <__RNCNvCs3nUNQrmBBoT_12tunnel_relay13start_serving0B3_+0x14a0>
+10005fa8c: a9405e74    	ldp	x20, x23, [x19]
+10005fa90: 910103f5    	add	x21, sp, #0x40

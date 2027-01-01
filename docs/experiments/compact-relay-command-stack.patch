@@ -1,0 +1,93 @@
+diff --git a/crates/tunnel-relay/src/main.rs b/crates/tunnel-relay/src/main.rs
+index cae206ab0..4152882f3 100644
+--- a/crates/tunnel-relay/src/main.rs
++++ b/crates/tunnel-relay/src/main.rs
+@@ -116,7 +116,7 @@ fn run_on_unix() -> ExitCode {
+ #[cfg(unix)]
+ #[inline(never)]
+ fn main_task() -> impl Future<Output = ExitCode> {
+-    Box::pin(async_main())
++    Box::into_pin(Box::write(Box::new_uninit(), async_main()))
+ }
+
+ async fn async_main() -> ExitCode {
+@@ -340,13 +340,6 @@ fn init_tracing() {
+ async fn run() -> Result<(), Box<dyn Error>> {
+     let args: Vec<_> = env::args_os().skip(1).collect();
+     match args.as_slice() {
+-        [] => print_help(),
+-        [flag] if flag == OsStr::new("--help") || flag == OsStr::new("-h") => print_help(),
+-        // Which code this binary is; a deployment check compares it with the
+-        // commit it meant to install (docs/deployment.md).
+-        [flag] if flag == OsStr::new("--version") || flag == OsStr::new("-V") => {
+-            println!("{}", tunnel_relay::build_identity::line());
+-        }
+         // `--help`/`-h` after a known subcommand prints the help and exits
+         // 0 rather than falling through to the usage error (demo-readiness
+         // defect D6, found on `tunnel-exit-node connect --help`).
+@@ -360,6 +353,37 @@ async fn run() -> Result<(), Box<dyn Error>> {
+         {
+             print_help()
+         }
++        [command, flag, path]
++            if command == OsStr::new("serve") && flag == OsStr::new("--config") =>
++        {
++            serve(Path::new(path), None).await?;
++        }
++        [command, config_flag, config_path, socket_flag, socket_path]
++            if command == OsStr::new("serve")
++                && config_flag == OsStr::new("--config")
++                && socket_flag == OsStr::new("--status-socket") =>
++        {
++            serve(Path::new(config_path), Some(Path::new(socket_path))).await?;
++        }
++        _ => administrative_task(args).await?,
++    }
++    Ok(())
++}
++
++#[inline(never)]
++fn administrative_task(args: Vec<OsString>) -> impl Future<Output = Result<(), Box<dyn Error>>> {
++    Box::into_pin(Box::write(Box::new_uninit(), run_administrative(args)))
++}
++
++async fn run_administrative(args: Vec<OsString>) -> Result<(), Box<dyn Error>> {
++    match args.as_slice() {
++        [] => print_help(),
++        [flag] if flag == OsStr::new("--help") || flag == OsStr::new("-h") => print_help(),
++        // Which code this binary is; a deployment check compares it with the
++        // commit it meant to install (docs/deployment.md).
++        [flag] if flag == OsStr::new("--version") || flag == OsStr::new("-V") => {
++            println!("{}", tunnel_relay::build_identity::line());
++        }
+         #[cfg(unix)]
+         [command, flag, path]
+             if command == OsStr::new("demo-enrollment") && flag == OsStr::new("--settings") =>
+@@ -379,18 +403,6 @@ async fn run() -> Result<(), Box<dyn Error>> {
+         {
+             check_credentials(Path::new(path))?;
+         }
+-        [command, flag, path]
+-            if command == OsStr::new("serve") && flag == OsStr::new("--config") =>
+-        {
+-            serve(Path::new(path), None).await?;
+-        }
+-        [command, config_flag, config_path, socket_flag, socket_path]
+-            if command == OsStr::new("serve")
+-                && config_flag == OsStr::new("--config")
+-                && socket_flag == OsStr::new("--status-socket") =>
+-        {
+-            serve(Path::new(config_path), Some(Path::new(socket_path))).await?;
+-        }
+         [command, rest @ ..] if rest.len() >= 4 && command == OsStr::new("serve") => {
+             redis_partitions::serve(rest).await?;
+         }
+@@ -1154,7 +1166,7 @@ async fn serve_status_or_idle(
+ // Keep the construction frame off the stack while polling the handshake.
+ #[inline(never)]
+ fn startup_task(path: &Path) -> impl Future<Output = Result<Serving, Box<dyn Error>>> {
+-    Box::pin(start_serving(path))
++    Box::into_pin(Box::write(Box::new_uninit(), start_serving(path)))
+ }
+
+ /// A relay that finished startup and is serving.
