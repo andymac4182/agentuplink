@@ -4477,6 +4477,21 @@ peer-request termination. The credit gate completed nine rotations,
 held 983,280 bytes at freeze and used at most three device sockets.
 The original initiating fault remains undetermined.
 
+The same exchange log now emits `m3_56_http_response_data_pressure_abandoned`
+when the owner accepts a new HTTP response DATA sequence and drops it under
+session byte pressure. The event records ordinary and borrowed charges,
+the data and total limits, the matched stream and carrier generation, and
+whether recovery had already omitted the payload. The charge snapshot
+follows sequence processing and replay release and precedes discarding the
+response. The warning includes identifiers and byte counts only.
+
+The [in-memory pressure control](evidence/mesh/m3-owner-pressure-control.json)
+filled exactly 4,063,232 bytes of the ordinary data budget. It observed one
+warning and a scoped 4004 reset while the sibling stayed open. The
+recovery-activation boundary and synchronized credit repayment controls
+also passed. This verifies the diagnostic for a deliberate budget refusal.
+The archived M3-56 failure predates this diagnostic.
+
 ## MCP through the real cluster (`verify-m3-mcp-cloud-client`)
 
 ```sh

@@ -434,11 +434,11 @@ pub enum StreamTerminalCause {
     /// resolved from the admission edge itself, never from later absence of
     /// the stream or session.
     PeerMembershipExpired,
-    /// The relay could not hand this stream's own terminal frame to the
-    /// bounded carrier queue at the close site: the writer slots or the
-    /// session byte budget were exhausted.  It is read from the failed
-    /// enqueue itself, never inferred from a full queue observed elsewhere,
-    /// and always coincides with a retained terminal-FIN failure marker.
+    /// A live bounded data path refused required progress for this stream:
+    /// an admitted response DATA frame could not be charged to the ordinary
+    /// data budget, or the carrier queue refused a terminal frame because its
+    /// slots or byte budget were exhausted. The cause is captured at that
+    /// refusal, never inferred from a later queue snapshot.
     QueueExhausted,
     /// The head of this stream's bounded relay-to-connector FIFO was still
     /// held for the connector's cumulative send credit when the stream

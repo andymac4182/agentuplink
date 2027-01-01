@@ -3058,6 +3058,19 @@ async fn an_answer_finds_room_in_the_request_that_it_acknowledges() {
 
 #[tokio::test]
 async fn m4_47_exact_saturation_scopes_overload_and_forgets_only_target() {
+    let capture_exchange_log = crate::http_forward_diagnostics::exchange_log_enabled();
+    let mut exchange_log = crate::actor::CapturedLog::default();
+    // This test uses Tokio's current-thread flavor, so the scoped subscriber
+    // captures the actor's warning without changing other tests' subscribers.
+    let _exchange_log_guard = capture_exchange_log.then(|| {
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_writer(exchange_log.writer())
+            .with_env_filter("tunnel_relay::http_forward_exchange=warn")
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::set_default(subscriber)
+    });
     let mut fixture = HttpFixture::with_upload_replay().await;
     let response = response_bytes();
     let first = &response[..WINDOW / 2];
@@ -3072,6 +3085,19 @@ async fn m4_47_exact_saturation_scopes_overload_and_forgets_only_target() {
         assert_eq!(fixture.response_data(stream_id, 2, second).await.len(), 1);
     }
     fixture.assert_boundary();
+    let (total_charge_before_pressure, ordinary_data_limit_before_pressure) =
+        fixture.session_budget();
+    let borrowed_replay_before_pressure = fixture.actor.sessions[&fixture.key.scope()]
+        .queue_budget
+        .borrowed_replay();
+    let ordinary_charge_before_pressure =
+        total_charge_before_pressure.saturating_sub(borrowed_replay_before_pressure);
+    assert_eq!(ordinary_data_limit_before_pressure, 4_063_232);
+    assert_eq!(
+        total_charge_before_pressure,
+        ordinary_data_limit_before_pressure
+    );
+    assert_eq!(borrowed_replay_before_pressure, 0);
 
     let frames = fixture.response_data(target, 1, first).await;
     assert_eq!(frames.len(), 2, "scoped overload emits ACK and RESET");
@@ -3101,6 +3127,36 @@ async fn m4_47_exact_saturation_scopes_overload_and_forgets_only_target() {
     assert_eq!(terminal.cause, Some(StreamTerminalCause::QueueExhausted));
     assert_eq!(terminal.last_emitted_relay_to_connector, 3);
     assert_eq!(terminal.recv_contiguous_connector_to_relay, 1);
+    if capture_exchange_log {
+        let log = exchange_log.text();
+        assert_eq!(
+            log.matches("m3_56_http_response_data_pressure_abandoned")
+                .count(),
+            1,
+            "only the first accepted pressure DATA gets a witness: {log}"
+        );
+        assert!(
+            log.contains("\"recovery_data_previously_omitted\":false"),
+            "{log}"
+        );
+        assert!(
+            log.contains("\"pressure_source\":\"ordinary_data_budget_refusal\""),
+            "{log}"
+        );
+        assert!(log.contains("\"reset_reason\":4004"), "{log}");
+        assert!(log.contains("request_id"), "{log}");
+        for (field, value) in [
+            ("ordinary_charge_bytes", ordinary_charge_before_pressure),
+            ("borrowed_replay_bytes", borrowed_replay_before_pressure),
+            ("total_charge_bytes", total_charge_before_pressure),
+            (
+                "ordinary_data_limit_bytes",
+                ordinary_data_limit_before_pressure,
+            ),
+        ] {
+            assert!(log.contains(&format!("\"{field}\":{value}")), "{log}");
+        }
+    }
 
     fixture
         .inbound(Frame::ack(

@@ -2891,12 +2891,15 @@ impl RelayActor {
             let Some(stream) = session.streams.get_mut(&frame.stream_id) else {
                 return;
             };
+            // Preserve the omission bit for the rare HTTP pressure witness;
+            // recovery may already have dropped the held payload.
+            let data_omitted = held.data_omitted();
             let dropping_data = frame.kind == FrameKind::Data
                 && stream
                     .sequence
                     .direction(Direction::ConnectorToRelay)
                     .discarding_data();
-            let charged_input = !held.data_omitted()
+            let charged_input = !data_omitted
                 && !dropping_data
                 && (reserve_m2_inbound_bytes(&queue_budget, stream, frame.kind, input_bytes)
                     // The ACK that an answer carries can free the room that
@@ -2963,6 +2966,49 @@ impl RelayActor {
             if !invalid && disposition != ReceiveDisposition::Duplicate {
                 if !charged_input && !dropping_data {
                     queue_budget.pressure().record_data_refusal();
+                    if stream.http.is_some()
+                        && crate::http_forward_diagnostics::exchange_log_enabled()
+                    {
+                        let ordinary_charge_bytes =
+                            queue_budget.usage.bytes.load(Ordering::Acquire);
+                        let borrowed_replay_bytes = queue_budget.borrowed_replay();
+                        tracing::warn!(
+                            target: "tunnel_relay::http_forward_exchange",
+                            phase = "m3_56_http_response_data_pressure_abandoned",
+                            device_id = %key.device_id,
+                            session_id = %key.session_id,
+                            epoch = key.epoch,
+                            stream_id = received_stream_id,
+                            carrier_generation = carrier.generation,
+                            carrier_is_candidate,
+                            operation_id = %stream.operation_id,
+                            request_id = stream.request_id.as_deref().unwrap_or("none"),
+                            frame_sequence,
+                            frame_ack,
+                            reset_reason = tunnel_protocol::reset_reason::ADAPTER_FAILURE,
+                            retained_payload_bytes = input_bytes,
+                            recovery_data_previously_omitted = data_omitted,
+                            retained_recovery_replay = is_retained_replay,
+                            budget_snapshot = "after_receive_before_discard",
+                            stream_charge_bytes = stream.budget_bytes,
+                            ordinary_charge_bytes,
+                            borrowed_replay_bytes,
+                            total_charge_bytes = ordinary_charge_bytes
+                                .saturating_add(borrowed_replay_bytes),
+                            ordinary_data_limit_bytes = queue_budget.data_limit(),
+                            total_limit_bytes = queue_budget.limit(),
+                            control_reserved_bytes = queue_budget.control_reserved(),
+                            data_refusals = queue_budget
+                                .pressure()
+                                .data_refusals
+                                .load(Ordering::Acquire),
+                            pressure_source = if data_omitted {
+                                "recovery_omitted_data"
+                            } else {
+                                "ordinary_data_budget_refusal"
+                            },
+                        );
+                    }
                     Self::abandon_overloaded_response(stream, &queue_budget, discarded);
                     overloaded_operation = Some(stream.operation_id.clone());
                 }

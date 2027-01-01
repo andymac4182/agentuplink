@@ -1,0 +1,24 @@
+{
+  "build_finished_at": "2027-01-01T08:33:26Z",
+  "cases_passed": [
+    "m4_47_exact_saturation_scopes_overload_and_forgets_only_target",
+    "m4_47_post_ready_overload_applies_only_on_recovery_activation",
+    "synchronized_http_responses_repay_credit_once_after_queue_pressure"
+  ],
+  "completed_at": "2027-01-01T08:33:28Z",
+  "environment": "macOS arm64, Rust 1.100.1, one MBX build job, in-memory actor fixtures",
+  "exchange_logging_enabled": true,
+  "original_replay_ran": false,
+  "positive_control": {
+    "borrowed_replay_bytes": 0,
+    "ordinary_charge_bytes": 4063232,
+    "ordinary_data_limit_bytes": 4063232,
+    "pressure_source": "ordinary_data_budget_refusal",
+    "reset_reason": 4004,
+    "sibling_stayed_open": true,
+    "warning_count": 1
+  },
+  "schema_version": 1,
+  "source_revision": "c71fbcde62e0cca02602f5596fa2aeb7a3b1d9f9",
+  "test_binary_sha256": "c0f1308fec15bd09ad57698946dd60273061ee31168d7bbefbd61d97ce4e6928"
+}
