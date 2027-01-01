@@ -20,6 +20,18 @@
     "source_log_sha256": "8b29c1c3a80ea052e09c4b8d18048662f57ca427a3ff176797f0d136d14e7c76",
     "workflow_run_id": 53113872234
   },
+  "hosted_workspace_ci": {
+    "completed_at": "2027-01-01T09:15:26Z",
+    "conclusion": "success",
+    "jobs_passed": 24,
+    "revision": "81170ad33bc1a285a1d35266bd9a88749463cb03",
+    "rust_workspace_jobs": [
+      "Rust (windows-latest)",
+      "Rust (ubuntu-latest)",
+      "Rust (macos-latest)"
+    ],
+    "workflow_run_id": 53113872234
+  },
   "original_replay_ran": false,
   "positive_control": {
     "borrowed_replay_bytes": 0,
