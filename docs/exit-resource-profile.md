@@ -5114,6 +5114,20 @@ tests and a locked no-std library check with `ring,tls12`.
 All 149 transport library tests with HTTP/3 enabled also passed,
 including QUIC credit and peer lifecycle tests.
 
+The [standalone resumption fixture](experiments/resumed_peer_chain.rs)
+passed both its TLS 1.2 and TLS 1.3 cases with the vendor source from
+`e60a78b6d`. In each case a compatible resumption reused the certificate
+slice, and an independent verifier sharing the same session store caused
+a full handshake and a fresh, byte-identical certificate slice.
+
+In an isolated copy of the patched Rustls 0.23.49 crate with the
+upstream test fixtures and lockfile restored, save the fixture as
+`tests/resumed_peer_chain.rs`. Register it in `Cargo.toml` with
+`[[test]]`, `name = "resumed_peer_chain"` and
+`path = "tests/resumed_peer_chain.rs"`, since this manifest disables test
+autodiscovery. Run `cargo +1.100.1 test --locked --offline --test
+resumed_peer_chain` through MBX.
+
 #### First matched release comparison
 
 The [16 matched arms](evidence/mesh/shared-tls-peer-certificates/paired.csv)
