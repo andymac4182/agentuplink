@@ -1,0 +1,59 @@
+diff --git a/crates/tunnel-relay/src/threads.rs b/crates/tunnel-relay/src/threads.rs
+index 3642faf88..246d08a85 100644
+--- a/crates/tunnel-relay/src/threads.rs
++++ b/crates/tunnel-relay/src/threads.rs
+@@ -11,7 +11,7 @@
+ //! fast as the system let them, and all that a join needs after its handshake
+ //! piled up in front of the calls. In one queue they hold each other back.
+
+-use std::{env, io, thread};
++use std::{env, io, num::NonZeroUsize, thread};
+
+ use tokio::runtime::{Builder, Runtime};
+
+@@ -36,18 +36,12 @@ fn asked(variable: Option<&str>) -> Option<usize> {
+ pub fn runtime(processors: usize) -> io::Result<Runtime> {
+     if processors == 1 {
+         let mut builder = Builder::new_current_thread();
+-        if let Some(value) = env::var_os("AGENTUPLINK_PROFILE_IO_EVENTS") {
+-            let capacity = value
+-                .to_str()
+-                .and_then(|text| text.parse::<std::num::NonZeroUsize>().ok())
+-                .ok_or_else(|| {
+-                    std::io::Error::new(
+-                        std::io::ErrorKind::InvalidInput,
+-                        "AGENTUPLINK_PROFILE_IO_EVENTS must be a positive integer",
+-                    )
+-                })?;
++        if let Some(capacity) = profile_capacity("AGENTUPLINK_PROFILE_IO_EVENTS")? {
+             builder.max_io_events_per_tick(capacity.get());
+         }
++        if let Some(capacity) = profile_capacity("AGENTUPLINK_PROFILE_BUSY_IO_EVENTS")? {
++            builder.max_io_events_per_busy_tick(capacity.get());
++        }
+         return builder.enable_all().build();
+     }
+     Builder::new_multi_thread()
+@@ -56,6 +50,22 @@ pub fn runtime(processors: usize) -> io::Result<Runtime> {
+         .build()
+ }
+
++fn profile_capacity(name: &str) -> io::Result<Option<NonZeroUsize>> {
++    env::var_os(name)
++        .map(|value| {
++            value
++                .to_str()
++                .and_then(|text| text.parse::<NonZeroUsize>().ok())
++                .ok_or_else(|| {
++                    io::Error::new(
++                        io::ErrorKind::InvalidInput,
++                        format!("{name} must be a positive integer"),
++                    )
++                })
++        })
++        .transpose()
++}
++
+ #[cfg(test)]
+ mod tests {
+     use tokio::runtime::RuntimeFlavor;

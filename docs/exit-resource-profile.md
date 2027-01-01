@@ -6731,3 +6731,38 @@ an observed open-stack saving and remains experimental.
 [Phase records](evidence/mesh/relay-connection-in-place/phases.jsonl)
 [Host and executable pins](evidence/mesh/relay-connection-in-place/host-and-pins.txt)
 [Phase driver](experiments/relay-connection-in-place-phases.py)
+
+### Separate the relay's idle and busy I/O event limits
+
+The [relay-only capacity patch](experiments/relay-split-io-capacity.patch)
+uses the two event limits already exposed by the locked Tokio 1.55.1.
+The idle limit applies when the runtime can wait. The optional busy
+limit applies to a nonblocking poll. Existing readiness remains
+queued for later kernel polls when a batch fills. Formatting, strict
+relay Clippy, the two runtime tests and optimized release build
+passed at `cbe96c6ea`.
+
+The same pinned relay, exit and fixture binaries served all 36 arms.
+The experiment used six blocks per workload and each arm ordering
+once. All 884,736 exchanges verified with no warm-up rechecks.
+This screen measured counters without heap or stack inspection.
+
+| Workload | Setting | Instructions/exchange | Switches/exchange | Exchanges/s | p99 ms |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 32 × 16 KiB | Default | 641,385 | 0.7089 | 17,605 | 1.806 |
+| 32 × 16 KiB | Flat 256 | 641,567 | 0.7102 | 17,661 | 1.940 |
+| 32 × 16 KiB | Idle 256, busy 32 | 641,844 | 0.7109 | 17,614 | 1.922 |
+| 64 × 1 KiB | Default | 179,106 | 0.9503 | 28,943 | 2.127 |
+| 64 × 1 KiB | Flat 256 | 179,622 | 0.9540 | 29,031 | 2.099 |
+| 64 × 1 KiB | Idle 256, busy 32 | 178,532 | 0.9391 | 29,316 | 2.044 |
+
+At 64 streams, the split cap used 0.61% fewer instructions than flat
+256 and was lower in all six blocks. Relative to default it used
+0.32% fewer instructions and 1.18% fewer switches at the median.
+Bulk p99 rose 6.47% from default. The [runner](experiments/relay-split-io-counters.py)
+takes the repository and the experimental binary directory. Build by
+applying this patch after the original [flat capacity patch](experiments/relay-only-io-events.patch)
+at `fb2fc37fb`. The experiment remains outside the four-metric gate.
+[Paired counters](evidence/mesh/relay-split-io-capacity/paired.csv)
+[Summary](evidence/mesh/relay-split-io-capacity/summary.csv)
+[Host and executable pins](evidence/mesh/relay-split-io-capacity/host.txt)
