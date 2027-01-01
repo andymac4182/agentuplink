@@ -6175,8 +6175,7 @@ the Rust layout before allocator size classes and does not establish
 a change in open heap or touched stack.
 
 Workspace formatting, strict transport Clippy and all four socketless
-loopback tests passed at `ae712f18c`. The matched release comparison
-is pending.
+loopback tests passed at `ae712f18c`.
 
 Apply the patch on detached `fb2fc37fb`. The
 `direct_consumer_tls_layout_probe` transport library test prints the
@@ -6212,3 +6211,24 @@ clear the threshold.
 The [startup stack probe](../scripts/auth_resource_startup_stacks.py)
 provides the same phase gates with `--streams 64`. Use separate fresh
 fixtures for ordinary startup, `--consumer-tls`, and `--device-tls`.
+
+The [matched release comparison](evidence/mesh/direct-buffered-consumer/paired.csv)
+uses the ordinary `fb2fc37fb` relay as control and `ae712f18c` as
+candidate. Both arms use the same pinned exit and MCP fixture. All
+393,216 exchanges verified in 16 arms with zero warm-up rechecks.
+The [host record](evidence/mesh/direct-buffered-consumer/host.txt)
+includes executable hashes and the positive instruction-counter check.
+
+| Workload | Instructions/exchange | Switches/exchange | Open heap KiB | Touched stack KiB | Exchanges/s | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 × 16 KiB | 642,577 → 643,618 | 0.730 → 0.722 | 1,993.7 → 1,996.4 | 240 → 240 | 17,342 → 17,235 | 1.958 → 2.150 |
+| 64 × 1 KiB | 177,830 → 178,543 | 0.962 → 0.964 | 2,559.9 → 2,493.5 | 240 → 240 | 28,411 → 28,846 | 2.162 → 2.084 |
+
+The [checker](evidence/mesh/direct-buffered-consumer/comparison.txt)
+shows a 66.5 KiB median heap saving on the small workload, with
+three of four pairs lower. Bulk open heap rose 2.8 KiB. Median
+instructions rose 0.16% and 0.40%, and bulk p99 rose 9.8%.
+Touched stack held at 240 KiB in all arms. The separate
+[production startup phases](evidence/mesh/current-production-resource/startup-stack-phases.json)
+place the relay's stack increase at either verified TLS handshake
+before HTTP serving. The direct upgrade patch remains experimental.
