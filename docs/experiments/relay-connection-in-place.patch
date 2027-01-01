@@ -1,0 +1,21 @@
+diff --git a/crates/tunnel-transport/src/server.rs b/crates/tunnel-transport/src/server.rs
+index 0ced6238f..af00186c4 100644
+--- a/crates/tunnel-transport/src/server.rs
++++ b/crates/tunnel-transport/src/server.rs
+@@ -1404,9 +1404,13 @@ async fn serve_with_standing(
+     if let Some(standing) = &standing {
+         routes.router = routes.router.layer(Extension(standing.clone()));
+     }
+-    let served = serve_connection(
+-        socket, permit, acceptor, routes, cancel, timeouts, listener, turnover, second, standing,
+-    );
++    let served = Box::into_pin(Box::write(
++        Box::new_uninit(),
++        serve_connection(
++            socket, permit, acceptor, routes, cancel, timeouts, listener, turnover, second,
++            standing,
++        ),
++    ));
+     let Some(placed) = placed else {
+         return served.await;
+     };

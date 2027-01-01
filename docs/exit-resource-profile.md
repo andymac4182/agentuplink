@@ -6705,3 +6705,29 @@ The next smaller class in this probe is 2,560 bytes. This explains
 why the nominal reduction need not reduce the per-task live heap
 charge. Whole-process heap did not improve in the instrumented screen.
 [Allocator results](evidence/mesh/compact-echo-mailbox/aligned-allocation-sizes.csv)
+
+### Construct the served connection in its allocation
+
+The [connection patch](experiments/relay-connection-in-place.patch)
+initializes the future in a pinned heap allocation. The same task
+awaits it directly or polls it in the existing biased standing select.
+Cancellation drops the future with its connection permit. Formatting,
+strict transport Clippy and all four in-memory loopback tests passed
+at `67216c0bc` on the combined TLS candidate.
+
+| Release poll symbol | Combined TLS reservation bytes | In-place connection reservation bytes |
+| --- | ---: | ---: |
+| Listener | 15,520 | 13,152 |
+| Serve with standing | 6,320 | 656 |
+| Serve connection | 10,928 in both copies | 21,680 in one copy |
+
+The larger downstream frame accompanies smaller upstream frames in
+this build. All 12 authenticated phase fixtures verified 9,216
+exchanges and the regions matched at every phase. Both arms
+measured 144 KiB at listening and 208 KiB combined at ready and
+with streams open. The patch adds a connection allocation without
+an observed open-stack saving and remains experimental.
+[Release disassembly](evidence/mesh/relay-connection-in-place/prologues.txt)
+[Phase records](evidence/mesh/relay-connection-in-place/phases.jsonl)
+[Host and executable pins](evidence/mesh/relay-connection-in-place/host-and-pins.txt)
+[Phase driver](experiments/relay-connection-in-place-phases.py)
