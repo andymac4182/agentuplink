@@ -4444,6 +4444,30 @@ It proves, in one run:
 
 The fixture's signed membership records live 60 s. A newer record version invalidates in-flight peer hops, so the gate re-signs only at case boundaries, at most every 15 s. After each re-sign it waits for relay-c and relay-b to answer `/ping`, and for the owner to reclaim those pings. Its record, credit-stall and FIN-after-END budgets are 60 s, and a compile-time assertion keeps them above the 44 s bound it waits for one observation, so no case can fail on its own budget first. `M3_ROTATION_RESIGN_SPACING_MS` overrides the re-sign spacing only to reproduce defect M7-C81 in [tasks.md](tasks.md); a run with it is not gate evidence, and the evidence validator refuses any run whose recorded `resign_spacing_ms` is below 15,000. See "Not proven by gate 4" in [http-forwarding.md](http-forwarding.md#pinned-in-code-gate-4) for what this gate does not cover.
 
+
+### Replaying the original M3-56 reset
+
+The [archived failure](evidence/mesh/m3-early-response-original.json)
+occurred at `b6967e341` in the negotiated-credit rotation case. The
+[diagnostic patch](experiments/m3-original-reset-diagnostics.patch)
+applies to that revision and reconstructs the tested tree at `7ac5b51c7`.
+It adds operation-correlated actor reset and write-refusal events,
+owner peer-request termination, and the matched stream's terminal cause
+in the rotation observation failure report.
+
+Apply the patch with `git apply --unidiff-zero` in a detached worktree.
+Use a disposable Redis instance and enable
+`AGENT_TUNNEL_HTTP_EXCHANGE_LOG=1` with `RUST_LOG=warn`. The original
+`scripts/m3-harness-verify.sh` supplies the registered order and both
+test filters. The [full archival replay](evidence/mesh/m3-original-full-registered-replay.json)
+staged the workspace binaries, process residue test and negotiated-credit
+test, checked their hashes and ran all seven stages in that order
+against one disposable Redis instance. All stages passed. The two
+early-response cases had no diagnostic reset, write refusal or abrupt
+peer-request termination. The credit gate completed nine rotations,
+held 983,280 bytes at freeze and used at most three device sockets.
+The original initiating fault remains undetermined.
+
 ## MCP through the real cluster (`verify-m3-mcp-cloud-client`)
 
 ```sh

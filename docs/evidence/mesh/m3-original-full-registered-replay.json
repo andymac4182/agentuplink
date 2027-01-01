@@ -1,0 +1,95 @@
+{
+  "base_revision": "b6967e341d4b8d9c5b70108b438c5e9636748235",
+  "diagnostic_patch_sha256": "21b0ab689f0db9126f7667651faba051e3b807413de5357bdde55e144c0a010f",
+  "diagnostic_revision": "7ac5b51c71ae92d69f7e12c8e4cfa094b2050481",
+  "fixtures_exited_at": "2027-01-01T06:14:25Z",
+  "patch_reconstructed_tested_tree": true,
+  "platform": "macOS arm64",
+  "redis_shutdown_logged": true,
+  "registered_order_all_passed": true,
+  "reserved_cpu_slots": 4,
+  "rust_toolchain": "1.100.1",
+  "schema_version": 1,
+  "staged_binary_sha256": {
+    "credit-harness-tests": "d31704a29bd81546724a3b61c3e6b099e32dac4a369075b01c205356c19f9fd7",
+    "process_residue": "ce4c14fc0d2b3c2ce5b2313ad4ea291124bfc9df74c95d0952e713f3ff56c435",
+    "tunnel-acp-fixture": "4545867a103826fae2d8a1649a9e3f9f6d031101a4c1b0f1252c4b6a1e4122d3",
+    "tunnel-deadman": "25494a01ad4f6f8190a69fc20d2f436ab41f5ae1979c2b7d6767f0feaf7fe074",
+    "tunnel-exit-node": "3cde86f43380d3d6cc35b528db5208944000a3bd0a08fe40cbe19ce68983d451",
+    "tunnel-mcp-fixture": "faf67173de204d1e4f1b652977bc8895660c7d1cecd635785d8f943a8dfa25a4",
+    "tunnel-test-harness": "9543beb92afba2211687eaf852803eaccda36f320760624444c0b9d56ee56e58"
+  },
+  "stages": [
+    {
+      "completed_at": "2027-01-01T06:08:03Z",
+      "exit_status": 0,
+      "log_sha256": "2d254dd0002d9e5c9b84dd58b0db8c1a5e0bdb45f31a410aff3397af4f924130",
+      "stage": "real-path",
+      "started_at": "2027-01-01T06:07:55Z"
+    },
+    {
+      "completed_at": "2027-01-01T06:08:41Z",
+      "exit_status": 0,
+      "log_sha256": "f49b42dfef3fac6d931b5953acc59a9529a8fc6f3a97e861858f2ff68be86135",
+      "stage": "long-lived",
+      "started_at": "2027-01-01T06:08:03Z"
+    },
+    {
+      "completed_at": "2027-01-01T06:09:51Z",
+      "early_response_observed": 1,
+      "early_response_phase_events": {},
+      "early_response_terminals": [],
+      "exit_status": 0,
+      "log_sha256": "02c5a4371b7560b9da8ddaa33e954ce8783a2982f4842652edeab2d2de4106fa",
+      "phase_events": {
+        "http_forward_actor_carrier_reset": 2,
+        "http_forward_owner_request_ingress_ended": 2
+      },
+      "stage": "rotation",
+      "started_at": "2027-01-01T06:08:41Z"
+    },
+    {
+      "case_receipts": 40,
+      "completed_at": "2027-01-01T06:12:03Z",
+      "exit_status": 0,
+      "log_sha256": "5f2052cd8735f69facd0280073e63a0c35bd3cb442f3a7248decbb3eb7eb4fa4",
+      "stage": "cloud",
+      "started_at": "2027-01-01T06:09:51Z"
+    },
+    {
+      "completed_at": "2027-01-01T06:12:40Z",
+      "exit_status": 0,
+      "log_sha256": "ca15833b03a671e1fe9f52877a4715b1c03a6d1fa7cb28054a9c65370fe5e1e4",
+      "stage": "isolation",
+      "started_at": "2027-01-01T06:12:03Z"
+    },
+    {
+      "completed_at": "2027-01-01T06:12:43Z",
+      "exit_status": 0,
+      "ignored": 1,
+      "log_sha256": "a51897f96ef47dbe89fdb1a21f0a7c821bac9718918a9cf4b899e91d0fcabd81",
+      "passed": 9,
+      "stage": "residue",
+      "started_at": "2027-01-01T06:12:40Z"
+    },
+    {
+      "completed_at": "2027-01-01T06:14:25Z",
+      "credit_bytes_held_at_freeze": 983280,
+      "early_response_observed": 1,
+      "early_response_phase_events": {},
+      "early_response_terminals": [],
+      "exit_status": 0,
+      "ignored": 0,
+      "log_sha256": "056494423c12a8a2bae3172cbd9b2a46525e9befd95042acc851bc36399b5832",
+      "passed": 3,
+      "peak_device_sockets": 3,
+      "phase_events": {
+        "http_forward_actor_carrier_reset": 2,
+        "http_forward_owner_request_ingress_ended": 2
+      },
+      "rotations_completed": 9,
+      "stage": "credit",
+      "started_at": "2027-01-01T06:12:43Z"
+    }
+  ]
+}

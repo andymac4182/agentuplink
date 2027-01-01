@@ -1,0 +1,74 @@
+diff --git a/crates/tunnel-relay-engine/src/http/forward/actor_carrier.rs b/crates/tunnel-relay-engine/src/http/forward/actor_carrier.rs
+index 88ed93acdb83354d3bf421a622e698207422c388..8111bc39052f50ea7c8e42bea5e3340a5dba5bac 100644
+--- a/crates/tunnel-relay-engine/src/http/forward/actor_carrier.rs
++++ b/crates/tunnel-relay-engine/src/http/forward/actor_carrier.rs
+@@ -92,0 +93 @@ impl ActorWriter {
++                        operation_id = self.operation_id,
+@@ -170,0 +172,10 @@ impl CarrierWriter for ActorWriter {
++            if crate::http_forward_diagnostics::exchange_log_enabled() {
++                tracing::warn!(
++                    target: "tunnel_relay::http_forward_exchange",
++                    stream_id,
++                    operation_id,
++                    code = detail.code.as_str(),
++                    execution = detail.execution.as_str(),
++                    phase = "http_forward_actor_carrier_reset",
++                );
++            }
+diff --git a/crates/tunnel-relay-engine/src/http/forward/remote.rs b/crates/tunnel-relay-engine/src/http/forward/remote.rs
+index d2ae864c2abd47a13b521e9300b27e43531cf5f0..ff777d66c1cfb60c99d089efe53d0c8b42560b37 100644
+--- a/crates/tunnel-relay-engine/src/http/forward/remote.rs
++++ b/crates/tunnel-relay-engine/src/http/forward/remote.rs
+@@ -948 +948,17 @@ pub(crate) async fn handle_peer_http_stream(
+-    let up_in = tokio::spawn(pump_inbound_shared(hop_reader, up_tx));
++    let request_trace =
++        crate::http_forward_diagnostics::exchange_log_enabled().then(|| request_id.clone());
++    let up_in = tokio::spawn(async move {
++        let end = pump_inbound_shared(hop_reader, up_tx).await;
++        if let Some(request_id) = request_trace
++            && end != InboundEnd::Finished
++        {
++            tracing::warn!(
++                target: "tunnel_relay::http_forward_exchange",
++                phase = "http_forward_owner_request_ingress_ended",
++                request_id,
++                stream_id,
++                ?end,
++            );
++        }
++        end
++    });
+diff --git a/crates/tunnel-test-harness/src/production_cluster/http_forward_rotation.rs b/crates/tunnel-test-harness/src/production_cluster/http_forward_rotation.rs
+index b8693529bacbddaa4cdc5fbe18286f42affe2202..9825341079eeec39880e29f67d87a0c40e1a1a16 100644
+--- a/crates/tunnel-test-harness/src/production_cluster/http_forward_rotation.rs
++++ b/crates/tunnel-test-harness/src/production_cluster/http_forward_rotation.rs
+@@ -948,0 +949,19 @@ impl Gate<'_> {
++                let stream_terminals = snapshot
++                    .stream_terminal_events
++                    .iter()
++                    .filter(|event| {
++                        event.session_id == self.session_id && event.stream_id == stream_id
++                    })
++                    .map(|event| {
++                        (
++                            event.reason,
++                            event.cause,
++                            event.authorization_failure_code,
++                            event.active_generation,
++                            event.rotations_completed,
++                        )
++                    })
++                    .collect::<Vec<_>>();
++                eprintln!(
++                    "http-forward rotation gate: stream terminal causes stream={stream_id} records={stream_terminals:?}"
++                );
+@@ -2450,0 +2470,9 @@ mod tests {
++        if tunnel_relay::http_forward_diagnostics::exchange_log_enabled() {
++            // The test drives in-process relays on Tokio workers, so the
++            // harness binary's subscriber is not available to this gate.
++            let _ = tracing_subscriber::fmt()
++                .json()
++                .with_writer(std::io::stderr)
++                .with_env_filter("tunnel_relay::http_forward_exchange=warn,tunnel_relay::http_forward_stream=warn")
++                .try_init();
++        }
