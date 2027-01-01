@@ -5185,6 +5185,19 @@ mbx reserve --cpus 2 -- python3 -IB docs/experiments/compare-authenticated-laten
   --sample-memory scripts/auth_resource_profile.py PINNED_CONTROL PINNED_CANDIDATE
 ```
 
+#### Confirm the removed allocation site
+
+The [instrumented candidate fixtures](evidence/mesh/shared-tls-peer-certificates/candidate-allocation-workloads.jsonl)
+verified another 49,152 exchanges with the same workload counts
+used for the published allocation trace. The arm64 Mac collected
+only stacks and allocation sizes. The
+[candidate ready snapshot](evidence/mesh/shared-tls-peer-certificates/candidate-64x1024-ready-allocation-sites.txt)
+has zero live allocations under `ExpectEncryptedExtensions`.
+The pinned control showed 20 allocations totaling 61,760 bytes
+at that site. This attributes the removal of the resumed-chain
+copies. The measured combined open-heap savings come from the
+separate release comparisons.
+
 ### Reuse the local consumer cancellation future
 
 The [isolated relay patch](experiments/local-consumer-close-future.patch)
