@@ -5499,6 +5499,29 @@ Small-message switches rose slightly and touched stack was identical
 in every arm. The patch remains experimental pending a repeat
 comparison and live rotation and recovery qualification.
 
+The [allocation traffic trace](evidence/mesh/inline-carrier-binary/allocations.jsonl)
+uses the same pinned binaries, two alternating pairs per workload
+and 16 verified rounds per arm. The eight instrumented fixtures
+verified 6,144 exchanges. The existing echo benchmark compares
+full malloc event histories around the exchanges with stack logging
+enabled. It rejects a changed event prefix. The
+[trace receipt](evidence/mesh/inline-carrier-binary/allocation-host.txt)
+pins the benchmark script and run interval.
+
+| Workload | Relay calls/exchange | Relay requested bytes/exchange | Exit calls/exchange |
+| --- | ---: | ---: | ---: |
+| 32 × 16 KiB | 29.95 → 27.76 | 167,459 → 168,077 | 10.66 → 10.66 |
+| 64 × 1 KiB | 20.10 → 18.43 | 14,711 → 14,493 | 5.97 → 5.97 |
+
+Relay allocation calls fell in all four instrumented pairs, by 7.3%
+and 8.3% at the respective medians. Requested bytes include
+replacement allocations and background work. Replay and queue limits
+remain part of release qualification.
+
+Use one worker per server, the same pinned build directories, and
+`scripts/echo-benchmark.py --allocations 16` with the corresponding
+`--streams` and `--sizes` for each fresh fixture.
+
 
 ### Confirmed exit stream lookup
 
