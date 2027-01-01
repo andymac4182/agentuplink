@@ -100,6 +100,29 @@ pause dominates both arms, and the seven-slot bulk lane still misses
 the frozen 95% floor. This probe covers one workload. The full frozen
 holdout remains the acceptance gate.
 
+### Bounded bulk prefetch screen
+
+A [separate 12-window screen](evidence/mesh-mixed/paused-bulk-prefetch-screen.json)
+compared shared admission, the seven-slot bulk partition, and the same
+partition with the private bounded-prefetch prototype. Each arm sent
+eight workers through the same executable, connection, stream and byte
+limits. The application retained its 25 ms reader pause. The prefetch
+worker read only after response headers and request FIN, then returned the
+wire slots at clean EOF while the queued bytes remained charged.
+
+| Carrier | Partition alone, relative to shared | Partition with prefetch, relative to shared |
+| --- | ---: | ---: |
+| HTTP/2 | 86.17–88.17% | 96.97–97.40% |
+| HTTP/3 | 86.28–88.58% | 100.70–102.88% |
+
+The probe verified 12,484 in-window downloads with zero errors, refusals
+or timeouts. The prefetch arm peaked at seven active bulk streams, eight
+queued-work charges, and 660,476 charged bytes against the same 8 MiB
+limit. The extra charged bytes reflect transport-owned response data
+waiting for the paused application. All four prefetch pairs cleared
+the 95% paused-download floor. Bulk uploads, unpaused downloads, mixed
+work and the original full holdout remain to be tested on this candidate.
+
 ## Eight-stream holdout
 
 The split pool missed **1 of 32 latency limits** and
