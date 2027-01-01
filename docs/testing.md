@@ -4492,6 +4492,11 @@ recovery-activation boundary and synchronized credit repayment controls
 also passed. This verifies the diagnostic for a deliberate budget refusal.
 The archived M3-56 failure predates this diagnostic.
 
+The [hosted registered M3 job](https://github.com/andymac4182/agentuplink/actions/runs/53113872234/job/164473614279)
+passed at `81170ad33` on Linux with Redis. Both early-response cases
+passed without a recorded interruption. The job emitted no pressure
+warning or actor write refusal. The original reset remains open.
+
 ## MCP through the real cluster (`verify-m3-mcp-cloud-client`)
 
 ```sh

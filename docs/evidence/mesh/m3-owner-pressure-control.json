@@ -8,6 +8,18 @@
   "completed_at": "2027-01-01T08:33:28Z",
   "environment": "macOS arm64, Rust 1.100.1, one MBX build job, in-memory actor fixtures",
   "exchange_logging_enabled": true,
+  "hosted_registered_m3": {
+    "completed_at": "2027-01-01T08:53:31Z",
+    "conclusion": "success",
+    "early_response_cases": 2,
+    "early_response_interruption_or_adapter_failure_markers": 0,
+    "job_id": 164473614279,
+    "owner_actor_write_refusals": 0,
+    "owner_pressure_warnings": 0,
+    "revision": "81170ad33bc1a285a1d35266bd9a88749463cb03",
+    "source_log_sha256": "8b29c1c3a80ea052e09c4b8d18048662f57ca427a3ff176797f0d136d14e7c76",
+    "workflow_run_id": 53113872234
+  },
   "original_replay_ran": false,
   "positive_control": {
     "borrowed_replay_bytes": 0,
