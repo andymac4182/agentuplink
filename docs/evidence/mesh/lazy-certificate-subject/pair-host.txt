@@ -1,0 +1,21 @@
+Fri Jan  1 11:18:58 UTC 2027
+arm64
+27.0
+21:18  up 58 days,  6:10, 1 user, load averages: 3.83 6.16 6.92
+OpenSSL 3.6.4 25 Aug 2026 (Library: OpenSSL 3.6.4 25 Aug 2026)
+Redis server v=8.10.3 sha=00000000:1 malloc=libc bits=64 build=8322dd68b29d6d09
+{"instructions": 228105801, "mach_calls": 0, "switches": 1, "threads": 1, "unix_calls": 2}
+Fri Jan  1 11:22:43 UTC 2027
+21:22  up 58 days,  6:14, 1 user, load averages: 2.00 3.92 5.75
+
+Both releases use source 8eb5d1dd0a1619eac7dccccb8e438f41c1f21998
+Candidate applies docs/experiments/lazy-certificate-subject.patch to the relay only
+1f0d5362fe431fbcd5fb95fb5e91769a00c4882e89082bbeaf6fc24d9a747aa2  /private/tmp/uplink-main-re  control/tunnel-exit-node
+fd4c3ee2704121ccb900972907389f2bf13e5680bec2f71733308e5a6421d81e  /private/tmp/uplink-main-re  control/tunnel-mcp-fixture
+36e32adc3a06bc97ce7d47fda9f4ff439671563ee9bb1e19069aa3e98c32afe4  /private/tmp/uplink-main-re  control/tunnel-relay
+1f0d5362fe431fbcd5fb95fb5e91769a00c4882e89082bbeaf6fc24d9a747aa2  /private/tmp/uplink-main-re  candidate/tunnel-exit-node
+fd4c3ee2704121ccb900972907389f2bf13e5680bec2f71733308e5a6421d81e  /private/tmp/uplink-main-re  candidate/tunnel-mcp-fixture
+0cec539aac0ec9bd3f6d486f3b456607af752288ddd6a9976256d688c39fc684  /private/tmp/uplink-main-re  candidate/tunnel-relay
+Scored samples 16
+Verified exchanges 393216
+Warm-up queue rechecks 0

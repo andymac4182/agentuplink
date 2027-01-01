@@ -5348,6 +5348,24 @@ This was a candidate-only allocation attribution run. The uninstrumented
 heap difference, instruction count, switches and timing still need a
 matched comparison.
 
+#### Matched release comparison of certificate subject storage
+
+The [16 paired runs](evidence/mesh/lazy-certificate-subject/paired.csv)
+compare `8eb5d1dd0` with the same relay plus lazy subject formatting.
+Both arms used the same exit and fixture. Four alternating pairs per
+workload verified 393,216 exchanges. The [host and hashes](evidence/mesh/lazy-certificate-subject/pair-host.txt)
+pin the runs. The [checker output](evidence/mesh/lazy-certificate-subject/summary.txt)
+reports the incremental effect against the qualified certificate control.
+
+| Workload | Instructions/exchange | Switches/exchange | Ready heap KiB | Open heap KiB | Touched stack KiB | Exchanges/s | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 × 16 KiB | 643,518 → 643,175 | 0.715 → 0.721 | 1,337.3 → 1,312.4 | 2,030.2 → 2,001.9 | 240 → 240 | 17,433 → 17,336 | 2.02 → 1.96 |
+| 64 × 1 KiB | 178,495 → 179,510 | 0.949 → 0.946 | 1,337.3 → 1,312.4 | 2,555.6 → 2,525.0 | 240 → 240 | 28,496 → 28,882 | 2.21 → 2.14 |
+
+Open heap fell in all eight pairs. The 1 KiB workload used more
+instructions in all four pairs, a median increase of 0.57%. Stack
+was unchanged. The change remains experimental.
+
 ### Short TLS write vectors
 
 The [TLS write vector patch](experiments/compact-tls-write-vectors.patch)
