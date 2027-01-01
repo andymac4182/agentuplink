@@ -894,6 +894,28 @@ test covers both native classes. Replaying these records rejected all
 30 capped windows and accepted both uncapped windows. Use a shorter
 window when the load approaches the limit.
 
+### Recheck Wave 4 H2 with uncapped four-second windows
+
+The [corrected Wave 4 screen](evidence/mesh-mixed/h2-wave4-lazy-capacity.json)
+reused the checksum-pinned stock `53a243efd` and lazy-capacity
+`d8c454321` releases. It used four-second windows, zero warm-up, one
+connection and eight offered workers with the original class limits.
+The runner at `167b3f296` enforced the recorder limit. The largest
+cohort used 81,223 of 100,000 records.
+
+All 32 windows verified 2,478,371 in-window operations and 256 in
+drain. Nine authenticated H2 tests passed. Neither release cleared
+a 95% floor in any of the eight matched pairs.
+
+| Profile | Median isolated/shared rate, stock → lazy | Median absolute rate change, shared / isolated |
+| --- | ---: | ---: |
+| Bulk upload | 91.37% → 93.17% | +0.18% / +2.02% |
+| Bulk download | 92.69% → 93.02% | −0.20% / −0.18% |
+
+The lazy upload ratios ranged from 92.59% to 93.97%, and the lazy
+download ratios from 91.96% to 94.22%. The timer remains
+experimental and the original holdout stays open.
+
 ## Eight-stream holdout
 
 The split pool missed **1 of 32 latency limits** and
