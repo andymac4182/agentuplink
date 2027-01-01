@@ -1,0 +1,4 @@
+{"capture": "32x16384-relay", "group_weight_ns": {"exit_actor": 0, "exit_frame_handling": 0, "relay_actor": 140000000, "status_projection": 0, "tls": 2417000000}, "running_weight_ns": 3159000000}
+{"capture": "32x16384-exit", "group_weight_ns": {"exit_actor": 275000000, "exit_frame_handling": 161000000, "relay_actor": 0, "status_projection": 13000000, "tls": 1237000000}, "running_weight_ns": 1879000000}
+{"capture": "64x1024-relay", "group_weight_ns": {"exit_actor": 0, "exit_frame_handling": 0, "relay_actor": 183000000, "status_projection": 0, "tls": 1318000000}, "running_weight_ns": 2110000000}
+{"capture": "64x1024-exit", "group_weight_ns": {"exit_actor": 296000000, "exit_frame_handling": 206000000, "relay_actor": 0, "status_projection": 27000000, "tls": 495000000}, "running_weight_ns": 1147000000}

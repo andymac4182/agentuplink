@@ -4807,6 +4807,29 @@ python3 -IB docs/experiments/auth-resource-heap-screen.py \
   scripts/auth_resource_profile.py PINNED_CONTROL PINNED_CANDIDATE
 ```
 
+### Running CPU stacks by runtime path
+
+The [inclusive groups](auth-running-stack-groups.jsonl) reuse the
+four [published Time Profiler captures](evidence/mesh/auth-running-stacks-2e0aef37.json)
+of the `2e0aef37d` release. The [parser](experiments/auth-running-stack-groups.py)
+counts the time weight of each running sample once per group
+when any stack frame matches that group. A sample can belong
+to multiple groups. The table gives percent of the selected
+process's running sample weight.
+
+| Workload | Endpoint | TLS | Actor | Exit frame handling | Exit status projection |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 32 × 16 KiB | Relay | 76.51% | 4.43% | | |
+| 32 × 16 KiB | Exit | 65.83% | 14.64% | 8.57% | 0.69% |
+| 64 × 1 KiB | Relay | 62.46% | 8.67% | | |
+| 64 × 1 KiB | Exit | 43.16% | 25.81% | 17.96% | 2.35% |
+
+The small-message exit actor includes receive sequence checks
+and echo dispatch. The next exit source experiment uses the
+record length already present in a complete single-record DATA
+input to answer the canary growth preflight. Replay, capacity
+and partial-record processing still use their existing paths.
+
 ### Checking the fivefold goal
 
 Before building or reserving a runner for the full comparison, verify
