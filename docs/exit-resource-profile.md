@@ -6075,7 +6075,7 @@ guarantee.
 The locked standalone library suite passed 60 tests, including the
 concurrent initialization test, with two doctests ignored. The locked
 relay dependency graph resolves the candidate through
-`tracing-subscriber` 0.3.24. The matched release measurement is pending.
+`tracing-subscriber` 0.3.24.
 
 To reproduce, start at detached `fb2fc37fb`. Verify the published
 `sharded-slab` 0.1.7 registry archive against SHA-256
@@ -6093,3 +6093,22 @@ allocation bounds and removes the wait for a peer thread to finish
 initializing a group. The standalone suite passed the same 60 tests.
 Apply the follow-up after the sparse shard patch for the matched relay
 release build.
+
+The [matched Mac comparison](evidence/mesh/lazy-tracing-shards/paired.csv)
+uses the non-waiting follow-up at `3b7e34163` and the ordinary
+`fb2fc37fb` control. Both use the same pinned exit and MCP fixture.
+All 16 arms verified 393,216 exchanges with zero warm-up rechecks.
+The [host record](evidence/mesh/lazy-tracing-shards/host.txt) includes
+the exact digests and positive instruction-counter preflight.
+
+| Workload | Instructions/exchange | Switches/exchange | Open heap KiB | Touched stack KiB | Exchanges/s | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 × 16 KiB | 642,187 → 642,559 | 0.734 → 0.729 | 1,995.0 → 1,961.4 | 240 → 240 | 17,465 → 17,386 | 1.866 → 1.963 |
+| 64 × 1 KiB | 177,987 → 178,234 | 0.945 → 0.956 | 2,517.1 → 2,470.9 | 240 → 240 | 29,033 → 28,944 | 2.142 → 2.059 |
+
+Median authenticated-ready heap fell about 31.6 KiB in both
+workloads. Open heap fell in all eight pairs, with median savings
+of 33.6 and 46.2 KiB. The [checker output](evidence/mesh/lazy-tracing-shards/comparison.txt)
+shows instructions within 0.15% and small-message switches 1.20%
+higher. Large-message p99 rose 5.2%. Touched stack held at 240 KiB.
+The dependency patch remains experimental.
