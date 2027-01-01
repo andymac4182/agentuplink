@@ -1,0 +1,4 @@
+realloc blocks=128 total=262144 greatest=2048 good_size=2048
+copy blocks=128 total=262144 greatest=2048 good_size=2048
+realloc blocks=128 total=325632 greatest=2544 good_size=2048
+copy blocks=128 total=325632 greatest=2544 good_size=2048

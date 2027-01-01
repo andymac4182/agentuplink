@@ -4956,6 +4956,28 @@ separate from the uninstrumented heap medians.
 | Exit live stream insertion | 33.0 | 66.1 |
 | Exit WebSocket writer buffer | 45.5 | 17.5 |
 
+In the 64-stream trace each history row covers 64 allocations of
+2,560 bytes per endpoint. The relay stack shows the deque of
+16-byte fingerprints. Its 128 entries request 2,048 bytes. A
+[synthetic allocator check](experiments/macos-allocation-classes/check.c)
+on the same Mac verified the contents of 128 grown allocations
+with and without stack logging. Both `realloc` and a fresh copy
+reported 2,048 bytes per block normally and 2,544 bytes with
+`MallocStackLogging=1`. The [allocator receipt](experiments/macos-allocation-classes/arm64-macos-27.0.txt)
+explains why these instrumented allocation classes can exceed
+the requested sizes. The history horizon and exact fingerprints
+remain in use.
+
+```sh
+out="$(mktemp -d)"
+clang -O2 -std=c11 -Wall -Wextra -Werror \
+  docs/experiments/macos-allocation-classes/check.c -o "$out/check"
+"$out/check" realloc
+"$out/check" copy
+MallocStackLogging=1 "$out/check" realloc
+MallocStackLogging=1 "$out/check" copy
+```
+
 In both ready snapshots the relay and exit each held a 48 KiB Mio
 event array. The relay held a 48 KiB tracing slab and a further
 46.1 KiB attributed to Redis shared driver polling. The consumer
