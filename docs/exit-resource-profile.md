@@ -4769,6 +4769,44 @@ TOKIO_WORKER_THREADS=1 python3 -IB docs/experiments/auth-warmup-queues.py \
   scripts/auth_resource_profile.py PINNED_BINARIES --local-status --trials 12
 ```
 
+### Compact TLS receive scratch reuse on the relay
+
+The [scratch-pool experiment](experiments/tls-compact-scratch-pool.patch)
+moves an empty 1,536-byte read allocation to a one-buffer slot on
+the current thread, after a steady-state read reports WouldBlock.
+It clears the bytes before another connection can take the buffer.
+A connection keeps partial records and follows the existing
+growth and shrink rules for larger storage. The standalone Rustls
+0.23.49 library suite passed 264 tests, including a regression that
+verifies clearing and reuse across two connections.
+
+One [heap and stack screen](tls-compact-scratch-pool-heap-screen.jsonl)
+ran the published `2e0aef37d` control and the rebuilt relay with
+the same pinned exit and fixture. The physical arm64 Mac had a
+separate workspace check active. One pair per workload verified
+3,072 exchanges in total, using 16 rounds per stream.
+
+| Workload | Combined ready heap KiB | Combined open heap KiB | Combined drained heap KiB | Touched open stack KiB |
+| --- | ---: | ---: | ---: | ---: |
+| 32 × 16 KiB | 1,370.34 → 1,358.53 | 1,977.86 → 1,981.61 | 1,693.59 → 1,661.47 | 240 → 240 |
+| 64 × 1 KiB | 1,409.16 → 1,382.06 | 2,418.03 → 2,310.16 | 1,681.81 → 1,661.06 | 240 → 240 |
+
+The candidate's open heap was about 108 KiB lower at 64 streams
+in this screen. The 32-stream open heap rose by 3.75 KiB.
+The full quiet comparison with instructions, context switches
+and both open-memory metrics remains pending.
+
+Apply the patch to a detached `2e0aef37d` worktree and build the
+relay with `cargo build --locked --release -p tunnel-relay --bin tunnel-relay`
+through MBX. Place it beside the pinned exit and MCP fixture. Run
+the [screen](experiments/auth-resource-heap-screen.py) with the
+original binary directory and the candidate directory:
+
+```sh
+python3 -IB docs/experiments/auth-resource-heap-screen.py \
+  scripts/auth_resource_profile.py PINNED_CONTROL PINNED_CANDIDATE
+```
+
 ### Checking the fivefold goal
 
 Before building or reserving a runner for the full comparison, verify
