@@ -551,6 +551,51 @@ async fn a_handshake_can_be_given_up_at_any_byte() {
     }
 }
 
+#[tokio::test]
+async fn resumed_connections_share_the_verified_peer_chain() {
+    async fn connect(server: Arc<ServerConfig>, client: Arc<ClientConfig>) -> ClientConnection {
+        let (near, mut far) = tokio::io::duplex(1 << 16);
+        let mut session = ClientConnection::new(client, name()).expect("client");
+        let (accepted, ()) = tokio::join!(
+            QuietTlsStream::accept(server, near),
+            shake_hands(&mut session, &mut far),
+        );
+        let _server = accepted.expect("accepted");
+        timeout(SOON, take(&mut session, &mut far))
+            .await
+            .expect("ticket");
+        session
+    }
+
+    let (server, client) = configs();
+    let mut server = ServerConfig::clone(&server);
+    server.send_tls13_tickets = 1;
+    server.session_storage = rustls::server::ServerSessionMemoryCache::new(4);
+    let server = Arc::new(server);
+    let mut client = ClientConfig::clone(&client);
+    client.resumption = rustls::client::Resumption::in_memory_sessions(1);
+    let client = Arc::new(client);
+
+    let original = connect(server.clone(), client.clone()).await;
+    assert!(matches!(
+        original.handshake_kind(),
+        Some(rustls::HandshakeKind::Full | rustls::HandshakeKind::FullWithHelloRetryRequest)
+    ));
+    let verified = original.peer_certificates().expect("verified chain");
+    assert!(!verified.is_empty());
+
+    for _ in 0..2 {
+        let resumed = connect(server.clone(), client.clone()).await;
+        assert_eq!(
+            resumed.handshake_kind(),
+            Some(rustls::HandshakeKind::Resumed)
+        );
+        let received = resumed.peer_certificates().expect("resumed chain");
+        assert_eq!(received, verified);
+        assert_eq!(received.as_ptr(), verified.as_ptr());
+    }
+}
+
 /// A client that kept a ticket from a listener with early data, and sends some
 /// to one without. It must not reach the caller, and the connection goes on.
 #[tokio::test]
