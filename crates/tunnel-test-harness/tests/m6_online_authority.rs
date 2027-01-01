@@ -8,7 +8,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
     io::Read,
-    net::SocketAddr,
+    net::{SocketAddr, TcpListener, UdpSocket},
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -60,7 +60,7 @@ mod publication_observer;
 mod recovery;
 use authority_fault_proxy::FaultProxy;
 use common::{
-    FixtureFiles, ProcessConfigFixture, RedisTlsProxy, built_binary_path, free_tcp_addr, jwks_json,
+    FixtureFiles, ProcessConfigFixture, RedisTlsProxy, built_binary_path, jwks_json,
     parse_plaintext_upstream, relay_binary_path, toml_path, toml_string, wait_for_exit,
     wait_for_ready,
 };
@@ -120,7 +120,27 @@ async fn command(binary: &Path, args: &[String]) -> GateResult {
     )
 }
 
+// Keep every assigned port bound while the remaining listeners and proxies
+// are allocated. The CLI accepts addresses, so hand off only at spawn.
+fn reserve_tcp() -> GateResult<(SocketAddr, TcpListener)> {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(|_| "reserve fixture TCP port")?;
+    let address = listener.local_addr().map_err(|_| "read fixture TCP port")?;
+    Ok((address, listener))
+}
+
+#[test]
+fn assigned_tcp_ports_stay_exclusive_until_handoff() {
+    let (authority, held) = reserve_tcp().unwrap();
+    let (device, _device) = reserve_tcp().unwrap();
+    assert_ne!(authority, device);
+    assert!(TcpListener::bind(authority).is_err());
+    drop(held);
+    drop(TcpListener::bind(authority).unwrap());
+    assert!(TcpListener::bind(device).is_err());
+}
+
 struct Relay {
+    reservations: Option<(TcpListener, TcpListener, UdpSocket)>,
     node_id: String,
     config: PathBuf,
     version_state: PathBuf,
@@ -130,6 +150,7 @@ struct Relay {
 }
 
 struct Fixture {
+    authority_reservation: Option<TcpListener>,
     files: FixtureFiles,
     pki: FixturePki,
     authority_binary: PathBuf,
@@ -294,7 +315,7 @@ impl Fixture {
         let authority_key = files
             .write("authority.key", server.private_key_pem.as_bytes())
             .map_err(|_| "authority TLS key file")?;
-        let bind = free_tcp_addr();
+        let (bind, authority_reservation) = reserve_tcp()?;
         let endpoint = format!("https://localhost:{}/v1/checkpoint", bind.port());
         let ports = peer_ports
             .iter()
@@ -369,7 +390,7 @@ impl Fixture {
                 .map_err(|_| "peer key file")?;
             let relay_state = state.with_file_name(format!("{}-versions.json", node.node_id));
             let consumer = node.addresses.tcp;
-            let device = free_tcp_addr();
+            let (device, device_listener) = reserve_tcp()?;
             let config = ProcessConfigFixture {
                 consumer_bind: consumer, device_bind: device, peer_bind: node.addresses.udp,
                 redis_url: &relay_redis, namespace, deployment_id: &deployment, deployment_incarnation: &incarnation,
@@ -383,6 +404,12 @@ impl Fixture {
                 .write(&format!("{}.toml", node.node_id), config.as_bytes())
                 .map_err(|_| "relay config file")?;
             relays.push(Relay {
+                reservations: Some((
+                    node.take_tcp_listener()
+                        .map_err(|_| "consumer reservation")?,
+                    device_listener,
+                    node.take_udp_socket().map_err(|_| "peer reservation")?,
+                )),
                 node_id: node.node_id.clone(),
                 config,
                 version_state: relay_state,
@@ -390,7 +417,6 @@ impl Fixture {
                 device,
                 identity: node.peer_certificate.clone(),
             });
-            node.release_ports();
         }
         let client_certificate = files
             .write(
@@ -442,6 +468,7 @@ impl Fixture {
             .validate()
             .map_err(|_| "device connector config")?;
         let fixture = Self {
+            authority_reservation: Some(authority_reservation),
             files,
             pki,
             authority_binary,
@@ -653,6 +680,7 @@ impl Fixture {
 
     async fn start_authority(&mut self) -> GateResult {
         require(self.authority.is_none(), "authority process already owned")?;
+        drop(self.authority_reservation.take());
         self.authority = Some(
             ManagedProcess::spawn(
                 "m6-online-authority",
@@ -713,10 +741,11 @@ impl Fixture {
             .await?;
         }
         // Finish durable initialization before starting any periodic writers.
-        for (index, relay) in self.relays.iter().enumerate() {
+        for (index, relay) in self.relays.iter_mut().enumerate() {
             if index != 0 && !spacing.is_zero() {
                 sleep(spacing).await;
             }
+            drop(relay.reservations.take());
             let process = ManagedProcess::spawn(
                 "m6-authority-relay",
                 common::relay_serve_process_spec(&self.relay_binary)

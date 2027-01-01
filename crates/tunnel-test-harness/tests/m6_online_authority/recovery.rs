@@ -987,10 +987,13 @@ async fn drill(
     let initial = fixture
         .wait_checkpoint(&fixture.client(&fixture.relays[0].identity)?)
         .await?;
+    println!("c243 phase=initial-checkpoint");
     fixture.start_relays(Duration::ZERO).await?;
+    println!("c243 phase=initial-relays-ready");
     fixture.connect_device().await?;
     let old_session = fixture.session_evidence(&catalog).await?;
     drop(catalog);
+    println!("c243 phase=initial-session");
     let old_authority_pid = fixture
         .authority
         .as_ref()
@@ -1005,8 +1008,11 @@ async fn drill(
     fixture
         .canary_with_token("grant-before-revocation", &revocations.token, false)
         .await?;
+    println!("c243 phase=initial-canaries");
     revocations.credential_probe(false).await?;
+    println!("c243 phase=initial-credential");
     revocations.revoke(fixture, operator_config).await?;
+    println!("c243 phase=initial-revoked");
     revocations.denied(fixture).await?;
     println!("c243 phase=live-three-relays positive_canary=true credential_and_grant_revoked=true");
     fence_processes(fixture).await?;

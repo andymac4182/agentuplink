@@ -126,6 +126,8 @@ def arguments():
     parser.add_argument("--out", type=Path, help="also write the lines here")
     parser.add_argument("--log", type=Path, help="keep what the programs print here")
     options = parser.parse_args()
+    if any(fault.partition(":")[0] == "redis-transport" for fault in options.faults.split(",")):
+        parser.error("redis-transport switching was removed with the legacy Redis client")
     if options.park_check_after is not None and (
             not options.park_cycles or not options.park_seconds <= options.park_check_after <= 86430):
         parser.error("--park-check-after requires --park-cycles and a delay from --park-seconds to 86430")

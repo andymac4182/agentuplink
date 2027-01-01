@@ -34,7 +34,9 @@ TEST = "recovery::online_authority_three_relay_cli_recovery_preserves_reconciled
 MEMORY = 256 * 1024 * 1024
 MAX_LOG = 32 * 1024 * 1024
 RECOVERY_MILESTONES = frozenset({
-    b"operator-channel", b"old-backup", b"live-three-relays",
+    b"operator-channel", b"old-backup", b"initial-checkpoint", b"initial-relays-ready",
+    b"initial-session", b"initial-canaries", b"initial-credential", b"initial-revoked",
+    b"live-three-relays",
     b"independent-revocation-evidence", b"old-processes-fenced",
     b"older-rdb-restored", b"preapproval-old-startups", b"negative-controls",
     b"actual-cli-recovery", b"old-startups-refused", b"candidate-approved",

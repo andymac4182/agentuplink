@@ -47,7 +47,7 @@ impl Steered {
 
 /// `start_relays`, with a program for each relay and quick rotations.
 async fn start_group(fixture: &mut Fixture, programs: [&Path; 3]) -> GateResult {
-    for (relay, program) in fixture.relays.iter().zip(programs) {
+    for (relay, program) in fixture.relays.iter_mut().zip(programs) {
         let mut config = fs::read_to_string(&relay.config).map_err(|_| "read relay config")?;
         config.push_str("\n[rotation]\ninterval_seconds = 6\nhandshake_timeout_seconds = 2\noverlap_seconds = 5\n");
         fs::write(&relay.config, config).map_err(|_| "write relay config")?;
@@ -57,6 +57,7 @@ async fn start_group(fixture: &mut Fixture, programs: [&Path; 3]) -> GateResult 
         let specification = common::relay_serve_process_spec(program)
             .arg("--config")
             .arg(path);
+        drop(relay.reservations.take());
         fixture.relay_processes.push(
             ManagedProcess::spawn("mixed-group-relay", specification)
                 .await

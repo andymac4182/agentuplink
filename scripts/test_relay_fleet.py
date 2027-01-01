@@ -414,6 +414,14 @@ class Runner(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.path = Path(directory.name)
 
+    def test_retired_transport_switch_is_rejected_before_launch(self):
+        for faults in ("redis-transport", "redis-pause:2,redis-transport:legacy"):
+            error = io.StringIO()
+            with self.subTest(faults=faults), contextlib.redirect_stderr(error), self.assertRaises(SystemExit):
+                options("--ws", "1", "--faults", faults)
+            self.assertIn("redis-transport switching was removed", error.getvalue())
+        self.assertEqual(options("--ws", "1", "--faults", "redis-pause:2").faults, "redis-pause:2")
+
     def test_host_relays_partition_fixtures_workers_and_ports(self):
         args = ("--ws", "20000", "--target-rps", "10000", "--private", "--embedded",
                 "--calls", "12000x256/256", "--rate", "403", "--host-relays", "4", "--callers", "256", "--loopback-ports")

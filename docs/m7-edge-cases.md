@@ -1157,3 +1157,5 @@ re-verification event times must match the row's `Completed at` timestamp.
 - 2027-01-01T10:09:13+10:00 — EC-025, [embedded hosts](tasks.md). A three-second ceiling could expire while a load balancer still sent work. Hosts may now reserve up to the validated leave interval for routing. The first withdrawal still fixes a single deadline. Repeated events cannot extend it, and stop still interrupts the wait.
 
 - 2027-01-01T10:26:16+10:00 — EC-011 and EC-014, [REDIS-CONSOLIDATE](tasks.md#completion-history) verified locally. All 92 integrated M7 gates passed at `63620499f`, including Redis partition and restart handling, three-relay recovery from an older backup, and complete fault correlation. The live TLS Cluster suite also passed on `8095df7c1`, including slot transfer and failover. This records the migration evidence for these cases.
+
+- 2027-01-01T10:48:39+10:00 — [M6-C243-INT](tasks.md) startup race mitigation. The test now holds the initial listener reservations until each process launch. A fresh local recovery drill passed. Hosted recheck required.
