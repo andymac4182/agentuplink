@@ -460,7 +460,13 @@ async fn open_until_goaway(connection: &PeerConnectionHandle) -> TestResult<usiz
                 if attempts >= 32 {
                     return Err("GOAWAY propagation exceeded the attempt bound".into());
                 }
-                tokio::task::yield_now().await;
+                // yield_now may repoll this task before the socket driver
+                // runs, exhausting all 32 probes in one scheduler turn.
+                // Pace only the cancelled, bodyless fixture probes. Keep
+                // the same absolute deadline and typed refusal requirement.
+                timeout_at(deadline, sleep(Duration::from_millis(2)))
+                    .await
+                    .map_err(|_| "GOAWAY rejection deadline exceeded")?;
             }
         }
     }

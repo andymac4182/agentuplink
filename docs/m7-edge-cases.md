@@ -1159,3 +1159,5 @@ re-verification event times must match the row's `Completed at` timestamp.
 - 2027-01-01T10:26:16+10:00 — EC-011 and EC-014, [REDIS-CONSOLIDATE](tasks.md#completion-history) verified locally. All 92 integrated M7 gates passed at `63620499f`, including Redis partition and restart handling, three-relay recovery from an older backup, and complete fault correlation. The live TLS Cluster suite also passed on `8095df7c1`, including slot transfer and failover. This records the migration evidence for these cases.
 
 - 2027-01-01T10:48:39+10:00 — [M6-C243-INT](tasks.md) startup race mitigation. The test now holds the initial listener reservations until each process launch. A fresh local recovery drill passed. Hosted recheck required.
+
+- 2027-01-01T10:51:05+10:00 — EC-052, [M7](tasks.md). Repeated task yields could exhaust the GOAWAY test probes before socket progress. A two-millisecond pause after each cancelled probe retains the attempt cap, absolute deadline, typed refusal, resolver and single-effect assertions. Only the test changed.
