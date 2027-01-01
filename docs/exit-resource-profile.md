@@ -6511,3 +6511,23 @@ These independent region samples carry no fivefold score.
 [CLI results](evidence/mesh/compact-relay-command-stack/cli-parity.txt)
 [Config barrier records](evidence/mesh/compact-relay-command-stack/preconfig-regions.jsonl)
 [Authenticated phases](evidence/mesh/compact-relay-command-stack/region-phases.jsonl)
+
+A separate four-pair screen compared the compact command candidate with
+production `fb2fc37fb`. Both used the same exit and fixture executables,
+one worker per process and 512 rounds. All 393,216 exchanges verified
+and no warm-up retries were needed. Standard `vmmap` and `heap` again
+timed out when asked to inspect a disposable sleeper, so this screen
+collected only steady-state counters.
+
+| Workload | Instructions/exchange | Switches/exchange | Exchanges/s | p99 ms |
+| --- | ---: | ---: | ---: | ---: |
+| 32 × 16 KiB | 641,966 → 642,977 | 0.7139 → 0.7146 | 17,453 → 17,339 | 1.634 → 1.913 |
+| 64 × 1 KiB | 178,004 → 177,647 | 0.9380 → 0.9363 | 29,253 → 29,258 | 2.013 → 2.052 |
+
+Bulk instruction counts rose in all four pairs. The median rose 0.16%,
+and bulk p99 rose 17.1%. Neither workload showed a consistent switch
+reduction. The compact command chain remains experimental. Reproduce
+these counters with the [helper timing driver](experiments/current-tls-helper-timing.py)
+and the compact binary directory with `--stock PINNED_PRODUCTION`.
+[Paired measurements](evidence/mesh/compact-relay-command-stack/timing-production.csv)
+[Host and executable pins](evidence/mesh/compact-relay-command-stack/timing-production-host.txt)
