@@ -17,6 +17,13 @@ impl Engine for Generation {
         })
     }
 
+    async fn handoff(&self, pair: super::routing::Handoff) -> bool {
+        self.relay
+            .running
+            .handoff_idle_exit(pair.tenant, pair.exit, pair.reserve)
+            .await
+    }
+
     async fn monitor(&self, observer: &impl Observer) {
         let running = &self.relay.running;
         let stopped = running.shutdown_requested();

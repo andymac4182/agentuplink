@@ -254,6 +254,7 @@ def main() -> int:
                 "build",
                 "--locked",
                 "--workspace",
+                *(["--features", "consumer-smoke-thin-relay/early-handoff"] if args.mode == "checkout" else []),
                 "--manifest-path",
                 str(outer / "Cargo.toml"),
                 "--target-dir",

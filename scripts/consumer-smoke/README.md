@@ -34,7 +34,8 @@ Pass `--mode checkout` to test a local source revision. This mode also
 keeps a second group member's lease live outside the relay directory while
 a binary POST reaches the active exit through a peer. The call has four
 seconds to finish and must leave exactly one receipt before the synthetic
-lease is released. Registry 0.2.0 predates this additional check.
+lease is released. The relay must also refuse early handoff when the only
+reserve belongs to that other directory. Registry 0.2.0 predates these checks.
 
 Checkout mode carries the workspace's vendored h3, h3-quinn, quinn-proto
 and tungstenite overrides in the disposable manifest. It never modifies

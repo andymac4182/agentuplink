@@ -335,6 +335,7 @@ trait Engine {
     type Route;
     fn route(&self, gate: Gate) -> Self::Route;
     async fn monitor(&self, observer: &impl Observer);
+    async fn handoff(&self, pair: routing::Handoff) -> bool;
     async fn retire(
         self,
         limits: Limits,
@@ -498,7 +499,7 @@ impl<T: Send + Sync + 'static, O: Observer> Lifecycle<T, O> {
                                 && let Some(grace) = &withdrawal
                             {
                                 // The outer select still observes a stop or engine failure.
-                                grace.wait(&mut updates, self.phase).await;
+                                grace.wait(&mut updates, self.phase, &generation).await;
                             }
                             return;
                         }

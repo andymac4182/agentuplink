@@ -1744,8 +1744,19 @@ impl RelayHandle {
         keep: usize,
         check: crate::even_out::ReleaseCheck,
     ) -> Option<(usize, usize)> {
+        self.release_idle(most, keep, None, check).await
+    }
+
+    pub(super) async fn release_idle(
+        &self,
+        most: usize,
+        keep: usize,
+        only: Option<Box<OwnerToken>>,
+        check: crate::even_out::ReleaseCheck,
+    ) -> Option<(usize, usize)> {
         let (response, went) = oneshot::channel();
         let command = Command::LetSomeGo {
+            only,
             most,
             keep,
             check,

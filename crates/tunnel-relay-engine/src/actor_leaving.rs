@@ -226,6 +226,64 @@ pub(super) fn next_step(leaving: &Option<Leaving>) -> Option<tokio::time::Instan
     leaving.as_ref().map(|leaving| leaving.next)
 }
 
+impl RunningRelay {
+    /// Try to move one idle exit ahead of a full drain. The host supplies
+    /// two redundant members of the same group. All hosts must nominate the
+    /// same one to move. A fresh route to the other is a liveness hint only.
+    /// This never admits a caller or overrides normal group authorization.
+    ///
+    /// Returns false on missing or stale evidence, busy or recent sessions
+    /// and non-owners. Dropping the future cancels any still-queued release.
+    pub async fn handoff_idle_exit(&self, tenant: Uuid, exit: Uuid, reserve: Uuid) -> bool {
+        use crate::peer_runtime::peer_readiness::PeerRouteTarget;
+        use crate::routing::{OwnerRoute, OwnerScope};
+        let Some(peer) = self.peer_runtime() else {
+            return false;
+        };
+        if exit == reserve || !peer.reports_ready() {
+            return false;
+        }
+        let Ok(Some(OwnerRoute::Local { owner })) = peer
+            .resolve_group_member(OwnerScope::new(tenant, exit), None)
+            .await
+        else {
+            return false;
+        };
+        let Ok(Some(other)) = peer
+            .resolve_group_member(OwnerScope::new(tenant, reserve), None)
+            .await
+        else {
+            return false;
+        };
+        let expires = owner.lease_expires_at.min(other.owner().lease_expires_at);
+        let available = match other {
+            OwnerRoute::Local { owner } => matches!(
+                self.handle.http_group_availability(owner.token).await,
+                Ok(HttpGroupAvailability::Ready)
+            ),
+            OwnerRoute::Remote {
+                peer: Some(binding),
+                ..
+            } => peer.peer_readiness().is_some_and(|ready| {
+                ready
+                    .route_refusal(&PeerRouteTarget::from_verified_binding(&binding))
+                    .is_none()
+            }),
+            OwnerRoute::Remote { peer: None, .. } => false,
+        };
+        if !available {
+            return false;
+        }
+        let valid = Box::new(move || Utc::now() < expires && peer.reports_ready());
+        matches!(
+            self.handle
+                .release_idle(1, 0, Some(Box::new(owner.token)), valid)
+                .await,
+            Some((_, 1))
+        )
+    }
+}
+
 impl RelayActor {
     pub(super) fn begin_leaving(
         &mut self,
@@ -260,7 +318,17 @@ impl RelayActor {
 
     /// Let up to `most` exits go on which nothing is open, those first that
     /// have been here longest, and none that has only just come.
-    pub(super) async fn let_some_go(&mut self, most: usize, valid: impl Fn() -> bool) -> usize {
+    #[cfg(test)]
+    async fn let_some_go(&mut self, most: usize, valid: impl Fn() -> bool) -> usize {
+        self.release_idle(most, None, valid).await
+    }
+
+    pub(super) async fn release_idle(
+        &mut self,
+        most: usize,
+        only: Option<&OwnerToken>,
+        valid: impl Fn() -> bool,
+    ) -> usize {
         if most == 0
             || self.is_leaving()
             || self.lifecycle != ActorLifecycle::Running
@@ -273,7 +341,8 @@ impl RelayActor {
             .sessions
             .iter()
             .filter(|(scope, session)| {
-                session.joined.elapsed() >= STAYED
+                only.is_none_or(|token| token == &session.owner)
+                    && session.joined.elapsed() >= STAYED
                     && session.told_ready
                     && !session.control_tx.is_closed()
                     && !Self::owner_not_ready(session)
@@ -548,6 +617,7 @@ mod tests {
             actor
                 .command_tx
                 .try_send(Command::LetSomeGo {
+                    only: None,
                     most: 1,
                     keep: 0,
                     check: valid,
@@ -575,6 +645,7 @@ mod tests {
         let (response, gone) = oneshot::channel();
         actor
             .handle(Command::LetSomeGo {
+                only: None,
                 most: 1,
                 keep: 0,
                 check: check(Instant::now()),
@@ -584,6 +655,60 @@ mod tests {
         assert_eq!(gone.await.expect("fresh decision"), (0, 1));
         runtime.shutdown().await.expect("stop client");
         parts.server_runtime.shutdown().await.expect("stop server");
+    }
+
+    #[tokio::test]
+    async fn early_release_is_fenced_and_only_moves_an_idle_nominated_exit() {
+        let key = SessionKey::new(SessionIdentity {
+            tenant_id: Uuid::from_u128(1),
+            device_id: Uuid::from_u128(2),
+            session_id: "handoff".to_owned(),
+            epoch: 1,
+        });
+        let identity = stream_identity_tests::ec061_identity(&key, Utc::now());
+        let (mut actor, mut control) =
+            stream_identity_tests::admitted_control_actor(identity, key.clone());
+        let session = actor.session_mut(&key).expect("session");
+        session.joined = Instant::now().checked_sub(STAYED).expect("old enough");
+        let (tx, _rx) = mpsc::channel(1);
+        session.attach_data_for_test(tx);
+        let owner = session.owner.clone();
+        session.owed_acks.insert(
+            1,
+            OwedAck {
+                tx: mpsc::channel(1).0,
+                generation: 1,
+                sequence: 1,
+            },
+        );
+        assert_eq!(actor.release_idle(1, Some(&owner), || true).await, 0);
+        actor.session_mut(&key).unwrap().owed_acks.clear();
+        for wrong in [
+            OwnerToken {
+                epoch: owner.epoch + 1,
+                ..owner.clone()
+            },
+            OwnerToken {
+                tenant_id: Uuid::from_u128(9),
+                ..owner.clone()
+            },
+            OwnerToken {
+                device_id: Uuid::from_u128(9),
+                ..owner.clone()
+            },
+        ] {
+            assert_eq!(actor.release_idle(1, Some(&wrong), || true).await, 0);
+        }
+        assert_eq!(actor.release_idle(1, Some(&owner), || false).await, 0);
+        assert!(control.rx.try_recv().is_err());
+        assert_eq!(actor.release_idle(1, Some(&owner), || true).await, 1);
+        assert_eq!(actor.release_idle(1, Some(&owner), || true).await, 0);
+        assert!(!actor.is_leaving());
+        let Ok(ControlOutbound::Text(mut text)) = control.rx.try_recv() else {
+            panic!("expected one LET_GO");
+        };
+        text.release();
+        assert!(String::from_utf8_lossy(text.as_bytes()).contains(LETS_GO));
     }
 
     /// To even out the relays only an exit goes that has been here a while and
@@ -634,6 +759,7 @@ mod tests {
         let (response, gone) = oneshot::channel();
         actor
             .handle(Command::LetSomeGo {
+                only: None,
                 check: Box::new(|| true),
                 most: 1,
                 keep: 1,
@@ -645,6 +771,7 @@ mod tests {
         drop(gone);
         actor
             .handle(Command::LetSomeGo {
+                only: None,
                 check: Box::new(|| true),
                 most: 1,
                 keep: 0,

@@ -3154,6 +3154,8 @@ pub(super) enum Command {
     /// Let up to `most` quiet exits go to other relays, and say how many are
     /// left and how many went (M7-C269).
     LetSomeGo {
+        // An early group handoff must never pick another session.
+        only: Option<Box<OwnerToken>>,
         most: usize,
         keep: usize,
         check: crate::even_out::ReleaseCheck,

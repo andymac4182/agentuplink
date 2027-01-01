@@ -3,15 +3,55 @@
 
 use std::sync::{Arc, OnceLock};
 
+use uuid::Uuid;
+
 use super::{Duration, Instant, Method, Phase, ServeOptions, watch};
 
 #[derive(Clone, Copy)]
 pub(super) struct Grace {
     duration: Duration,
+    handoff: Option<Handoff>,
     eligible: fn(&Method, &str) -> bool,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Handoff {
+    pub tenant: Uuid,
+    pub exit: Uuid,
+    pub reserve: Uuid,
+}
+
 impl ServeOptions {
+    /// While late HTTP requests can still arrive, offer one idle exit to
+    /// the replacement pool. Supply two distinct, interchangeable group
+    /// members in the same order on every relay. Only the exact current
+    /// owner may release the first member, after observing a route to the
+    /// reserve. The reserve is a liveness hint, not an availability guarantee.
+    /// A missing, recent or busy exit still follows normal retirement.
+    ///
+    /// # Errors
+    /// Requires routing grace, non-nil IDs and distinct members.
+    pub fn with_early_handoff(
+        mut self,
+        tenant: Uuid,
+        exit: Uuid,
+        reserve: Uuid,
+    ) -> Result<Self, &'static str> {
+        if tenant.is_nil() || exit.is_nil() || reserve.is_nil() || exit == reserve {
+            return Err("invalid exit handoff pair");
+        }
+        let grace = self
+            .grace
+            .as_mut()
+            .ok_or("early handoff needs routing grace")?;
+        grace.handoff = Some(Handoff {
+            tenant,
+            exit,
+            reserve,
+        });
+        Ok(self)
+    }
+
     /// Keep selected HTTP mounts available briefly after an active host
     /// receives Inactive. Use only when traffic may still arrive during
     /// load balancer propagation. Select exact application paths and methods.
@@ -34,7 +74,11 @@ impl ServeOptions {
         {
             return Err("invalid routing grace");
         }
-        self.grace = Some(Grace { duration, eligible });
+        self.grace = Some(Grace {
+            duration,
+            eligible,
+            handoff: self.grace.and_then(|g| g.handoff),
+        });
         Ok(self)
     }
 }
@@ -79,11 +123,31 @@ impl Withdrawal {
             && (self.policy.eligible)(method, path)
     }
 
-    pub(super) async fn wait<T>(&self, updates: &mut watch::Receiver<T>, map: fn(&T) -> Phase) {
-        let _ = tokio::time::timeout_at(
-            self.deadline(),
-            updates.wait_for(|s| map(s) != Phase::Inactive),
-        )
-        .await;
+    pub(super) async fn wait<T>(
+        &self,
+        updates: &mut watch::Receiver<T>,
+        map: fn(&T) -> Phase,
+        engine: &impl super::Engine,
+    ) {
+        let deadline = self.deadline();
+        // One cancellable task under the existing deadline. Never wait for a
+        // catalog read on rollback. A successful release does not end grace.
+        let offer = async {
+            if let Some(pair) = self.policy.handoff {
+                for _ in 0..20 {
+                    if Instant::now() >= deadline || engine.handoff(pair).await {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            }
+            std::future::pending::<()>().await;
+        };
+        tokio::select! {
+            biased;
+            _ = updates.wait_for(|s| map(s) != Phase::Inactive) => {}
+            _ = tokio::time::sleep_until(deadline) => {}
+            () = offer => {}
+        }
     }
 }

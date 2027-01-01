@@ -19,6 +19,7 @@ type Confirmation = oneshot::Sender<bool>;
 struct Fixture {
     id: usize,
     stopped: bool,
+    offers: Arc<std::sync::atomic::AtomicUsize>,
     retired: mpsc::Sender<(usize, Confirmation)>,
 }
 
@@ -28,6 +29,19 @@ impl Engine for Fixture {
     fn route(&self, gate: Gate) -> Self::Route {
         assert!(!self.stopped, "published a stopped generation");
         (self.id, gate)
+    }
+
+    async fn handoff(&self, pair: super::routing::Handoff) -> bool {
+        assert_eq!(pair.tenant.as_u128(), 1);
+        assert_eq!(pair.exit.as_u128(), 2);
+        let offered = self
+            .offers
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if pair.reserve.as_u128() == 4 {
+            return std::future::pending().await;
+        }
+        assert_eq!(pair.reserve.as_u128(), 3);
+        offered > 0
     }
 
     async fn monitor(&self, _: &impl Observer) {
@@ -54,6 +68,7 @@ impl Engine for Fixture {
 }
 
 struct Scenario {
+    offers: Arc<std::sync::atomic::AtomicUsize>,
     source: watch::Sender<Phase>,
     stop: CancellationToken,
     routes: watch::Receiver<Option<Published<(usize, Gate)>>>,
@@ -128,7 +143,9 @@ async fn scenario_with_grace(
         let (publish, routes) = watch::channel(None);
         let (retired, receive) = mpsc::channel(1);
         let starts = Cell::new(0);
+        let offers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let start = || {
+            let offers = offers.clone();
             starts.set(starts.get() + 1);
             let id = starts.get();
             let retired = retired.clone();
@@ -149,6 +166,7 @@ async fn scenario_with_grace(
                     }
                 }
                 Ok::<_, &'static str>(Fixture {
+                    offers,
                     id,
                     stopped: id == 1 && matches!(startup, Startup::StopFirst | Startup::Signal),
                     retired,
@@ -156,6 +174,7 @@ async fn scenario_with_grace(
             }
         };
         let mut steps = Scenario {
+            offers: offers.clone(),
             source: source.clone(),
             stop: lifecycle.stop.clone(),
             routes,
@@ -298,6 +317,7 @@ async fn closed_source_fails_closed_and_only_after_retirement() {
     let (retired, mut receive) = mpsc::channel::<(usize, Confirmation)>(1);
     let start = || {
         ready(Ok::<_, &'static str>(Fixture {
+            offers: Arc::default(),
             id: 1,
             stopped: false,
             retired: retired.clone(),
@@ -572,6 +592,56 @@ async fn routing_grace_is_cancelled_by_rollback_termination_and_signal() {
                 s.stop.cancel();
                 s.retirement(2).await.send(true).unwrap();
             }
+            s.stop.cancel();
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn early_handoff_requires_grace_and_keeps_the_original_deadline() {
+    use std::sync::atomic::Ordering::SeqCst;
+    use uuid::Uuid;
+    let [tenant, exit, reserve, blocked] = [1, 2, 3, 4].map(Uuid::from_u128);
+    let options = || {
+        ServeOptions::from(LIMITS)
+            .with_routing_grace(Duration::from_secs(2), |_, p| p == "/invoke")
+            .unwrap()
+    };
+    assert!(
+        ServeOptions::from(LIMITS)
+            .with_early_handoff(tenant, exit, reserve)
+            .is_err()
+    );
+    assert!(options().with_early_handoff(tenant, exit, exit).is_err());
+    assert!(
+        options()
+            .with_early_handoff(Uuid::nil(), exit, reserve)
+            .is_err()
+    );
+    for other in [reserve, blocked] {
+        let grace = options()
+            .with_early_handoff(tenant, exit, other)
+            .unwrap()
+            .grace;
+        scenario_with_grace(Phase::Active(0), Startup::Normal, grace, async |s| {
+            let gate = s.route(1).await;
+            assert_eq!(s.offers.load(SeqCst), 0);
+            let since = Instant::now();
+            s.set(Phase::Inactive);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert!(gate.admit(&Method::POST, "/invoke").await);
+            assert!(!gate.admit(&Method::GET, "/readyz").await);
+            assert!(!gate.admit(&Method::GET, "/v1/tunnel/control").await);
+            if other == blocked {
+                s.set(Phase::Active(1));
+            }
+            s.retirement(1).await.send(true).unwrap();
+            let expected = if other == blocked { 1 } else { 2 };
+            assert_eq!(s.offers.load(SeqCst), expected);
+            assert_eq!(since.elapsed(), Duration::from_secs(expected as u64));
+            assert!(!gate.admit(&Method::GET, "/invoke").await);
             s.stop.cancel();
         })
         .await

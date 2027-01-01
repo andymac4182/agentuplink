@@ -1387,6 +1387,7 @@ impl RelayActor {
                 done,
             } => self.begin_leaving(began, window, done),
             Command::LetSomeGo {
+                only,
                 most,
                 keep,
                 check,
@@ -1397,7 +1398,7 @@ impl RelayActor {
                 if !response.is_closed() {
                     let most = crate::even_out::release_count(self.sessions.len(), most, keep);
                     let valid = || !response.is_closed() && check();
-                    let gone = self.let_some_go(most, valid).await;
+                    let gone = self.release_idle(most, only.as_deref(), valid).await;
                     let _ = response.send((self.sessions.len(), gone));
                 }
             }

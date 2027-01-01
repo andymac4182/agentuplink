@@ -550,6 +550,15 @@ pub(super) async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
                 lease_expires_at: Utc::now() + ChronoDuration::seconds(30),
             })
             .await?;
+        // A live lease on an unreachable sibling cannot stand in for
+        // capacity in the withdrawing relay's own directory.
+        #[cfg(feature = "early-handoff")]
+        assert!(
+            !relay_a
+                .running
+                .handoff_idle_exit(tenant_id, device_id, sibling)
+                .await
+        );
         let before = origin_state.requests.load(Ordering::SeqCst);
         let (status, body) = timeout(
             Duration::from_secs(4),

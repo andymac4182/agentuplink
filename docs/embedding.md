@@ -469,12 +469,28 @@ During this grace period the previously active generation refuses readiness
 and new device connections. Matching requests still use normal authorization
 and request limits. The first observation of Inactive starts a single deadline
 bounded by the configured leave window (at most 30 seconds). Size this
-interval from observed routing propagation, including delayed changes. It
+interval from observed routing propagation, including delayed changes. By default it
 adds time before the first exit can move. The managed Inactive event marks
 the end of this interval when the generation stops accepting work.
 At expiry, the ordinary exit drain starts. A stop,
 termination, rollback or loss of control ends the allowance early. This
 cannot mask arbitrary routing delays. It never resubmits an operation.
+
+When two pools cannot reach one another, waiting the full interval before
+moving any exit can leave the replacement with no usable group members.
+For a redundant HTTP group, configure the same pair on every host with
+`options.with_early_handoff(tenant_id, first_device_id, reserve_device_id)?`
+after setting routing grace. Choose members that serve the same callers and
+service. The reserve must have a current route in the old pool. Its route
+is only a liveness check. Every request still needs independent authorization.
+
+Only the current owner of the first device can send it LET_GO. This uses
+the idle rebalancing path, including its minimum residence of one minute,
+ownership fence and rotation checks. A busy device stays connected. During
+grace the relay makes at most 20 checks, at least 250 ms apart. Success
+ends those checks while the other exits keep serving. The regular drain
+then covers everyone left. The early departure precedes the drain counters.
+An unavailable reserve or a failed check never forces a move.
 
 Retain the running relay and its listener while draining. Call
 `RunningRelay::drain_exits(window)` once with a positive window of at most
