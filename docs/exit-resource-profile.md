@@ -4427,6 +4427,29 @@ pid=$(python3 -Bc 'import json,sys; print(json.load(open(sys.argv[1]))["pid"])' 
 python3 -B docs/experiments/summarize-auth-scheduler.py "$capture" "$pid"
 ```
 
+#### Split exit reads on the 16 KiB workload
+
+The syscall table from the same 32-stream exit recording contains
+117,928 exit `recvfrom` calls during the four-second capture. On one
+socket, all 22,221 successful reads that requested and received 14,870
+bytes immediately followed a successful 1,536-byte read on that same
+thread and socket. Those reads total 16,406 bytes per pair, the wire
+length of a full 16 KiB TLS 1.3 application record with the observed
+overhead. The syscall trace records lengths and order. Each pair
+used two consecutive syscalls.
+The release comparison will measure the system-wide effect of giving
+only the exit's authenticated device data connection a larger
+steady-state read buffer, including its open-heap cost.
+
+```sh
+capture=/tmp/auth-scheduler/32x16384-exit
+xcrun xctrace export --input "$capture/profile.trace" \
+  --xpath "/trace-toc/run[@number='1']/data/table[@schema='syscall']" \
+  --output "$capture/syscall.xml"
+pid=$(python3 -Bc 'import json,sys; print(json.load(open(sys.argv[1]))["pid"])' "$capture/profile.json")
+python3 -B docs/experiments/summarize-auth-record-reads.py "$capture/syscall.xml" "$pid"
+```
+
 ### Checking the fivefold goal
 
 Before building or reserving a runner for the full comparison, verify
