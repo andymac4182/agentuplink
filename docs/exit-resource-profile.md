@@ -7103,3 +7103,35 @@ flags. The native heap calibration measures that same process before
 allocation, after allocation and after release. It reuses the
 standard all-zones parser through
 [the calibration driver](experiments/calibrate-native-heap.py).
+
+The [native heap calibration](evidence/mesh/combined-resource-experiment/native-calibration.json)
+reported 26,464 bytes before allocation, 2,123,616 while the fixture
+held its buffers, and 26,464 after release. The external tool measured
+the expected 2,097,152-byte change in both directions. The
+[heap-only authenticated driver](experiments/compare-native-live-heap.py)
+uses the same external parser and no additional server thread. Its
+first real relay and exit comparison remains pending. The allocator
+calibration does not supply a stack result.
+
+#### Swap the exit with both runtime profiles fixed
+
+The relay and MCP fixture were byte-identical across the
+[32-arm exit swap](evidence/mesh/combined-resource-experiment/fixed-profile-exit-counters.csv).
+Both runtime configurations used the combined experiment's settings.
+The exit varied between the combined `e414b846d` and the independent
+event limit build `81e9c805e`. The initial attempt stopped after a
+concurrent compiler started. The complete restart verified 786,432
+exchanges with zero warm-up rechecks.
+
+| Workload | Instructions/exchange | Switches/exchange | Exchanges/s | p99 ms |
+| --- | ---: | ---: | ---: | ---: |
+| 32 × 16 KiB | 647,936 → 646,001 | 0.8463 → 0.8089 | 16,262 → 16,206 | 1.998 → 2.103 |
+| 64 × 1 KiB | 179,419 → 179,363 | 1.1342 → 1.0529 | 24,954 → 25,984 | 2.415 → 2.625 |
+
+The event-only exit lowered bulk switches in all eight pairs and
+small-workload switches in five of eight. The medians fell 4.41%
+and 7.17%. Median p99 increased 5.24% and 8.69%. The exit swap
+varies the allocation patches in its linked dependencies together.
+It leaves the measured relay and event settings fixed.
+[Host and binary pins](evidence/mesh/combined-resource-experiment/fixed-profile-exit-host.txt)
+[Summary](evidence/mesh/combined-resource-experiment/fixed-profile-exit-summary.csv)

@@ -1,0 +1,9 @@
+streams,payload_bytes,metric,combined_exit,event_only_exit,event_only_lower_pairs
+32,16384,retired_instructions,647936.346344,646001.463165,6
+32,16384,switches,0.846252,0.808899,8
+32,16384,verified_per_second,16261.968775,16206.251358,3
+32,16384,p99_ms,1.998042,2.102771,2
+64,1024,retired_instructions,179418.560760,179362.534714,3
+64,1024,switches,1.134232,1.052948,5
+64,1024,verified_per_second,24953.519860,25983.939593,3
+64,1024,p99_ms,2.414938,2.624729,3

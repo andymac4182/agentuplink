@@ -1,0 +1,18 @@
+Fri Jan  1 22:27:58 UTC 2027
+e414b846d2320711eba717129641298bd8008292
+81e9c805ebb680f17cbd7fa3ad64ba91af6c8a19
+e3cd04aa7f9c5f79922e6a57fb5baef2ac7c91b2
+arm64
+27.0
+ 8:27  up 58 days, 17:19, 1 user, load averages: 10.38 12.52 9.98
+OpenSSL 3.6.4 25 Aug 2026 (Library: OpenSSL 3.6.4 25 Aug 2026)
+Redis server v=8.10.3 sha=00000000:1 malloc=libc bits=64 build=8322dd68b29d6d09
+/private/tmp/uplink-main-resource-next.kVTs0d3I/combined-resource-pass.WWYSoNjp/candidate-binaries.wjcNueDy/tunnel-exit-node: OK
+/private/tmp/uplink-main-resource-next.kVTs0d3I/combined-resource-pass.WWYSoNjp/candidate-binaries.wjcNueDy/tunnel-relay: OK
+/private/tmp/uplink-main-resource-next.kVTs0d3I/combined-resource-pass.WWYSoNjp/candidate-binaries.wjcNueDy/tunnel-mcp-fixture: OK
+/private/tmp/uplink-main-resource-next.kVTs0d3I/combined-resource-pass.WWYSoNjp/hybrid-exit.V5KpCiBr/binaries/tunnel-relay: OK
+/private/tmp/uplink-main-resource-next.kVTs0d3I/combined-resource-pass.WWYSoNjp/hybrid-exit.V5KpCiBr/binaries/tunnel-exit-node: OK
+/private/tmp/uplink-main-resource-next.kVTs0d3I/combined-resource-pass.WWYSoNjp/hybrid-exit.V5KpCiBr/binaries/tunnel-mcp-fixture: OK
+8c82df954309ad61ce970c4ea0f03713889d4506101e22291c88b975dc9dfd00  docs/experiments/compare-combined-resources.py
+{"instructions": 228013744, "mach_calls": 0, "switches": 2, "threads": 1, "unix_calls": 2}
+Fri Jan  1 22:30:07 UTC 2027
