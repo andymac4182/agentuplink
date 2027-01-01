@@ -86,8 +86,8 @@ landed revision identifies the staging change on main.
 
 ## Agent Uplink runtime consumers
 
-Locked default-feature dependency trees at `76865805e` show one version
-and source of each shared crate per entry point. The relay, exit node and both
+Locked default-feature dependency trees at `76865805e` and `764e7f25a`
+show one version and source of each shared crate per entry point. The relay, exit node and both
 Node bindings use workspace `meshmallow-cache` 0.1.1 and `meshmallow-http`
 0.2.0. The relay and its Node binding also use workspace `mesh-transport`
 0.2.0. The registry's `meshmallow-transport` is a release of that source
