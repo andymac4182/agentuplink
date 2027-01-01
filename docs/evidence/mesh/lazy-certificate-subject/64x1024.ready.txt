@@ -1,0 +1,74 @@
+relay allocated bytes 874272 ready, 1897776 open
+  ready bytes   calls   site
+       178720      43   aws_lc_0_48_0_OPENSSL_malloc
+        68672      60   tokio::sync::mpsc::chan::channel::
+        49152       1   sharded_slab::shard::Array>::new
+        49152       1   mio::event::events::Events>::with_capacity
+        47216      28   redis_transport::shared::Driver as core::future::future::Future>::poll
+        28672       1   tunnel_relay::main_task
+        20736       3   redis_transport::recycle::take_parcel
+        20672      46   tokio::sync::watch::channel::
+        20480       1   tungstenite::protocol::frame::FrameCodec>::read_frame::<tokio_tungstenite::compat::AllowStd<hyper_util::rt::tokio::TokioIo>>
+        19712      11   rustls::DeframerVecBuffer (client)
+        18656      24   tunnel_relay_engine::actor::handle::RelayHandle>::spawn_with_node_fence
+        18432       3   rustls_pki_types::CertificateDer>::into_owned
+        15616       2   rustls::client::handy::cache::ClientSessionMemoryCache>::new
+        14432      22   redis_transport::connect::Factory as tunnel_catalog::redis::connector::Opens>::open::{closure#0}
+        12288       2   rustls_pki_types::pem::read
+        12160      19   matchit::tree::Node>::add_child
+        11264      11   tokio::runtime::task::core::Cell<redis_transport::shared::Driver, alloc::sync::Arc>>::new
+        10576      39   (&str, u16) as std::net::socket_addr::ToSocketAddrs>::to_socket_addrs
+         9856      11   tokio::runtime::task::core::Cell<::run::{closure#0}, alloc::sync::Arc>>::new
+         8448      11   rustls::conn::ConnectionCore>::for_client
+         8192       1   redis_transport::request::Request>::push
+         8192      16   tokio::runtime::io::registration_set::RegistrationSet>::allocate
+         7664      30   dyld4::RuntimeState::notifyObjCInit(dyld4::Loader
+         7168       1   tokio::runtime::time::wheel::Wheel>::new
+         6400       2   axum::routing::path_router::PathRouter>::layer::
+         6144       1   tunnel_catalog::redis::scripts::DEVICE_CHALLENGE_SCRIPT::{closure#0} as core::ops::function::FnOnce>::call_once
+         6144      11   tunnel_relay_engine::actor::RelayActor>::finish_register_control::{closure#0}
+         5632      33   redis_transport::connect::Verified>::share
+         5136       2   nw::object::class_def::register_method_def(nw::object::class_def::method_def
+         5136       2   nw::object::class_def::setup(std::__1::deque<void
+         5120       1   tunnel_relay_engine::actor::fleet_rotation::InitialRotationPhaseAllocator as core::default::Default>::default
+         5120       1   tokio::runtime::task::core::Cell<tunnel_relay_engine::actor::serve::spawn_transport_listener<::start_with_node_fence::{closure#0}::{closure#10}>::{closure#0}, a
+         5120       1   tokio::runtime::task::core::Cell<tunnel_relay_engine::actor::serve::spawn_transport_listener<::start_with_node_fence::{closure#0}::{closure#11}>::{closure#0}, a
+         5120       4   axum::routing::path_router::PathRouter>::with_state::
+         4256      12   rustls::client::tls13::ExpectFinished as rustls::common_state::State>::handle
+exit allocated bytes 489600 ready, 843712 open
+  ready bytes   calls   site
+       157296      13   aws_lc_0_48_0_OPENSSL_malloc
+        49152       1   mio::event::events::Events>::with_capacity
+        28672       1   tunnel_exit_node::box_command::<tunnel_exit_node::supervisor::run::{closure#0}, tunnel_exit_node::connect_profile::{closure#0}::{closure#1}>
+        25328      12   tunnel_exit_node::config::RuntimeConfig as core::clone::Clone>::clone
+        24576       1   tunnel_exit_core::m2_runtime::handshake::launch_ready_session::
+        21440      36   tokio::sync::watch::channel::
+        16640       8   tokio::sync::mpsc::chan::channel::
+        16432       3   tunnel_exit_node::credentials::PinnedCredentials>::read
+        13440      82   dyld4::LibSystemHelpers::callInitializer(int,
+        12288       2   rustls_pki_types::CertificateDer>::into_owned
+        10240       2   tungstenite::buffer::ReadBuffer>::with_capacity
+         7664      30   dyld4::RuntimeState::notifyObjCInit(dyld4::Loader
+         7168       1   tokio::runtime::driver::Driver>::new
+         6144       1   rustls_pki_types::pem::read
+         5136       2   nw::object::class_def::setup(std::__1::deque<void
+         5136       2   nw::object::class_def::register_method_def(nw::object::class_def::method_def
+         5120       1   tunnel_exit_node::credentials::read_bounded
+         4096       1   tunnel_exit_core::m2_runtime::M2Actor>::handle_stream_forget_with_ack
+         3584       1   tokio::runtime::task::core::Cell<::serve::{closure#0}, alloc::sync::Arc>>::new
+         3584       2   rustls::DeframerVecBuffer (client)
+         3072       2   tunnel_exit_core::split_device_socket
+         2640      33   tokio::signal::registry::EventInfo as core::default::Default>::default
+         2560       1   tungstenite::protocol::frame::FrameCodec>::buffer_frame::<tokio_tungstenite::compat::AllowStd<tokio_tungstenite::stream::MaybeTlsStream>>
+         2464      17   cacheCanonicalSpecializedMetadata(swift::TargetTypeContextDescriptor
+         2112       2   rustls_pki_types::TrustAnchor>::to_owned
+         2048       1   tokio::runtime::task::core::Cell<tunnel_exit_core::m2_runtime::session_loop::spawn_carrier::{closure#1}, alloc::sync::Arc>>::new
+         2048       1   tunnel_exit_node::supervisor::SupervisorPublisher>::publish_session
+         2048       1   aws_lc_rs::ptr::ConstPointer>::marshal_raw_public_key
+         2048       2   tunnel_exit_core::m2_runtime::M2Actor>::handle_open
+         2016       4   tokio::runtime::builder::Builder>::build_current_thread_runtime_components
+         1920      24   tokio::sync::watch::big_notify::BigNotify>::notify_waiters
+         1888      23   swift::swift_slowAllocTyped(unsigned
+         1680      21   class_ro_t::duplicate()
+         1536       1   x509_parser::extensions::parser::parse_extension
+         1536       2   rustls::conn::ConnectionCore>::for_client

@@ -5296,8 +5296,19 @@ keeps the parsed subject name's DER and renders the same string when a
 caller asks for it. The focused regression checks that the text matches
 x509-parser and that two identities still compare equally when only one
 has rendered the name. Apply to `e60a78b6d`. All 18 locked identity
-library tests and focused strict Clippy passed. The ready allocation
-site and both matched workloads still need measurement.
+library tests and focused strict Clippy passed.
+
+Two [instrumented live fixtures](evidence/mesh/lazy-certificate-subject/verified-workloads.jsonl)
+verified 49,152 exchanges with one worker per server. The
+[binary hashes](evidence/mesh/lazy-certificate-subject/host.txt) pin the
+candidate relay at `8eb5d1dd0` plus the subject patch, and the published
+`2e0aef37d` exit and fixture. Neither ready nor open relay stacks showed
+any allocation under `OidRegistry::with_x509`. The ready snapshots are
+summarized for [32 × 16 KiB](evidence/mesh/lazy-certificate-subject/32x16384.ready.txt)
+and [64 × 1 KiB](evidence/mesh/lazy-certificate-subject/64x1024.ready.txt).
+This was a candidate-only allocation attribution run. The uninstrumented
+heap difference, instruction count, switches and timing still need a
+matched comparison.
 
 ### Short TLS write vectors
 

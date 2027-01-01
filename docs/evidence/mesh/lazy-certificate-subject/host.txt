@@ -1,0 +1,10 @@
+Relay source 8eb5d1dd0a1619eac7dccccb8e438f41c1f21998 plus docs/experiments/lazy-certificate-subject.patch
+Shared exit and fixture source 2e0aef37d
+Arm64 physical Mac
+ProductName:		macOS
+ProductVersion:		27.0
+BuildVersion:		26A428
+86e449cf0cdb9ab0f261ebf2ac71985c02c94bfe0b155bbca150364493e61787  docs/experiments/lazy-certificate-subject.patch
+9ed68528a188c67f1ed0ef6a0d8497b2ffb8e3633e9b817f3927c1524f332098  /private/tmp/uplink-main-re  tunnel-exit-node
+fd4c3ee2704121ccb900972907389f2bf13e5680bec2f71733308e5a6421d81e  /private/tmp/uplink-main-re  tunnel-mcp-fixture
+0cec539aac0ec9bd3f6d486f3b456607af752288ddd6a9976256d688c39fc684  /private/tmp/uplink-main-re  tunnel-relay
