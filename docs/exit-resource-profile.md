@@ -5407,8 +5407,8 @@ The [relay patch](experiments/local-upgrade-spawn-handoff.patch) moves
 the upgraded local WebSocket, registration, cleanup guard, and admission
 permits into a stream task. The Axum upgrade callback can return once it
 hands off the socket. The stream task still claims admission, uses the
-original authorization expiry and owns terminal cleanup. The forwarded
-upgrade path is unchanged in the patch. Formatting and all 19 focused
+original authorization expiry and owns terminal cleanup. Formatting
+and all 19 focused
 task-closure tests passed, including closure and expiry with a parked
 consumer write.
 
