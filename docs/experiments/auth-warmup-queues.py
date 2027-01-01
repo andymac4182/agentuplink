@@ -61,10 +61,9 @@ def run_warmup(profile, binaries, with_status):
     normal_settled = profile.settled
     observations = []
 
-    def observe(stack, streams):
+    def observe(stack, streams, **settling_options):
         if not streams:
-            normal_settled(stack, streams)
-            return
+            return normal_settled(stack, streams, **settling_options)
         started = time.monotonic()
         deadline = started + 2.0
         while True:

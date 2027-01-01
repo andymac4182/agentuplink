@@ -2990,6 +2990,50 @@ PYTHONPATH="$PWD/scripts" python3 -B "$fixture_source/compare.py" \
   "$fixture_dir/cert.pem" "$fixture_dir/key.pem"
 ```
 
+#### Native CryptoKit AES-GCM API cost
+
+The [Swift fixtures](experiments/cryptokit-record-cost) call the
+public CryptoKit AES-256-GCM APIs with disposable keys. Each
+verified iteration seals and opens the payload three times,
+authenticates additional data, and checks every recovered byte.
+The allocated arm uses the `SealedBox` API. The in-place arm
+uses the scoped-span API available on macOS 27 and reuses the
+same payload storage. Both native arms check recovered bytes
+using the platform memory comparison. The AWS-LC arm uses the
+existing borrowed-plaintext fixture with verified TLS 1.3.
+[Apple CryptoKit AES.GCM](https://developer.apple.com/documentation/cryptokit/aes/gcm)
+
+The first in-place screen used Swift Array equality, which made
+full-byte verification expensive for large payloads. The
+[repeated screen](cryptokit-record-cost-samples.csv) uses the
+same byte comparison in both native arms. All 24 samples verified
+12,288 iterations on the [physical arm64 Mac](cryptokit-record-cost-host.txt).
+The table reports median retired instructions per iteration.
+The native arms use the AES-GCM API directly. The AWS-LC arm
+also includes TLS record processing.
+
+| Payload | AWS-LC TLS | CryptoKit allocated | CryptoKit in-place |
+| --- | ---: | ---: | ---: |
+| 1 KiB | 32,877.2 | 94,415.2 | 36,986.5 |
+| 16 KiB | 327,045.4 | 427,851.5 | 352,711.8 |
+
+Both native APIs used more instructions at both sizes. The
+result leaves AWS-LC in the production TLS path.
+
+Build the two Swift fixtures and give the driver the pinned
+`record_cost_receive_modes` binary from the borrowed plaintext
+experiment. The driver alternates workload and implementation
+order and uses the same libproc counter reads for all binaries.
+
+```sh
+out="$(mktemp -d)"
+probe=docs/experiments/cryptokit-record-cost
+xcrun swiftc -O -target arm64-apple-macosx27.0 "$probe/allocated.swift" -o "$out/native"
+xcrun swiftc -O -target arm64-apple-macosx27.0 "$probe/in-place.swift" -o "$out/in-place"
+mbx reserve --cpus 2 -- python3 -IB "$probe/compare.py" \
+  "$PWD" "$out/native" PINNED_RECORD_COST_RECEIVE_MODES --in-place "$out/in-place"
+```
+
 #### Record packing and instruction cost
 
 The [packed record screen](tls-packed-record-samples.csv) uses the
@@ -5157,7 +5201,10 @@ If only the queue is nonzero, it logs the first queue size and allows
 one recheck after 50 ms. A topology or replay mismatch fails
 immediately. The recheck must meet the same zero-byte condition
 before timing and counters start. Post-run checks are strict and
-take no retry. The workload, exchange count and fivefold thresholds
+take no retry. The warm-up diagnostic accepts the same optional
+recheck argument. Its follow-up on the published binaries verified
+all 256 warm-up exchanges and observed zero queue and replay
+bytes. The workload, exchange count and fivefold thresholds
 are unchanged.
 
 ```sh

@@ -1,0 +1,13 @@
+Fri Jan  1 07:52:04 UTC 2027
+arm64
+27.0
+Apple Swift version 6.4.4 (swiftlang-6.4.4.3.6 clang-2100.5.3.3)
+Target: arm64-apple-macosx27.0.0
+17:52  up 58 days,  2:44, 1 user, load averages: 1.89 2.90 2.93
+Fri Jan  1 07:52:05 UTC 2027
+17:52  up 58 days,  2:44, 1 user, load averages: 1.89 2.90 2.93
+CryptoKit executable SHA-256
+ade5975b0e909b57cc6cc9b90aca7df51c40325ab5a27bf6c97c6231a485a188 check-memcmp
+190cca219ec09bdfea10be5442b661b4b65d46bb9063819dd7476ca871e058e6 in-place-memcmp
+Borrowed-plaintext AWS-LC TLS executable SHA-256
+420e6e41aea3db3601f9c0f4f47f7e0b4ce734a895dd49165ab072e9731ff0b9 record_cost_receive_modes
