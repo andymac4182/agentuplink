@@ -1,0 +1,520 @@
+diff --git a/crates/tunnel-transport/examples/mesh_bench/carrier.rs b/crates/tunnel-transport/examples/mesh_bench/carrier.rs
+index cb98b2be2..31ee0661b 100644
+--- a/crates/tunnel-transport/examples/mesh_bench/carrier.rs
++++ b/crates/tunnel-transport/examples/mesh_bench/carrier.rs
+@@ -29,2 +29,2 @@ use tunnel_transport::{
+-    PeerConnectionHandle, PeerDestination, PeerServer, PeerServerRecv, PeerServerSend,
+-    PeerServerStream, PeerTcpListener, PeerTransportError, PeerTransportLimits,
++    PeerConnectionHandle, PeerDestination, PeerOpenProgress, PeerServer, PeerServerRecv,
++    PeerServerSend, PeerServerStream, PeerTcpListener, PeerTransportError, PeerTransportLimits,
+@@ -939,0 +940 @@ impl Client {
++        progress: Option<&PeerOpenProgress>,
+@@ -953,4 +954,9 @@ impl Client {
+-        let stream = if settings.isolation {
+-            connection.open_with_class(request, class).await?
+-        } else {
+-            connection.open(request).await?
++        let stream = match (settings.isolation, progress) {
++            (true, Some(progress)) => {
++                connection
++                    .open_with_class_progress(request, class, progress)
++                    .await?
++            }
++            (false, Some(progress)) => connection.open_with_progress(request, progress).await?,
++            (true, None) => connection.open_with_class(request, class).await?,
++            (false, None) => connection.open(request).await?,
+diff --git a/crates/tunnel-transport/examples/mesh_bench/load.rs b/crates/tunnel-transport/examples/mesh_bench/load.rs
+index 84f47dff4..b9e0820ed 100644
+--- a/crates/tunnel-transport/examples/mesh_bench/load.rs
++++ b/crates/tunnel-transport/examples/mesh_bench/load.rs
+@@ -289,0 +290 @@ struct PostOpenTotals {
++    confirmed_stream_returns: u64,
+@@ -293,0 +295,9 @@ struct PostOpenTotals {
++    worker_idle_total_ns: u128,
++    pre_reservation_total_ns: u128,
++    reservation_wait_total_ns: u128,
++    grant_to_dispatch_total_ns: u128,
++    dispatch_to_stream_return_total_ns: u128,
++    local_lease_lower_bound_total_ns: u128,
++    local_lease_upper_bound_total_ns: u128,
++    stream_return_to_drop_total_ns: u128,
++    exchange_drop_total_ns: u128,
+@@ -304 +314 @@ impl PostOpenTotals {
+-    fn record(&mut self, sample: PostOpenSample) {
++    fn record(&mut self, sample: PostOpenSample, window: Window) {
+@@ -314,0 +325,60 @@ impl PostOpenTotals {
++        if let Some(occupancy) = sample.occupancy {
++            self.confirmed_stream_returns = self.confirmed_stream_returns.saturating_add(1);
++            self.pre_reservation_total_ns =
++                self.pre_reservation_total_ns.saturating_add(clipped_ns(
++                    occupancy.submitted_at,
++                    occupancy.timestamps.reservation_started_at,
++                    window,
++                ));
++            self.reservation_wait_total_ns =
++                self.reservation_wait_total_ns.saturating_add(clipped_ns(
++                    occupancy.timestamps.reservation_started_at,
++                    occupancy.timestamps.grant_completed_at,
++                    window,
++                ));
++            self.grant_to_dispatch_total_ns =
++                self.grant_to_dispatch_total_ns.saturating_add(clipped_ns(
++                    occupancy.timestamps.grant_completed_at,
++                    occupancy.timestamps.dispatch_started_at,
++                    window,
++                ));
++            self.dispatch_to_stream_return_total_ns = self
++                .dispatch_to_stream_return_total_ns
++                .saturating_add(clipped_ns(
++                    occupancy.timestamps.dispatch_started_at,
++                    occupancy.timestamps.stream_returned_at,
++                    window,
++                ));
++            self.local_lease_lower_bound_total_ns = self
++                .local_lease_lower_bound_total_ns
++                .saturating_add(clipped_ns(
++                    occupancy.timestamps.grant_completed_at,
++                    occupancy.exchange_drop_before,
++                    window,
++                ));
++            self.local_lease_upper_bound_total_ns = self
++                .local_lease_upper_bound_total_ns
++                .saturating_add(clipped_ns(
++                    occupancy.timestamps.grant_completed_at,
++                    occupancy.exchange_drop_after,
++                    window,
++                ));
++            self.stream_return_to_drop_total_ns = self
++                .stream_return_to_drop_total_ns
++                .saturating_add(clipped_ns(
++                    occupancy.timestamps.stream_returned_at,
++                    occupancy.exchange_drop_before,
++                    window,
++                ));
++            self.exchange_drop_total_ns = self.exchange_drop_total_ns.saturating_add(clipped_ns(
++                occupancy.exchange_drop_before,
++                occupancy.exchange_drop_after,
++                window,
++            ));
++        }
++    }
++
++    fn record_worker_idle(&mut self, start: Instant, end: Instant, window: Window) {
++        self.worker_idle_total_ns = self
++            .worker_idle_total_ns
++            .saturating_add(clipped_ns(start, end, window));
+@@ -321,0 +392,3 @@ impl PostOpenTotals {
++        self.confirmed_stream_returns = self
++            .confirmed_stream_returns
++            .saturating_add(other.confirmed_stream_returns);
+@@ -330,0 +404,27 @@ impl PostOpenTotals {
++        self.worker_idle_total_ns = self
++            .worker_idle_total_ns
++            .saturating_add(other.worker_idle_total_ns);
++        self.pre_reservation_total_ns = self
++            .pre_reservation_total_ns
++            .saturating_add(other.pre_reservation_total_ns);
++        self.reservation_wait_total_ns = self
++            .reservation_wait_total_ns
++            .saturating_add(other.reservation_wait_total_ns);
++        self.grant_to_dispatch_total_ns = self
++            .grant_to_dispatch_total_ns
++            .saturating_add(other.grant_to_dispatch_total_ns);
++        self.dispatch_to_stream_return_total_ns = self
++            .dispatch_to_stream_return_total_ns
++            .saturating_add(other.dispatch_to_stream_return_total_ns);
++        self.local_lease_lower_bound_total_ns = self
++            .local_lease_lower_bound_total_ns
++            .saturating_add(other.local_lease_lower_bound_total_ns);
++        self.local_lease_upper_bound_total_ns = self
++            .local_lease_upper_bound_total_ns
++            .saturating_add(other.local_lease_upper_bound_total_ns);
++        self.stream_return_to_drop_total_ns = self
++            .stream_return_to_drop_total_ns
++            .saturating_add(other.stream_return_to_drop_total_ns);
++        self.exchange_drop_total_ns = self
++            .exchange_drop_total_ns
++            .saturating_add(other.exchange_drop_total_ns);
+@@ -338,0 +439,19 @@ struct PostOpenSample {
++    occupancy: Option<OpenOccupancySample>,
++}
++
++#[derive(Clone, Copy)]
++struct OpenOccupancySample {
++    submitted_at: Instant,
++    timestamps: tunnel_transport::PeerOpenTimestamps,
++    exchange_drop_before: Instant,
++    exchange_drop_after: Instant,
++}
++
++fn clipped_ns(start: Instant, end: Instant, window: Window) -> u128 {
++    let start = start.max(window.start);
++    let end = end.min(window.end);
++    if end > start {
++        (end - start).as_nanos()
++    } else {
++        0
++    }
+@@ -481,0 +601,20 @@ impl Outcome {
++            let _ = write!(
++                text,
++                ",\"open_occupancy\":{{\"successful_started_in_window\":{},\
++                 \"confirmed_stream_returns\":{},\"worker_idle_total_ns\":{},\
++                 \"pre_reservation_total_ns\":{},\"reservation_wait_total_ns\":{},\
++                 \"grant_to_dispatch_total_ns\":{},\"dispatch_to_stream_return_total_ns\":{},\
++                 \"local_lease_lower_bound_total_ns\":{},\"local_lease_upper_bound_total_ns\":{},\
++                 \"stream_return_to_drop_total_ns\":{},\"exchange_drop_total_ns\":{}}}",
++                phases.successful_started_in_window,
++                phases.confirmed_stream_returns,
++                phases.worker_idle_total_ns,
++                phases.pre_reservation_total_ns,
++                phases.reservation_wait_total_ns,
++                phases.grant_to_dispatch_total_ns,
++                phases.dispatch_to_stream_return_total_ns,
++                phases.local_lease_lower_bound_total_ns,
++                phases.local_lease_upper_bound_total_ns,
++                phases.stream_return_to_drop_total_ns,
++                phases.exchange_drop_total_ns,
++            );
+@@ -864 +1003 @@ async fn exchange_body<const VERIFY_PAYLOAD: bool>(
+-    opened_at: Option<Instant>,
++    diagnostic: Option<PostOpenDiagnostic>,
+@@ -866 +1005 @@ async fn exchange_body<const VERIFY_PAYLOAD: bool>(
+-    let mut sample = opened_at.map(|_| PostOpenSample::default());
++    let mut sample = diagnostic.map(|_| PostOpenSample::default());
+@@ -881,2 +1020,2 @@ async fn exchange_body<const VERIFY_PAYLOAD: bool>(
+-    if let (Some(opened_at), Some(sample)) = (opened_at, sample.as_mut()) {
+-        sample.head_upload_finish_ns = opened_at.elapsed().as_nanos();
++    if let (Some(diagnostic), Some(sample)) = (diagnostic, sample.as_mut()) {
++        sample.head_upload_finish_ns = diagnostic.opened_at.elapsed().as_nanos();
+@@ -885 +1024 @@ async fn exchange_body<const VERIFY_PAYLOAD: bool>(
+-        let pause_started = opened_at.map(|_| Instant::now());
++        let pause_started = diagnostic.map(|_| Instant::now());
+@@ -891 +1030 @@ async fn exchange_body<const VERIFY_PAYLOAD: bool>(
+-    let drain_started = opened_at.map(|_| Instant::now());
++    let drain_started = diagnostic.map(|_| Instant::now());
+@@ -902,0 +1042,15 @@ async fn exchange_body<const VERIFY_PAYLOAD: bool>(
++    if let Some(diagnostic) = diagnostic {
++        let drop_before = Instant::now();
++        drop(exchange);
++        let drop_after = Instant::now();
++        if let (Some(timestamps), Some(sample)) = (diagnostic.open_timestamps, sample.as_mut()) {
++            sample.occupancy = Some(OpenOccupancySample {
++                submitted_at: diagnostic.submitted_at,
++                timestamps,
++                exchange_drop_before: drop_before,
++                exchange_drop_after: drop_after,
++            });
++        }
++    } else {
++        drop(exchange);
++    }
+@@ -905,0 +1060,7 @@ async fn exchange_body<const VERIFY_PAYLOAD: bool>(
++#[derive(Clone, Copy)]
++struct PostOpenDiagnostic {
++    opened_at: Instant,
++    submitted_at: Instant,
++    open_timestamps: Option<tunnel_transport::PeerOpenTimestamps>,
++}
++
+diff --git a/crates/tunnel-transport/examples/mesh_bench/load/measured.rs b/crates/tunnel-transport/examples/mesh_bench/load/measured.rs
+index e970e2217..a433dd1a6 100644
+--- a/crates/tunnel-transport/examples/mesh_bench/load/measured.rs
++++ b/crates/tunnel-transport/examples/mesh_bench/load/measured.rs
+@@ -13,0 +14 @@ use tokio::{
++use tunnel_transport::PeerOpenProgress;
+@@ -16,2 +17,2 @@ use super::{
+-    Bodies, CallRecorder, Client, Error, MAX_MEASURED_CALL_TIMEOUT, Outcome, PostOpenSample,
+-    ReplyMismatch, Window, admitted, exchange_body, number,
++    Bodies, CallRecorder, Client, Error, MAX_MEASURED_CALL_TIMEOUT, Outcome, PostOpenDiagnostic,
++    PostOpenSample, ReplyMismatch, Window, admitted, exchange_body, number,
+@@ -84 +85,10 @@ impl Measured {
+-    async fn perform(&self, client: &Client, bodies: &Bodies, submitted: Instant) -> Attempt {
++    async fn perform(
++        &self,
++        client: &Client,
++        bodies: &Bodies,
++        submitted: Instant,
++        open_progress: Option<&PeerOpenProgress>,
++    ) -> Attempt {
++        if let Some(progress) = open_progress {
++            progress.reset_timestamps();
++        }
+@@ -112,2 +122,5 @@ impl Measured {
+-            let (exchange, opened_at) = if self.peer_classified {
+-                let opened = client.open_classified(&self.path, self.class).await;
++            let (exchange, diagnostic) = if self.peer_classified {
++                let opened = client
++                    .open_classified(&self.path, self.class, open_progress)
++                    .await;
++                let open_timestamps = open_progress.and_then(PeerOpenProgress::take_timestamps);
+@@ -116 +129,7 @@ impl Measured {
+-                (opened?, opened_at)
++                let exchange = opened?;
++                let diagnostic = opened_at.map(|opened_at| PostOpenDiagnostic {
++                    opened_at,
++                    submitted_at: submitted,
++                    open_timestamps,
++                });
++                (exchange, diagnostic)
+@@ -127 +146 @@ impl Measured {
+-                opened_at,
++                diagnostic,
+@@ -172,0 +192,4 @@ impl Measured {
++        let open_progress = self
++            .post_open_diagnostic
++            .then(PeerOpenProgress::with_timestamps);
++        let mut worker_free_at = window.start;
+@@ -174,0 +198,3 @@ impl Measured {
++            if let Some(totals) = &mut outcome.post_open {
++                totals.record_worker_idle(worker_free_at, submitted_at, window);
++            }
+@@ -179,0 +206,3 @@ impl Measured {
++                    if let Some(totals) = &mut outcome.post_open {
++                        totals.record_worker_idle(submitted_at, window.end, window);
++                    }
+@@ -186 +215,3 @@ impl Measured {
+-            let attempt = self.perform(client, bodies, submitted_at).await;
++            let attempt = self
++                .perform(client, bodies, submitted_at, open_progress.as_ref())
++                .await;
+@@ -187,0 +219,4 @@ impl Measured {
++            worker_free_at = attempt
++                .post_open
++                .and_then(|sample| sample.occupancy)
++                .map_or(completed_at, |sample| sample.exchange_drop_after);
+@@ -194 +229 @@ impl Measured {
+-                        totals.record(sample);
++                        totals.record(sample, window);
+diff --git a/crates/tunnel-transport/src/lib.rs b/crates/tunnel-transport/src/lib.rs
+index 47baec779..d4db183b4 100644
+--- a/crates/tunnel-transport/src/lib.rs
++++ b/crates/tunnel-transport/src/lib.rs
+@@ -41,7 +41,7 @@ pub use peer::{
+-    PeerConnectionHandle, PeerDestination, PeerHandlerFuture, PeerOpenProgress, PeerPinSnapshot,
+-    PeerPolicyRejected, PeerPoolConnectionStats, PeerPoolStats, PeerRequestHandler,
+-    PeerRequestPolicy, PeerServer, PeerServerConnectionStats, PeerServerDiagnostics,
+-    PeerServerRecv, PeerServerSend, PeerServerStats, PeerServerStream, PeerTcpListener,
+-    PeerTransportError, PeerTransportLimits, PeerTransportOpenStage, PeerTunnelConnectFuture,
+-    PeerTunnelConnector, PeerTunnelIo, PeerTunnelRoute, PeerTunnelStream, SharedPeerPins,
+-    UnknownPeerCarrier, connect_wss_peer_tunnel,
++    PeerConnectionHandle, PeerDestination, PeerHandlerFuture, PeerOpenProgress, PeerOpenTimestamps,
++    PeerPinSnapshot, PeerPolicyRejected, PeerPoolConnectionStats, PeerPoolStats,
++    PeerRequestHandler, PeerRequestPolicy, PeerServer, PeerServerConnectionStats,
++    PeerServerDiagnostics, PeerServerRecv, PeerServerSend, PeerServerStats, PeerServerStream,
++    PeerTcpListener, PeerTransportError, PeerTransportLimits, PeerTransportOpenStage,
++    PeerTunnelConnectFuture, PeerTunnelConnector, PeerTunnelIo, PeerTunnelRoute, PeerTunnelStream,
++    SharedPeerPins, UnknownPeerCarrier, connect_wss_peer_tunnel,
+diff --git a/crates/tunnel-transport/src/peer.rs b/crates/tunnel-transport/src/peer.rs
+index 2d0eaa673..94e7d2439 100644
+--- a/crates/tunnel-transport/src/peer.rs
++++ b/crates/tunnel-transport/src/peer.rs
+@@ -39,3 +39,3 @@ pub use config::{
+-    PeerOpenProgress, PeerPinSnapshot, PeerPolicyRejected, PeerPoolConnectionStats, PeerPoolStats,
+-    PeerRequestHandler, PeerRequestPolicy, PeerTransportError, PeerTransportLimits,
+-    PeerTransportOpenStage, SharedPeerPins,
++    PeerOpenProgress, PeerOpenTimestamps, PeerPinSnapshot, PeerPolicyRejected,
++    PeerPoolConnectionStats, PeerPoolStats, PeerRequestHandler, PeerRequestPolicy,
++    PeerTransportError, PeerTransportLimits, PeerTransportOpenStage, SharedPeerPins,
+diff --git a/crates/tunnel-transport/src/peer/config.rs b/crates/tunnel-transport/src/peer/config.rs
+index fca0041a8..a49388774 100644
+--- a/crates/tunnel-transport/src/peer/config.rs
++++ b/crates/tunnel-transport/src/peer/config.rs
+@@ -10 +10 @@ use std::{
+-        atomic::{AtomicU8, AtomicUsize, Ordering},
++        atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering},
+@@ -712,0 +713,29 @@ pub struct PeerOpenProgress {
++    timestamps: Option<Arc<PeerOpenTimestampState>>,
++}
++
++const OPEN_TIMESTAMP_UNSET: u64 = u64::MAX;
++
++#[derive(Debug)]
++struct PeerOpenTimestampState {
++    origin: Instant,
++    reserve_started: AtomicU64,
++    grant_completed: AtomicU64,
++    dispatch_started: AtomicU64,
++    stream_returned: AtomicU64,
++}
++
++/// Timestamp boundaries for one successful request-stream open.
++///
++/// These are local observations for bounded diagnostics. The returned stream
++/// is confirmed open at `stream_returned_at`; earlier reservation timestamps
++/// do not claim when the wire stream was created or later released.
++#[derive(Clone, Copy, Debug)]
++pub struct PeerOpenTimestamps {
++    /// The open entered class or shared stream reservation.
++    pub reservation_started_at: Instant,
++    /// Local and shared stream permits were all held.
++    pub grant_completed_at: Instant,
++    /// The transport began sender dispatch.
++    pub dispatch_started_at: Instant,
++    /// The opened stream was ready to return to its caller.
++    pub stream_returned_at: Instant,
+@@ -722,0 +752,104 @@ impl PeerOpenProgress {
++            timestamps: None,
++        }
++    }
++
++    /// Create a reusable progress observer that also records open timestamps.
++    ///
++    /// Keep one observer per worker and call [`Self::reset_timestamps`] and
++    /// [`Self::take_timestamps`] around each open. Recording uses only fixed
++    /// atomics after construction.
++    #[must_use]
++    pub fn with_timestamps() -> Self {
++        Self {
++            stage: Arc::new(AtomicU8::new(
++                PeerTransportOpenStage::StreamPermitCheckout as u8,
++            )),
++            timestamps: Some(Arc::new(PeerOpenTimestampState {
++                origin: Instant::now(),
++                reserve_started: AtomicU64::new(OPEN_TIMESTAMP_UNSET),
++                grant_completed: AtomicU64::new(OPEN_TIMESTAMP_UNSET),
++                dispatch_started: AtomicU64::new(OPEN_TIMESTAMP_UNSET),
++                stream_returned: AtomicU64::new(OPEN_TIMESTAMP_UNSET),
++            })),
++        }
++    }
++
++    /// Clear timestamps before reusing this observer for one open attempt.
++    pub fn reset_timestamps(&self) {
++        if let Some(timestamps) = &self.timestamps {
++            timestamps
++                .reserve_started
++                .store(OPEN_TIMESTAMP_UNSET, Ordering::Release);
++            timestamps
++                .grant_completed
++                .store(OPEN_TIMESTAMP_UNSET, Ordering::Release);
++            timestamps
++                .dispatch_started
++                .store(OPEN_TIMESTAMP_UNSET, Ordering::Release);
++            timestamps
++                .stream_returned
++                .store(OPEN_TIMESTAMP_UNSET, Ordering::Release);
++        }
++    }
++
++    /// Take the four timestamps from the most recent successful open.
++    #[must_use]
++    pub fn take_timestamps(&self) -> Option<PeerOpenTimestamps> {
++        let timestamps = self.timestamps.as_ref()?;
++        let reserve_started = timestamps
++            .reserve_started
++            .swap(OPEN_TIMESTAMP_UNSET, Ordering::AcqRel);
++        let grant_completed = timestamps
++            .grant_completed
++            .swap(OPEN_TIMESTAMP_UNSET, Ordering::AcqRel);
++        let dispatch_started = timestamps
++            .dispatch_started
++            .swap(OPEN_TIMESTAMP_UNSET, Ordering::AcqRel);
++        let stream_returned = timestamps
++            .stream_returned
++            .swap(OPEN_TIMESTAMP_UNSET, Ordering::AcqRel);
++        if [
++            reserve_started,
++            grant_completed,
++            dispatch_started,
++            stream_returned,
++        ]
++        .contains(&OPEN_TIMESTAMP_UNSET)
++        {
++            return None;
++        }
++        Some(PeerOpenTimestamps {
++            reservation_started_at: timestamps.instant(reserve_started),
++            grant_completed_at: timestamps.instant(grant_completed),
++            dispatch_started_at: timestamps.instant(dispatch_started),
++            stream_returned_at: timestamps.instant(stream_returned),
++        })
++    }
++
++    fn record_timestamp(&self, slot: &AtomicU64) {
++        if let Some(timestamps) = &self.timestamps {
++            slot.store(timestamps.now_offset(), Ordering::Release);
++        }
++    }
++
++    pub(super) fn record_reservation_started(&self) {
++        if let Some(timestamps) = &self.timestamps {
++            self.record_timestamp(&timestamps.reserve_started);
++        }
++    }
++
++    pub(super) fn record_grant_completed(&self) {
++        if let Some(timestamps) = &self.timestamps {
++            self.record_timestamp(&timestamps.grant_completed);
++        }
++    }
++
++    pub(super) fn record_dispatch_started(&self) {
++        if let Some(timestamps) = &self.timestamps {
++            self.record_timestamp(&timestamps.dispatch_started);
++        }
++    }
++
++    pub(super) fn record_stream_returned(&self) {
++        if let Some(timestamps) = &self.timestamps {
++            self.record_timestamp(&timestamps.stream_returned);
+@@ -741,0 +875,15 @@ impl PeerOpenProgress {
++impl PeerOpenTimestampState {
++    fn now_offset(&self) -> u64 {
++        u64::try_from(
++            Instant::now()
++                .saturating_duration_since(self.origin)
++                .as_nanos(),
++        )
++        .unwrap_or(u64::MAX - 1)
++    }
++
++    fn instant(&self, offset: u64) -> Instant {
++        self.origin + Duration::from_nanos(offset)
++    }
++}
++
+diff --git a/crates/tunnel-transport/src/peer/connection.rs b/crates/tunnel-transport/src/peer/connection.rs
+index c7c73fa5d..d63c6f026 100644
+--- a/crates/tunnel-transport/src/peer/connection.rs
++++ b/crates/tunnel-transport/src/peer/connection.rs
+@@ -1057,0 +1058 @@ impl ClientConnection {
++            progress.record_reservation_started();
+@@ -1088,0 +1090,3 @@ impl ClientConnection {
++        if let Some(progress) = progress {
++            progress.record_grant_completed();
++        }
+@@ -1097,0 +1102 @@ impl ClientConnection {
++            progress.record_dispatch_started();
+@@ -1119,0 +1125 @@ impl ClientConnection {
++        let stream = PeerClientStream::new(send, recv, budgets, self.clone(), class_permit);
+@@ -1121,0 +1128 @@ impl ClientConnection {
++            progress.record_stream_returned();
+@@ -1123,7 +1130 @@ impl ClientConnection {
+-        Ok(Some(PeerClientStream::new(
+-            send,
+-            recv,
+-            budgets,
+-            self.clone(),
+-            class_permit,
+-        )))
++        Ok(Some(stream))
+@@ -1411,0 +1413,18 @@ impl PeerConnectionHandle {
++    /// Open one classified request while recording optional progress timestamps.
++    pub async fn open_with_class_progress(
++        &self,
++        request: Request<()>,
++        class: WorkClass,
++        progress: &PeerOpenProgress,
++    ) -> Result<PeerClientStream, PeerTransportError> {
++        self.inner
++            .open_with_class_if_current(
++                request,
++                class,
++                Instant::now() + self.inner.limits.stream_timeout,
++                Some(progress),
++            )
++            .await?
++            .ok_or(PeerTransportError::GoAway)
++    }
++

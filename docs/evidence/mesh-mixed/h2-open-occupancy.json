@@ -1,0 +1,972 @@
+{
+  "base_revision": "e92df449e46123d8154088d2702959d95a11220d",
+  "binary_sha256": "fc63c9b2f7abf9e2ac45f66318f5535348091dfac0e0d76f514347b2cee1af72",
+  "configuration": {
+    "bulk_prefetch": false,
+    "connection_count": 1,
+    "duration_seconds": 4,
+    "isolated_bulk_slots": 7,
+    "isolated_rpc_slots": 1,
+    "offered_bulk_workers": 8,
+    "payload_bytes": 32768,
+    "runtime_workers_per_process": 2
+  },
+  "ended_at": "2027-01-01T18:22:15Z",
+  "excluded_attempt": {
+    "completed_windows": 18,
+    "terminal_reason": "server startup EADDRINUSE before client launch"
+  },
+  "exit_status": 0,
+  "frozen_policy_sha256": "77c66769c99bb97a83f8ccce9646ea39f0835c025c18251b4176d856aa4fc1e0",
+  "loopback_runner": {
+    "revision": "4affc756dcc0972c9580b18ffded3b88fce1f24b",
+    "sha256": {
+      "mesh-bench.py": "cbca31963db114e037e09550bc14dd68894239abe3853ee3006b8588cb469c71",
+      "mesh-loopback.py": "75774ee782397fe3fae7ee87927c62ad4880e710479decfc43c78b122daa3fff"
+    }
+  },
+  "patch_sha256": "14bcd2f76bdae1a033824e5ae228691be72f9608399f4e4d43319d8cb09b5f8b",
+  "results": [
+    {
+      "floor": 0.95,
+      "full_occupancy_fixed_hold_time_estimate": 0.9423635696329218,
+      "profile": "bulk-up",
+      "rates": {
+        "diagnostic": {
+          "isolated": 604553216.0,
+          "shared": 654245888.0
+        },
+        "uninstrumented": {
+          "isolated": 607600640.0,
+          "shared": 644284416.0
+        }
+      },
+      "ratios": {
+        "diagnostic": 0.9240458779925874,
+        "uninstrumented": 0.9430627606550707
+      },
+      "repeat": 1
+    },
+    {
+      "floor": 0.95,
+      "full_occupancy_fixed_hold_time_estimate": 0.9381759918981142,
+      "profile": "bulk-down",
+      "rates": {
+        "diagnostic": {
+          "isolated": 610885632.0,
+          "shared": 664576000.0
+        },
+        "uninstrumented": {
+          "isolated": 616628224.0,
+          "shared": 658382848.0
+        }
+      },
+      "ratios": {
+        "diagnostic": 0.919211093990755,
+        "uninstrumented": 0.9365800246363648
+      },
+      "repeat": 1
+    },
+    {
+      "floor": 0.95,
+      "full_occupancy_fixed_hold_time_estimate": 0.9434778898477054,
+      "profile": "bulk-down",
+      "rates": {
+        "diagnostic": {
+          "isolated": 608403456.0,
+          "shared": 658751488.0
+        },
+        "uninstrumented": {
+          "isolated": 600137728.0,
+          "shared": 647315456.0
+        }
+      },
+      "ratios": {
+        "diagnostic": 0.9235705225458254,
+        "uninstrumented": 0.9271178718772938
+      },
+      "repeat": 2
+    },
+    {
+      "floor": 0.95,
+      "full_occupancy_fixed_hold_time_estimate": 0.9414572865333638,
+      "profile": "bulk-up",
+      "rates": {
+        "diagnostic": {
+          "isolated": 603332608.0,
+          "shared": 653524992.0
+        },
+        "uninstrumented": {
+          "isolated": 611950592.0,
+          "shared": 656449536.0
+        }
+      },
+      "ratios": {
+        "diagnostic": 0.9231974528680305,
+        "uninstrumented": 0.9322126963922479
+      },
+      "repeat": 2
+    },
+    {
+      "floor": 0.95,
+      "full_occupancy_fixed_hold_time_estimate": 0.946658040315158,
+      "profile": "bulk-up",
+      "rates": {
+        "diagnostic": {
+          "isolated": 606412800.0,
+          "shared": 653385728.0
+        },
+        "uninstrumented": {
+          "isolated": 609918976.0,
+          "shared": 657580032.0
+        }
+      },
+      "ratios": {
+        "diagnostic": 0.9281084266352386,
+        "uninstrumented": 0.9275205242241905
+      },
+      "repeat": 3
+    },
+    {
+      "floor": 0.95,
+      "full_occupancy_fixed_hold_time_estimate": 0.9519940869501705,
+      "profile": "bulk-down",
+      "rates": {
+        "diagnostic": {
+          "isolated": 613539840.0,
+          "shared": 657506304.0
+        },
+        "uninstrumented": {
+          "isolated": 604495872.0,
+          "shared": 650149888.0
+        }
+      },
+      "ratios": {
+        "diagnostic": 0.9331314943559842,
+        "uninstrumented": 0.929779244997732
+      },
+      "repeat": 3
+    },
+    {
+      "floor": 0.95,
+      "full_occupancy_fixed_hold_time_estimate": 0.9421907305371824,
+      "profile": "bulk-down",
+      "rates": {
+        "diagnostic": {
+          "isolated": 609927168.0,
+          "shared": 660897792.0
+        },
+        "uninstrumented": {
+          "isolated": 614432768.0,
+          "shared": 643014656.0
+        }
+      },
+      "ratios": {
+        "diagnostic": 0.9228766919529972,
+        "uninstrumented": 0.9555501764488553
+      },
+      "repeat": 4
+    },
+    {
+      "floor": 0.95,
+      "full_occupancy_fixed_hold_time_estimate": 0.9515495150643557,
+      "profile": "bulk-up",
+      "rates": {
+        "diagnostic": {
+          "isolated": 604364800.0,
+          "shared": 647864320.0
+        },
+        "uninstrumented": {
+          "isolated": 600793088.0,
+          "shared": 655572992.0
+        }
+      },
+      "ratios": {
+        "diagnostic": 0.932857052538408,
+        "uninstrumented": 0.9164396571114388
+      },
+      "repeat": 4
+    }
+  ],
+  "scope": "H2 peer stream occupancy and checkout phase attribution",
+  "source_revision": "d7a36922e686a8afe7cb2478888c95f75fe7b8a6",
+  "started_at": "2027-01-01T18:20:02Z",
+  "startup_bind_retries": 0,
+  "summary": {
+    "bulk-down": {
+      "diagnostic": {
+        "floors_passed": 0,
+        "ratio_max": 0.9331314943559842,
+        "ratio_median": 0.9232236072494113,
+        "ratio_min": 0.919211093990755,
+        "required_gain_from_isolated_rate": 0.02900329527955814
+      },
+      "isolated": {
+        "confirmed_mean_held_slots_median": 6.85750196725,
+        "idle_capacity_upper_fraction_median": 0.020356861821428596,
+        "idle_upper_us_per_slot_cycle_median": 7.649664265693732,
+        "open_phases_us_per_verified_submission": {
+          "dispatch_to_stream_return": 2.8999771854148304,
+          "exchange_drop": 1.9964182827872459,
+          "grant_to_dispatch": 0.11085133514980092,
+          "pre_reservation": 1.2680216190546516,
+          "reservation_wait": 57.55971571732517,
+          "stream_return_to_drop": 365.0800519899812,
+          "worker_idle": 0.5136120369594959
+        },
+        "post_drop_clock_mean_slots_median": 6.8946948983750005
+      },
+      "shared": {
+        "confirmed_mean_held_slots_median": 7.922257184875,
+        "idle_capacity_upper_fraction_median": 0.009717851890625018,
+        "open_phases_us_per_verified_submission": {
+          "dispatch_to_stream_return": 3.027430061569569,
+          "exchange_drop": 1.7355797816810967,
+          "grant_to_dispatch": 0.05130826017240314,
+          "pre_reservation": 1.3007790684418992,
+          "reservation_wait": 0.35574752588495817,
+          "stream_return_to_drop": 390.23303756905693,
+          "worker_idle": 0.48041623687670987
+        },
+        "post_drop_clock_mean_slots_median": 7.956929827874999
+      },
+      "uninstrumented": {
+        "floors_passed": 1,
+        "ratio_max": 0.9555501764488553,
+        "ratio_median": 0.9331796348170485,
+        "ratio_min": 0.9271178718772938,
+        "required_gain_from_isolated_rate": 0.018038305440083446
+      }
+    },
+    "bulk-up": {
+      "diagnostic": {
+        "floors_passed": 0,
+        "ratio_max": 0.932857052538408,
+        "ratio_median": 0.9260771523139131,
+        "ratio_min": 0.9231974528680305,
+        "required_gain_from_isolated_rate": 0.025837391816442734
+      },
+      "isolated": {
+        "confirmed_mean_held_slots_median": 6.8633849507499995,
+        "idle_capacity_upper_fraction_median": 0.01951643560714289,
+        "idle_upper_us_per_slot_cycle_median": 7.3934112336802364,
+        "open_phases_us_per_verified_submission": {
+          "dispatch_to_stream_return": 2.7113747961631756,
+          "exchange_drop": 1.7265052419812892,
+          "grant_to_dispatch": 0.09669558499875786,
+          "pre_reservation": 1.298873207517584,
+          "reservation_wait": 58.15012225073234,
+          "stream_return_to_drop": 369.1921305132619,
+          "worker_idle": 0.4672424583209284
+        },
+        "post_drop_clock_mean_slots_median": 6.8953723101249995
+      },
+      "shared": {
+        "confirmed_mean_held_slots_median": 7.9271624415,
+        "idle_capacity_upper_fraction_median": 0.00910469481249998,
+        "open_phases_us_per_verified_submission": {
+          "dispatch_to_stream_return": 2.8573454669638565,
+          "exchange_drop": 1.5420428109363464,
+          "grant_to_dispatch": 0.05194454359515584,
+          "pre_reservation": 1.3296272942374288,
+          "reservation_wait": 0.32964122276925756,
+          "stream_return_to_drop": 394.55643981328603,
+          "worker_idle": 0.4493481749666872
+        },
+        "post_drop_clock_mean_slots_median": 7.958154083
+      },
+      "uninstrumented": {
+        "floors_passed": 0,
+        "ratio_max": 0.9430627606550707,
+        "ratio_median": 0.9298666103082192,
+        "ratio_min": 0.9164396571114388,
+        "required_gain_from_isolated_rate": 0.021658415226189498
+      }
+    }
+  },
+  "trials_sha256": "8a35207f8bb804268bfbb20412d71db7109098468122b76255a641020858e262",
+  "verification": [
+    "format",
+    "strict example Clippy",
+    "12 socketless example tests",
+    "release build",
+    "patch reapplies byte for byte",
+    "all 32 recorded windows drained"
+  ],
+  "verified_completions": 2464707,
+  "verified_during_drain": 256,
+  "windows": [
+    {
+      "active_stream_high_water": 8,
+      "body_bytes_high_water": 262144,
+      "bytes_per_second": 644284416.0,
+      "completed_at": "2027-01-01T18:20:07.320684+00:00",
+      "diagnostic": false,
+      "drained_verified": 8,
+      "elapsed_ns": 4000000000,
+      "in_window_verified": 78648,
+      "isolated": false,
+      "open_occupancy": null,
+      "profile": "bulk-up",
+      "queued_work_high_water": 2,
+      "repeat": 1
+    },
+    {
+      "active_stream_high_water": 7,
+      "body_bytes_high_water": 229376,
+      "bytes_per_second": 604553216.0,
+      "completed_at": "2027-01-01T18:20:11.457860+00:00",
+      "diagnostic": true,
+      "drained_verified": 8,
+      "elapsed_ns": 4000000000,
+      "in_window_verified": 73798,
+      "isolated": true,
+      "open_occupancy": {
+        "confirmed_stream_returns": 73806,
+        "dispatch_to_stream_return_total_ns": 203307814,
+        "exchange_drop_total_ns": 128966605,
+        "grant_to_dispatch_total_ns": 6638613,
+        "local_lease_lower_bound_total_ns": 27455735151,
+        "local_lease_upper_bound_total_ns": 27584701756,
+        "pre_reservation_total_ns": 89645622,
+        "reservation_wait_total_ns": 4292004854,
+        "stream_return_to_drop_total_ns": 27245788724,
+        "successful_started_in_window": 73806,
+        "worker_idle_total_ns": 33647768
+      },
+      "profile": "bulk-up",
+      "queued_work_high_water": 8,
+      "repeat": 1
+    },
+    {
+      "active_stream_high_water": 7,
+      "body_bytes_high_water": 229376,
+      "bytes_per_second": 607600640.0,
+      "completed_at": "2027-01-01T18:20:15.585460+00:00",
+      "diagnostic": false,
+      "drained_verified": 8,
+      "elapsed_ns": 4000000000,
+      "in_window_verified": 74170,
+      "isolated": true,
+      "open_occupancy": null,
+      "profile": "bulk-up",
+      "queued_work_high_water": 6,
+      "repeat": 1
+    },
+    {
+      "active_stream_high_water": 8,
+      "body_bytes_high_water": 231776,
+      "bytes_per_second": 654245888.0,
+      "completed_at": "2027-01-01T18:20:19.718017+00:00",
+      "diagnostic": true,
+      "drained_verified": 8,
+      "elapsed_ns": 4000000000,
+      "in_window_verified": 79864,
+      "isolated": false,
+      "open_occupancy": {
+        "confirmed_stream_returns": 79872,
+        "dispatch_to_stream_return_total_ns": 235240757,
+        "exchange_drop_total_ns": 119109113,
+        "grant_to_dispatch_total_ns": 4144329,
+        "local_lease_lower_bound_total_ns": 31715343826,
+        "local_lease_upper_bound_total_ns": 31834452939,
+        "pre_reservation_total_ns": 102546204,
+        "reservation_wait_total_ns": 26897213,
+        "stream_return_to_drop_total_ns": 31475958740,
+        "successful_started_in_window": 79872,
+        "worker_idle_total_ns": 36103644
+      },
+      "profile": "bulk-up",
+      "queued_work_high_water": 2,
+      "repeat": 1
+    },
+    {
+      "active_stream_high_water": 8,
+      "body_bytes_high_water": 72736,
+      "bytes_per_second": 658382848.0,
+      "completed_at": "2027-01-01T18:20:23.852739+00:00",
+      "diagnostic": false,
+      "drained_verified": 8,
+      "elapsed_ns": 4000000000,
+      "in_window_verified": 80369,
+      "isolated": false,
+      "open_occupancy": null,
+      "profile": "bulk-down",
+      "queued_work_high_water": 2,
+      "repeat": 1
+    },
+    {
+      "active_stream_high_water": 7,
+      "body_bytes_high_water": 71536,
+      "bytes_per_second": 610885632.0,
+      "completed_at": "2027-01-01T18:20:27.980336+00:00",
+      "diagnostic": true,
+      "drained_verified": 8,
+      "elapsed_ns": 4000000000,
+      "in_window_verified": 74571,
+      "isolated": true,
+      "open_occupancy": {
+        "confirmed_stream_returns": 74579,
+        "dispatch_to_stream_return_total_ns": 211765247,
+        "exchange_drop_total_ns": 145876941,
+        "grant_to_dispatch_total_ns": 8250323,
+        "local_lease_lower_bound_total_ns": 27433989842,
+        "local_lease_upper_bound_total_ns": 27579866783,
+        "pre_reservation_total_ns": 94826891,
+        "reservation_wait_total_ns": 4287345610,
+        "stream_return_to_drop_total_ns": 27213974272,
+        "successful_started_in_window": 74579,
+        "worker_idle_total_ns": 37960716
+      },
+      "profile": "bulk-down",
+      "queued_work_high_water": 7,
+      "repeat": 1
+    },
+    {
+      "active_stream_high_water": 7,
+      "body_bytes_high_water": 71536,
+      "bytes_per_second": 616628224.0,
+      "completed_at": "2027-01-01T18:20:32.114593+00:00",
+      "diagnostic": false,
+      "drained_verified": 8,
+      "elapsed_ns": 4000000000,
+      "in_window_verified": 75272,
+      "isolated": true,
+      "open_occupancy": null,
+      "profile": "bulk-down",
+      "queued_work_high_water": 6,
+      "repeat": 1
+    },
+    {
+      "active_stream_high_water": 8,
+      "body_bytes_high_water": 72736,
+      "bytes_per_second": 664576000.0,
+      "completed_at": "2027-01-01T18:20:36.241513+00:00",
+      "diagnostic": true,
+      "drained_verified": 8,
+      "elapsed_ns": 4000000000,
+      "in_window_verified": 81125,
+      "isolated": false,
+      "open_occupancy": {
+        "confirmed_stream_returns": 81133,
+        "dispatch_to_stream_return_total_ns": 240658547,
+        "exchange_drop_total_ns": 132496100,
+        "grant_to_dispatch_total_ns": 4139843,
+        "local_lease_lower_bound_total_ns": 31689794643,
+        "local_lease_upper_bound_total_ns": 31822290743,
+        "pre_reservation_total_ns": 107762534,
+        "reservation_wait_total_ns": 28640535,
+        "stream_return_to_drop_total_ns": 31444996253,
+        "successful_started_in_window": 81133,
+        "worker_idle_total_ns": 41306188
+      },
+      "profile": "bulk-down",
+      "queued_work_high_water": 2,
+      "repeat": 1
+    },
+    {
+      "active_stream_high_water": 7,
+      "body_bytes_high_water": 71536,
+      "bytes_per_second": 608403456.0,
+      "completed_at": "2027-01-01T18:20:40.370148+00:00",
+      "diagnostic": true,
+      "drained_verified": 8,
+      "elapsed_ns": 4000000000,
+      "in_window_verified": 74268,
+      "isolated": true,
+      "open_occupancy": {
+        "confirmed_stream_returns": 74276,
+        "dispatch_to_stream_return_total_ns": 224544589,
+        "exchange_drop_total_ns": 151630840,
+        "grant_to_dispatch_total_ns": 8250384,
+        "local_lease_lower_bound_total_ns": 27409200480,
+        "local_lease_upper_bound_total_ns": 27560831320,
+        "pre_reservation_total_ns": 96312556,
+        "reservation_wait_total_ns": 4303612869,
+        "stream_return_to_drop_total_ns": 27176405507,
+        "successful_started_in_window": 74276,
+        "worker_idle_total_ns": 39243255
+      },
+      "profile": "bulk-down",
+      "queued_work_high_water": 6,
+      "repeat": 2
+    },
+    {
+      "active_stream_high_water": 8,
+      "body_bytes_high_water": 72736,
+      "bytes_per_second": 658751488.0,
+      "completed_at": "2027-01-01T18:20:44.500105+00:00",
+      "diagnostic": true,
+      "drained_verified": 8,
+      "elapsed_ns": 4000000000,
+      "in_window_verified": 80414,
+      "isolated": false,
+      "open_occupancy": {
+        "confirmed_stream_returns": 80422,
+        "dispatch_to_stream_return_total_ns": 258764279,
+        "exchange_drop_total_ns": 143903405,
+        "grant_to_dispatch_total_ns": 4036861,
+        "local_lease_lower_bound_total_ns": 31688523176,
+        "local_lease_upper_bound_total_ns": 31832426581,
+        "pre_reservation_total_ns": 102405765,
+        "reservation_wait_total_ns": 27409490,
+        "stream_return_to_drop_total_ns": 31425722036,
+        "successful_started_in_window": 80422,
+        "worker_idle_total_ns": 37758164
+      },
+      "profile": "bulk-down",
+      "queued_work_high_water": 2,
+      "repeat": 2
+    },
+    {
+      "active_stream_high_water": 8,
+      "body_bytes_high_water": 72736,
+      "bytes_per_second": 647315456.0,
+      "completed_at": "2027-01-01T18:20:48.626212+00:00",
+      "diagnostic": false,
+      "drained_verified": 8,
+      "elapsed_ns": 4000000000,
+      "in_window_verified": 79018,
+      "isolated": false,
+      "open_occupancy": null,
+      "profile": "bulk-down",
+      "queued_work_high_water": 2,
+      "repeat": 2
+    },
+    {
+      "active_stream_high_water": 7,
+      "body_bytes_high_water": 71536,
+      "bytes_per_second": 600137728.0,
+      "completed_at": "2027-01-01T18:20:52.761174+00:00",
+      "diagnostic": false,
+      "drained_verified": 8,
+      "elapsed_ns": 4000000000,
+      "in_window_verified": 73259,
+      "isolated": true,
+      "open_occupancy": null,
+      "profile": "bulk-down",
+      "queued_work_high_water": 7,
+      "repeat": 2
+    },
+    {
+      "active_stream_high_water": 7,
+      "body_bytes_high_water": 229376,
+      "bytes_per_second": 603332608.0,
+      "completed_at": "2027-01-01T18:20:56.899309+00:00",
+      "diagnostic": true,
+      "drained_verified": 8,
+      "elapsed_ns": 4000000000,
+      "in_window_verified": 73649,
+      "isolated": true,
+      "open_occupancy": {
+        "confirmed_stream_returns": 73657,
+        "dispatch_to_stream_return_total_ns": 200419043,
+        "exchange_drop_total_ns": 127286041,
+        "grant_to_dispatch_total_ns": 7212213,
+        "local_lease_lower_bound_total_ns": 27456931982,
+        "local_lease_upper_bound_total_ns": 27584218023,
+        "pre_reservation_total_ns": 94820134,
+        "reservation_wait_total_ns": 4286574193,
+        "stream_return_to_drop_total_ns": 27249300726,
+        "successful_started_in_window": 73657,
+        "worker_idle_total_ns": 34387650
+      },
+      "profile": "bulk-up",
+      "queued_work_high_water": 7,
+      "repeat": 2
+    },
+    {
+      "active_stream_high_water": 8,
+      "body_bytes_high_water": 262144,
+      "bytes_per_second": 653524992.0,
+      "completed_at": "2027-01-01T18:21:01.028391+00:00",
+      "diagnostic": true,
+      "drained_verified": 8,
+      "elapsed_ns": 4000000000,
+      "in_window_verified": 79776,
+      "isolated": false,
+      "open_occupancy": {
+        "confirmed_stream_returns": 79784,
+        "dispatch_to_stream_return_total_ns": 230389316,
+        "exchange_drop_total_ns": 128360176,
+        "grant_to_dispatch_total_ns": 4148924,
+        "local_lease_lower_bound_total_ns": 31705570888,
+        "local_lease_upper_bound_total_ns": 31833931064,
+        "pre_reservation_total_ns": 104766910,
+        "reservation_wait_total_ns": 27035954,
+        "stream_return_to_drop_total_ns": 31471032648,
+        "successful_started_in_window": 79784,
+        "worker_idle_total_ns": 34266072
+      },
+      "profile": "bulk-up",
+      "queued_work_high_water": 2,
+      "repeat": 2
+    },
+    {
+      "active_stream_high_water": 8,
+      "body_bytes_high_water": 262144,
+      "bytes_per_second": 656449536.0,
+      "completed_at": "2027-01-01T18:21:05.166036+00:00",
+      "diagnostic": false,
+      "drained_verified": 8,
+      "elapsed_ns": 4000000000,
+      "in_window_verified": 80133,
+      "isolated": false,
+      "open_occupancy": null,
+      "profile": "bulk-up",
+      "queued_work_high_water": 2,
+      "repeat": 2
+    },
+    {
+      "active_stream_high_water": 7,
+      "body_bytes_high_water": 229376,
+      "bytes_per_second": 611950592.0,
+      "completed_at": "2027-01-01T18:21:09.289085+00:00",
+      "diagnostic": false,
+      "drained_verified": 8,
+      "elapsed_ns": 4000000000,
+      "in_window_verified": 74701,
+      "isolated": true,
+      "open_occupancy": null,
+      "profile": "bulk-up",
+      "queued_work_high_water": 7,
+      "repeat": 2
+    },
+    {
+      "active_stream_high_water": 7,
+      "body_bytes_high_water": 229376,
+      "bytes_per_second": 609918976.0,
+      "completed_at": "2027-01-01T18:21:13.421880+00:00",
+      "diagnostic": false,
+      "drained_verified": 8,
+      "elapsed_ns": 4000000000,
+      "in_window_verified": 74453,
+      "isolated": true,
+      "open_occupancy": null,
+      "profile": "bulk-up",
+      "queued_work_high_water": 8,
+      "repeat": 3
+    },
+    {
+      "active_stream_high_water": 8,
+      "body_bytes_high_water": 231776,
+      "bytes_per_second": 657580032.0,
+      "completed_at": "2027-01-01T18:21:17.544552+00:00",
+      "diagnostic": false,
+      "drained_verified": 8,
+      "elapsed_ns": 4000000000,
+      "in_window_verified": 80271,
+      "isolated": false,
+      "open_occupancy": null,
+      "profile": "bulk-up",
+      "queued_work_high_water": 2,
+      "repeat": 3
+    },
+    {
+      "active_stream_high_water": 8,
+      "body_bytes_high_water": 262144,
+      "bytes_per_second": 653385728.0,
+      "completed_at": "2027-01-01T18:21:21.681155+00:00",
+      "diagnostic": true,
+      "drained_verified": 8,
+      "elapsed_ns": 4000000000,
+      "in_window_verified": 79759,
+      "isolated": false,
+      "open_occupancy": {
+        "confirmed_stream_returns": 79767,
+        "dispatch_to_stream_return_total_ns": 225503526,
+        "exchange_drop_total_ns": 120448751,
+        "grant_to_dispatch_total_ns": 4152863,
+        "local_lease_lower_bound_total_ns": 31710496510,
+        "local_lease_upper_bound_total_ns": 31830945261,
+        "pre_reservation_total_ns": 107376174,
+        "reservation_wait_total_ns": 25727129,
+        "stream_return_to_drop_total_ns": 31480840121,
+        "successful_started_in_window": 79767,
+        "worker_idle_total_ns": 35951436
+      },
+      "profile": "bulk-up",
+      "queued_work_high_water": 2,
+      "repeat": 3
+    },
+    {
+      "active_stream_high_water": 7,
+      "body_bytes_high_water": 229376,
+      "bytes_per_second": 606412800.0,
+      "completed_at": "2027-01-01T18:21:25.803907+00:00",
+      "diagnostic": true,
+      "drained_verified": 8,
+      "elapsed_ns": 4000000000,
+      "in_window_verified": 74025,
+      "isolated": true,
+      "open_occupancy": {
+        "confirmed_stream_returns": 74033,
+        "dispatch_to_stream_return_total_ns": 198507422,
+        "exchange_drop_total_ns": 127416003,
+        "grant_to_dispatch_total_ns": 7068299,
+        "local_lease_lower_bound_total_ns": 27451344455,
+        "local_lease_upper_bound_total_ns": 27578760458,
+        "pre_reservation_total_ns": 97014794,
+        "reservation_wait_total_ns": 4289465952,
+        "stream_return_to_drop_total_ns": 27245768734,
+        "successful_started_in_window": 74033,
+        "worker_idle_total_ns": 34758796
+      },
+      "profile": "bulk-up",
+      "queued_work_high_water": 8,
+      "repeat": 3
+    },
+    {
+      "active_stream_high_water": 7,
+      "body_bytes_high_water": 71536,
+      "bytes_per_second": 604495872.0,
+      "completed_at": "2027-01-01T18:21:29.937880+00:00",
+      "diagnostic": false,
+      "drained_verified": 8,
+      "elapsed_ns": 4000000000,
+      "in_window_verified": 73791,
+      "isolated": true,
+      "open_occupancy": null,
+      "profile": "bulk-down",
+      "queued_work_high_water": 7,
+      "repeat": 3
+    },
+    {
+      "active_stream_high_water": 8,
+      "body_bytes_high_water": 72736,
+      "bytes_per_second": 650149888.0,
+      "completed_at": "2027-01-01T18:21:34.069513+00:00",
+      "diagnostic": false,
+      "drained_verified": 8,
+      "elapsed_ns": 4000000000,
+      "in_window_verified": 79364,
+      "isolated": false,
+      "open_occupancy": null,
+      "profile": "bulk-down",
+      "queued_work_high_water": 2,
+      "repeat": 3
+    },
+    {
+      "active_stream_high_water": 8,
+      "body_bytes_high_water": 72736,
+      "bytes_per_second": 657506304.0,
+      "completed_at": "2027-01-01T18:21:38.195827+00:00",
+      "diagnostic": true,
+      "drained_verified": 8,
+      "elapsed_ns": 4000000000,
+      "in_window_verified": 80262,
+      "isolated": false,
+      "open_occupancy": {
+        "confirmed_stream_returns": 80270,
+        "dispatch_to_stream_return_total_ns": 245011994,
+        "exchange_drop_total_ns": 140226108,
+        "grant_to_dispatch_total_ns": 4141220,
+        "local_lease_lower_bound_total_ns": 31686560511,
+        "local_lease_upper_bound_total_ns": 31826786619,
+        "pre_reservation_total_ns": 105317675,
+        "reservation_wait_total_ns": 28953256,
+        "stream_return_to_drop_total_ns": 31437407297,
+        "successful_started_in_window": 80270,
+        "worker_idle_total_ns": 38942450
+      },
+      "profile": "bulk-down",
+      "queued_work_high_water": 2,
+      "repeat": 3
+    },
+    {
+      "active_stream_high_water": 7,
+      "body_bytes_high_water": 71536,
+      "bytes_per_second": 613539840.0,
+      "completed_at": "2027-01-01T18:21:42.318824+00:00",
+      "diagnostic": true,
+      "drained_verified": 8,
+      "elapsed_ns": 4000000000,
+      "in_window_verified": 74895,
+      "isolated": true,
+      "open_occupancy": {
+        "confirmed_stream_returns": 74903,
+        "dispatch_to_stream_return_total_ns": 208250274,
+        "exchange_drop_total_ns": 145405627,
+        "grant_to_dispatch_total_ns": 8332529,
+        "local_lease_lower_bound_total_ns": 27445214419,
+        "local_lease_upper_bound_total_ns": 27590620046,
+        "pre_reservation_total_ns": 94718391,
+        "reservation_wait_total_ns": 4277121271,
+        "stream_return_to_drop_total_ns": 27228631616,
+        "successful_started_in_window": 74903,
+        "worker_idle_total_ns": 37540292
+      },
+      "profile": "bulk-down",
+      "queued_work_high_water": 6,
+      "repeat": 3
+    },
+    {
+      "active_stream_high_water": 8,
+      "body_bytes_high_water": 72736,
+      "bytes_per_second": 660897792.0,
+      "completed_at": "2027-01-01T18:21:46.446860+00:00",
+      "diagnostic": true,
+      "drained_verified": 8,
+      "elapsed_ns": 4000000000,
+      "in_window_verified": 80676,
+      "isolated": false,
+      "open_occupancy": {
+        "confirmed_stream_returns": 80684,
+        "dispatch_to_stream_return_total_ns": 242254668,
+        "exchange_drop_total_ns": 139117701,
+        "grant_to_dispatch_total_ns": 4256054,
+        "local_lease_lower_bound_total_ns": 31689534303,
+        "local_lease_upper_bound_total_ns": 31828652004,
+        "pre_reservation_total_ns": 104043256,
+        "reservation_wait_total_ns": 28924232,
+        "stream_return_to_drop_total_ns": 31443023581,
+        "successful_started_in_window": 80684,
+        "worker_idle_total_ns": 38380508
+      },
+      "profile": "bulk-down",
+      "queued_work_high_water": 2,
+      "repeat": 4
+    },
+    {
+      "active_stream_high_water": 7,
+      "body_bytes_high_water": 71536,
+      "bytes_per_second": 614432768.0,
+      "completed_at": "2027-01-01T18:21:50.569359+00:00",
+      "diagnostic": false,
+      "drained_verified": 8,
+      "elapsed_ns": 4000000000,
+      "in_window_verified": 75004,
+      "isolated": true,
+      "open_occupancy": null,
+      "profile": "bulk-down",
+      "queued_work_high_water": 6,
+      "repeat": 4
+    },
+    {
+      "active_stream_high_water": 7,
+      "body_bytes_high_water": 71536,
+      "bytes_per_second": 609927168.0,
+      "completed_at": "2027-01-01T18:21:54.691526+00:00",
+      "diagnostic": true,
+      "drained_verified": 8,
+      "elapsed_ns": 4000000000,
+      "in_window_verified": 74454,
+      "isolated": true,
+      "open_occupancy": {
+        "confirmed_stream_returns": 74462,
+        "dispatch_to_stream_return_total_ns": 220443174,
+        "exchange_drop_total_ns": 151666508,
+        "grant_to_dispatch_total_ns": 7681879,
+        "local_lease_lower_bound_total_ns": 27426025896,
+        "local_lease_upper_bound_total_ns": 27577692404,
+        "pre_reservation_total_ns": 92316092,
+        "reservation_wait_total_ns": 4291403508,
+        "stream_return_to_drop_total_ns": 27197900843,
+        "successful_started_in_window": 74462,
+        "worker_idle_total_ns": 38587996
+      },
+      "profile": "bulk-down",
+      "queued_work_high_water": 6,
+      "repeat": 4
+    },
+    {
+      "active_stream_high_water": 8,
+      "body_bytes_high_water": 72736,
+      "bytes_per_second": 643014656.0,
+      "completed_at": "2027-01-01T18:21:58.825596+00:00",
+      "diagnostic": false,
+      "drained_verified": 8,
+      "elapsed_ns": 4000000000,
+      "in_window_verified": 78493,
+      "isolated": false,
+      "open_occupancy": null,
+      "profile": "bulk-down",
+      "queued_work_high_water": 2,
+      "repeat": 4
+    },
+    {
+      "active_stream_high_water": 8,
+      "body_bytes_high_water": 262144,
+      "bytes_per_second": 647864320.0,
+      "completed_at": "2027-01-01T18:22:02.953073+00:00",
+      "diagnostic": true,
+      "drained_verified": 8,
+      "elapsed_ns": 4000000000,
+      "in_window_verified": 79085,
+      "isolated": false,
+      "open_occupancy": {
+        "confirmed_stream_returns": 79093,
+        "dispatch_to_stream_return_total_ns": 222666978,
+        "exchange_drop_total_ns": 124498578,
+        "grant_to_dispatch_total_ns": 4033562,
+        "local_lease_lower_bound_total_ns": 31706803022,
+        "local_lease_upper_bound_total_ns": 31831301600,
+        "pre_reservation_total_ns": 108493699,
+        "reservation_wait_total_ns": 24771771,
+        "stream_return_to_drop_total_ns": 31480102482,
+        "successful_started_in_window": 79093,
+        "worker_idle_total_ns": 35432930
+      },
+      "profile": "bulk-up",
+      "queued_work_high_water": 2,
+      "repeat": 4
+    },
+    {
+      "active_stream_high_water": 7,
+      "body_bytes_high_water": 229376,
+      "bytes_per_second": 600793088.0,
+      "completed_at": "2027-01-01T18:22:07.080477+00:00",
+      "diagnostic": false,
+      "drained_verified": 8,
+      "elapsed_ns": 4000000000,
+      "in_window_verified": 73339,
+      "isolated": true,
+      "open_occupancy": null,
+      "profile": "bulk-up",
+      "queued_work_high_water": 7,
+      "repeat": 4
+    },
+    {
+      "active_stream_high_water": 7,
+      "body_bytes_high_water": 229376,
+      "bytes_per_second": 604364800.0,
+      "completed_at": "2027-01-01T18:22:11.198645+00:00",
+      "diagnostic": true,
+      "drained_verified": 8,
+      "elapsed_ns": 4000000000,
+      "in_window_verified": 73775,
+      "isolated": true,
+      "open_occupancy": {
+        "confirmed_stream_returns": 73783,
+        "dispatch_to_stream_return_total_ns": 199344847,
+        "exchange_drop_total_ns": 127269692,
+        "grant_to_dispatch_total_ns": 7708814,
+        "local_lease_lower_bound_total_ns": 27449961413,
+        "local_lease_upper_bound_total_ns": 27577231105,
+        "pre_reservation_total_ns": 97952675,
+        "reservation_wait_total_ns": 4290313594,
+        "stream_return_to_drop_total_ns": 27242907752,
+        "successful_started_in_window": 73783,
+        "worker_idle_total_ns": 34502626
+      },
+      "profile": "bulk-up",
+      "queued_work_high_water": 8,
+      "repeat": 4
+    },
+    {
+      "active_stream_high_water": 8,
+      "body_bytes_high_water": 262144,
+      "bytes_per_second": 655572992.0,
+      "completed_at": "2027-01-01T18:22:15.331823+00:00",
+      "diagnostic": false,
+      "drained_verified": 8,
+      "elapsed_ns": 4000000000,
+      "in_window_verified": 80026,
+      "isolated": false,
+      "open_occupancy": null,
+      "profile": "bulk-up",
+      "queued_work_high_water": 2,
+      "repeat": 4
+    }
+  ]
+}

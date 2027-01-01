@@ -419,6 +419,46 @@ shared throughput stayed near 682.7 MB/s. The observed result does not
 support moving final verification out of the exchange as an isolation
 fix. It applies to this single unpaused download profile.
 
+### H2 admission wait and occupied slots
+
+The [occupancy diagnostic](experiments/h2-open-occupancy.patch)
+records reservation entry, completion of local and shared checkout,
+sender dispatch, and the returned stream. Its per-worker samples bracket
+exchange drop and add the intervals that fall inside the measurement
+window. Apply the patch with `git apply --unidiff-zero` at `e92df449e`.
+Run the native peer client with `--post-open-diagnostic 1` to enable it.
+
+The [32-window comparison](evidence/mesh-mixed/h2-open-occupancy.json)
+verified 2,464,707 in-window operations and 256 in drain. The same release
+binary, one connection and eight offered workers ran both arms,
+with seven bulk slots and one RPC slot in the isolated arm. Each complete
+window accounted for all offered worker time and drained every admission
+and byte charge. The initial attempt stopped on a server bind collision
+after 18 windows. The [runner fix](https://github.com/andymac4182/agentuplink/commit/4affc756dcc0972c9580b18ffded3b88fce1f24b)
+allows a fresh port only for that pre-client startup failure. The rerun
+completed without a bind retry, and the 18 partial windows are excluded.
+
+| H2 profile | Mean held slots, isolated / shared | Reservation wait µs, isolated / shared | Dispatch through open return µs, isolated / shared | Isolated/shared with diagnostic | Isolated/shared without diagnostic |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Bulk upload | 6.86 / 7.93 | 58.15 / 0.33 | 2.71 / 2.86 | 92.61% | 92.99% |
+| Bulk download | 6.86 / 7.92 | 57.56 / 0.36 | 2.90 / 3.03 | 92.32% | 93.32% |
+
+Each row reports medians of four window summaries. Held slots are a
+lower bound from completed checkout through the start of exchange drop.
+They exclude time while the slot may already be held before that
+timestamp. Sender dispatch took about 3 µs in either admission arm.
+Isolation was below its seven-slot limit for at most about 2% of slot
+time in the median diagnostic window.
+
+For an optimistic estimate, fill all of that uncovered slot time while
+keeping the measured hold time and shared throughput fixed. The median
+isolated/shared ratios would reach 94.45% for upload and 94.28% for
+download, clearing one of four pairs in each profile. This estimate
+isolates the potential contribution of idle capacity under those
+conditions. The instrumentation shifted the ratios slightly, so its
+estimates apply to the instrumented pairs. The uninstrumented arm
+cleared one of eight floors. The frozen gate stays open.
+
 ## Eight-stream holdout
 
 The split pool missed **1 of 32 latency limits** and
