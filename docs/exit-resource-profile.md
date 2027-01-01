@@ -4427,6 +4427,42 @@ pid=$(python3 -Bc 'import json,sys; print(json.load(open(sys.argv[1]))["pid"])' 
 python3 -B docs/experiments/summarize-auth-scheduler.py "$capture" "$pid"
 ```
 
+#### Scheduler driver call sites on the 16 KiB workload
+
+The 32-stream exit's four-second syscall capture recorded 46,948
+`kevent` calls. Group the exit PID's syscall stacks by the
+image-relative call instruction inside Tokio's single-thread
+scheduler `Context::park_internal`. All `kevent` calls in this
+sample have one of the following call sites.
+
+| Exit call offset | Driver path in the pinned release | Calls |
+| --- | --- | ---: |
+| `0xcb0dac` | `Driver::park_timeout` from the scheduler's nonblocking driver poll | 27,515 |
+| `0xcb0f18` | Timer-managed wait through `Context::park` | 19,433 |
+
+The compiler inlines the timeout driver in the recorded stack,
+so the normalized address distinguishes these paths. The pinned
+Tokio source passes zero duration from `park_yield` and calls the
+driver after the configured task-poll interval. Runnable work
+that appears before an idle park can also trigger a nonblocking
+poll. These are syscall counts, independent of the kernel context
+switch counts. The 27,515 calls give an upper bound on the number
+eligible for a longer interval between event checks.
+
+Reuse the syscall XML from the 32-stream exit capture below and
+the published `2e0aef37d` exit with SHA-256
+`9ed68528a188c67f1ed0ef6a0d8497b2ffb8e3633e9b817f3927c1524f332098`.
+The [call-site parser](experiments/summarize-auth-kevent-sites.py)
+removes the trace image's load address. The two linked addresses
+in this binary disassemble to the driver calls above.
+
+```sh
+python3 -B docs/experiments/summarize-auth-kevent-sites.py \
+  "$capture/syscall.xml" "$pid" tunnel-exit-node
+xcrun llvm-objdump -d --start-address=0x100cb0dac --stop-address=0x100cb0db0 PINNED_EXIT
+xcrun llvm-objdump -d --start-address=0x100cb0f18 --stop-address=0x100cb0f1c PINNED_EXIT
+```
+
 #### Split exit reads on the 16 KiB workload
 
 The syscall table from the same 32-stream exit recording contains
