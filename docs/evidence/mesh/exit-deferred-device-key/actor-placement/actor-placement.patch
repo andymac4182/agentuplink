@@ -1,0 +1,270 @@
+diff --git a/crates/tunnel-exit-core/src/m2_runtime/session_loop.rs b/crates/tunnel-exit-core/src/m2_runtime/session_loop.rs
+index 30f01a827..0eaff69d1 100644
+--- a/crates/tunnel-exit-core/src/m2_runtime/session_loop.rs
++++ b/crates/tunnel-exit-core/src/m2_runtime/session_loop.rs
+@@ -173,133 +173,139 @@ pub(super) async fn run_m2_session(
+         stream_limit,
+         config.limits.max_queue_bytes,
+     )));
+-    let mut actor = M2Actor {
+-        config,
+-        transport,
+-        http_window,
+-        http_window_large_pool,
+-        http_window_framing,
+-        http_open_enabled,
+-        http_open_256_enabled,
+-        http_open_uploads,
+-        http_response_growth,
+-        http_body_zstd,
+-        http_reclaim_enabled,
+-        http_terminal_ack_enabled,
+-        max_roster_entries: if http_open_256_enabled {
+-            tunnel_protocol::MAX_NEGOTIATED_ROTATION_ROSTER_ENTRIES
+-        } else {
+-            tunnel_protocol::MAX_ROTATION_ROSTER_ENTRIES
+-        },
+-        session,
+-        owner_id: owner_id.into(),
+-        owner_fence,
+-        rotation,
+-        control_queue,
+-        control_queue_counts: crate::ControlQueueCounts {
+-            frames: control_frames,
+-            bytes: control_bytes,
+-            ..Default::default()
+-        },
+-        pending_critical_controls: VecDeque::new(),
+-        pending_critical_control_bytes: 0,
+-        data_budget,
+-        events: events_tx.clone(),
+-        service_registry,
+-        http_requests: http_requests_tx,
+-        active,
+-        candidate: None,
+-        retiring: None,
+-        pending_candidate: None,
+-        pending_candidate_close: None,
+-        reports_candidate_failure: welcome
+-            .supported_features
+-            .iter()
+-            .any(|feature| feature == tunnel_protocol::ROTATE_CANDIDATE_FAILED_FEATURE),
+-        candidate_failure_reported: None,
+-        warms_candidates: welcome
+-            .supported_features
+-            .iter()
+-            .any(|feature| feature == tunnel_protocol::ROTATE_WARM_CANDIDATE_FEATURE),
+-        idle_park_selected: welcome.supported_features.iter().any(|feature| {
+-            feature == tunnel_protocol::IDLE_DATA_PARK_FEATURE
+-                || feature == tunnel_protocol::IDLE_DATA_PARK_LAZY_FEATURE
+-        }),
+-        data_parked: lazy_parked,
+-        pending_wake: None,
+-        candidate_warm: None,
+-        warm_totals: Arc::default(),
+-        recovery: None,
+-        completed_recovery: None,
+-        control_journal: None,
+-        rotation_journal: None,
+-        rotation_journal_attempt: None,
+-        rotation_journal_deadline_ms: None,
+-        rotation_prepare_message_id: None,
+-        phase_ids: RotationPhaseMessageIds::default(),
+-        completed_rotation: None,
+-        recovery_requested: false,
+-        first_recovery_trigger: None,
+-        released_recovery_connections: BTreeSet::new(),
+-        last_recovery_reset_reason: None,
+-        last_recovery_successor: None,
+-        last_recovery_attempt: None,
+-        last_recovery_attempt_started_at_ms: None,
+-        last_recovery_attempt_deadline_ms: None,
+-        closed_for_recovery: BTreeMap::new(),
+-        streams: LiveStreams::default(),
+-        open_journal,
+-        pending_open_budget,
+-        pending_open: None,
+-        pending_open_queue: VecDeque::new(),
+-        openings: HttpOpenings {
+-            renewal: offer_renewal::Renewal::negotiated(http_open_renew),
+-            ..HttpOpenings::default()
++    // Keep the long-lived actor's inline fields in its heap allocation rather
++    // than the first-poll stack frame. This placement-only trial preserves the
++    // same owner, state machine, and bounded queues.
++    let mut actor = Box::write(
++        Box::<M2Actor>::new_uninit(),
++        M2Actor {
++            config,
++            transport,
++            http_window,
++            http_window_large_pool,
++            http_window_framing,
++            http_open_enabled,
++            http_open_256_enabled,
++            http_open_uploads,
++            http_response_growth,
++            http_body_zstd,
++            http_reclaim_enabled,
++            http_terminal_ack_enabled,
++            max_roster_entries: if http_open_256_enabled {
++                tunnel_protocol::MAX_NEGOTIATED_ROTATION_ROSTER_ENTRIES
++            } else {
++                tunnel_protocol::MAX_ROTATION_ROSTER_ENTRIES
++            },
++            session,
++            owner_id: owner_id.into(),
++            owner_fence,
++            rotation,
++            control_queue,
++            control_queue_counts: crate::ControlQueueCounts {
++                frames: control_frames,
++                bytes: control_bytes,
++                ..Default::default()
++            },
++            pending_critical_controls: VecDeque::new(),
++            pending_critical_control_bytes: 0,
++            data_budget,
++            events: events_tx.clone(),
++            service_registry,
++            http_requests: http_requests_tx,
++            active,
++            candidate: None,
++            retiring: None,
++            pending_candidate: None,
++            pending_candidate_close: None,
++            reports_candidate_failure: welcome
++                .supported_features
++                .iter()
++                .any(|feature| feature == tunnel_protocol::ROTATE_CANDIDATE_FAILED_FEATURE),
++            candidate_failure_reported: None,
++            warms_candidates: welcome
++                .supported_features
++                .iter()
++                .any(|feature| feature == tunnel_protocol::ROTATE_WARM_CANDIDATE_FEATURE),
++            idle_park_selected: welcome.supported_features.iter().any(|feature| {
++                feature == tunnel_protocol::IDLE_DATA_PARK_FEATURE
++                    || feature == tunnel_protocol::IDLE_DATA_PARK_LAZY_FEATURE
++            }),
++            data_parked: lazy_parked,
++            pending_wake: None,
++            candidate_warm: None,
++            warm_totals: Arc::default(),
++            recovery: None,
++            completed_recovery: None,
++            control_journal: None,
++            rotation_journal: None,
++            rotation_journal_attempt: None,
++            rotation_journal_deadline_ms: None,
++            rotation_prepare_message_id: None,
++            phase_ids: RotationPhaseMessageIds::default(),
++            completed_rotation: None,
++            recovery_requested: false,
++            first_recovery_trigger: None,
++            released_recovery_connections: BTreeSet::new(),
++            last_recovery_reset_reason: None,
++            last_recovery_successor: None,
++            last_recovery_attempt: None,
++            last_recovery_attempt_started_at_ms: None,
++            last_recovery_attempt_deadline_ms: None,
++            closed_for_recovery: BTreeMap::new(),
++            streams: LiveStreams::default(),
++            open_journal,
++            pending_open_budget,
++            pending_open: None,
++            pending_open_queue: VecDeque::new(),
++            openings: HttpOpenings {
++                renewal: offer_renewal::Renewal::negotiated(http_open_renew),
++                ..HttpOpenings::default()
++            },
++            pending_authorization_refresh: None,
++            remaining_http_refreshes: None,
++            admission: Admission::Open,
++            auth_expired_streams: 0,
++            open_refusals_sent: crate::OpenRefusalCounts::default(),
++            #[cfg(test)]
++            expire_stream_calls: 0,
++            #[cfg(test)]
++            published_statuses: mpsc::unbounded_channel(),
++            #[cfg(test)]
++            published_history: Vec::new(),
++            pending_outputs: PendingOutputs::default(),
++            pending_output_bytes: 0,
++            unframed_echo_bytes: 0,
++            pending_echo_growth: None,
++            peer_fence: None,
++            local_fence: None,
++            sent_drain_proof: false,
++            quiesce: QuiesceStep::Idle,
++            pending_retire: None,
++            pending_forgets: BTreeMap::new(),
++            pending_http_reclaims: BTreeSet::new(),
++            due_readers: Vec::new(),
++            due_proofs: Vec::new(),
++            status_due: false,
++            open_retention_exhausted_since: None,
++            open_retention_paused_at: None,
++            #[cfg(test)]
++            read_gate_probe: read_gate_probe.clone(),
++            forgotten_stream_through: 0,
++            retired_streams: RetiredStreamIds::default(),
++            peer_fence_message_id: None,
++            rotation_started: Instant::now(),
++            rotations_completed: 0,
++            recoveries_completed: 0,
++            socket_receive_timeouts: 0,
++            relay_stopping: None,
++            late_candidate_readiness_ignored: 0,
++            unneeded_resets: 0,
++            status_projection,
++            status,
++            cancellation: cancellation.clone(),
++            control_local_addr,
+         },
+-        pending_authorization_refresh: None,
+-        remaining_http_refreshes: None,
+-        admission: Admission::Open,
+-        auth_expired_streams: 0,
+-        open_refusals_sent: crate::OpenRefusalCounts::default(),
+-        #[cfg(test)]
+-        expire_stream_calls: 0,
+-        #[cfg(test)]
+-        published_statuses: mpsc::unbounded_channel(),
+-        #[cfg(test)]
+-        published_history: Vec::new(),
+-        pending_outputs: PendingOutputs::default(),
+-        pending_output_bytes: 0,
+-        unframed_echo_bytes: 0,
+-        pending_echo_growth: None,
+-        peer_fence: None,
+-        local_fence: None,
+-        sent_drain_proof: false,
+-        quiesce: QuiesceStep::Idle,
+-        pending_retire: None,
+-        pending_forgets: BTreeMap::new(),
+-        pending_http_reclaims: BTreeSet::new(),
+-        due_readers: Vec::new(),
+-        due_proofs: Vec::new(),
+-        status_due: false,
+-        open_retention_exhausted_since: None,
+-        open_retention_paused_at: None,
+-        #[cfg(test)]
+-        read_gate_probe: read_gate_probe.clone(),
+-        forgotten_stream_through: 0,
+-        retired_streams: RetiredStreamIds::default(),
+-        peer_fence_message_id: None,
+-        rotation_started: Instant::now(),
+-        rotations_completed: 0,
+-        recoveries_completed: 0,
+-        socket_receive_timeouts: 0,
+-        relay_stopping: None,
+-        late_candidate_readiness_ignored: 0,
+-        unneeded_resets: 0,
+-        status_projection,
+-        status,
+-        cancellation: cancellation.clone(),
+-        control_local_addr,
+-    };
++    );
+     actor.publish_status();
+     #[cfg(test)]
+     tests::c240_actor_loop::observe(&actor, None);

@@ -8798,3 +8798,29 @@ deferred binary directory under a two-CPU MBX reservation.
 [Raw samples](evidence/mesh/exit-deferred-device-key/first-poll/rows.jsonl)
 [Summary](evidence/mesh/exit-deferred-device-key/first-poll/summary.csv)
 [Build and run pins](evidence/mesh/exit-deferred-device-key/first-poll/pins.json)
+
+#### Check exit actor placement during the first echo
+
+The [actor trial](evidence/mesh/exit-deferred-device-key/actor-placement/actor-placement.patch)
+uses `Box::write` for the exit's session actor state inside the
+already boxed Tokio task. The release compiler reserves 17,376
+bytes in its linked session poll, up from 12,400 bytes in the pinned
+deferred control. The totals include saved registers and the
+stack-probe decrements in the [linked prologues](evidence/mesh/exit-deferred-device-key/actor-placement/prologues.txt).
+
+Each of the three reconstructed fixtures matched the deferred
+control's phase counts. The exit touched 32 KiB at first poll
+entry, 48 KiB after the first poll and during authenticated idle,
+and 64 KiB after the warm-up echo, with streams open and after close.
+All 3,072 exchanges verified and the three Redis namespaces were
+deleted. The trial remains experimental.
+
+Apply the actor placement patch on top of the exact deferred exit
+and extended marker used above. Keep the relay and MCP fixture
+unchanged. Use the previous fixture driver for the three repeats
+and pass both pinned exit executable paths to
+[the prologue extractor](evidence/mesh/exit-deferred-device-key/actor-placement/actor-frame.py).
+
+[Raw samples](evidence/mesh/exit-deferred-device-key/actor-placement/rows.jsonl)
+[Summary](evidence/mesh/exit-deferred-device-key/actor-placement/summary.csv)
+[Build and run pins](evidence/mesh/exit-deferred-device-key/actor-placement/pins.json)

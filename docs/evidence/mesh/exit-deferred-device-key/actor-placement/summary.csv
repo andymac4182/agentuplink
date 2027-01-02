@@ -1,0 +1,4 @@
+repeat,verified_exchanges,join_kib,first_poll_entry_kib,first_poll_exit_kib,before_warmup_kib,ready_kib,open_kib,closed_kib
+1,1024,32,32,48,48,64.0,64.0,64.0
+2,1024,32,32,48,48,64.0,64.0,64.0
+3,1024,32,32,48,48,64.0,64.0,64.0
