@@ -1544,3 +1544,22 @@ also puts synchronous handler work on the H2 driver’s task, so a
 blocking handler can delay other requests on its connection in this
 design. The shipped implementation retains separately scheduled
 request tasks.
+
+### Queue H2 DATA under the capacity poll lock
+
+The [h2 0.4.21 patch](experiments/h2-send-capacity-dependency.patch)
+queues a bounded slice of an already charged DATA chunk under the
+same lock that observes its send grant. A pending or closed window
+leaves the input bytes untouched. The [Meshmallow patch](experiments/h2-send-capacity-mesh.patch)
+uses the new operation with the existing reservation size, timeout
+and reset classification. End-of-stream remains a separate operation.
+
+Apply the dependency patch to a local copy of h2 0.4.21 and point
+Cargo at that copy with a local `[patch.crates-io]` entry. Apply the
+Meshmallow patch on `d26d074c8` with `git apply --unidiff-zero`. For
+the control use `--include=Cargo.lock` so both binaries resolve the
+same local h2 source. The control is `ba61748d4` and the candidate
+is `b0121f1bf` in the experiment checkout.
+
+Workspace formatting and strict focused Clippy passed on the
+candidate. The socket suite and the matched comparison are pending.

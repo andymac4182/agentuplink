@@ -1,0 +1,53 @@
+--- a/src/share.rs
++++ b/src/share.rs
+@@ -217,0 +218,14 @@
++}
++
++impl SendStream<Bytes> {
++    /// Queues up to the assigned send capacity from a previously reserved chunk.
++    ///
++    /// Leaves the chunk unchanged while capacity is pending or the stream is closed.
++    #[doc(hidden)]
++    pub fn poll_send_data(
++        &mut self,
++        cx: &mut Context<'_>,
++        data: &mut Bytes,
++    ) -> Poll<Option<Result<(), crate::Error>>> {
++        self.inner.poll_send_data(cx, data).map_err(Into::into)
++    }
+--- a/src/proto/streams/streams.rs
++++ b/src/proto/streams/streams.rs
+@@ -1197,0 +1198,33 @@
++impl StreamRef<Bytes> {
++    pub(crate) fn poll_send_data(
++        &mut self,
++        cx: &Context<'_>,
++        data: &mut Bytes,
++    ) -> Poll<Option<Result<(), UserError>>> {
++        let mut me = self.opaque.inner.lock().unwrap();
++        let me = &mut *me;
++        let mut stream = me.store.resolve(self.opaque.key);
++        let actions = &mut me.actions;
++        let capacity = match actions.send.poll_capacity(cx, &mut stream) {
++            Poll::Pending => return Poll::Pending,
++            Poll::Ready(None) => return Poll::Ready(None),
++            Poll::Ready(Some(Err(error))) => return Poll::Ready(Some(Err(error))),
++            Poll::Ready(Some(Ok(capacity))) => capacity as usize,
++        };
++        let length = capacity.min(data.len());
++        if length == 0 {
++            return Poll::Ready(Some(Ok(())));
++        }
++
++        let mut send_buffer = self.send_buffer.inner.lock().unwrap();
++        let part = data.split_to(length);
++        let result = me.counts.transition(stream, |counts, stream| {
++            let frame = frame::Data::new(stream.id, part);
++            actions
++                .send
++                .send_data(frame, &mut send_buffer, stream, counts, &mut actions.task)
++        });
++        Poll::Ready(Some(result))
++    }
++}
++
