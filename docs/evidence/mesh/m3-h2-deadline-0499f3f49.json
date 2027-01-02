@@ -1,0 +1,56 @@
+{
+  "cargo_build_jobs": 1,
+  "cloud_case_receipts": 40,
+  "credit": {
+    "early_response_markers": 1,
+    "failed": 1,
+    "ignored": 0,
+    "passed": 2,
+    "phase_events": {
+      "http_forward_actor_carrier_reset": 2,
+      "http_forward_owner_request_ingress_ended": 2
+    },
+    "phase_events_during_early_response": {},
+    "rotation_bytes_held_at_freeze": 983280,
+    "rotation_completed": 9,
+    "rotation_peak_device_sockets": 3,
+    "saturation_failure": {
+      "cancel_device_request_heads": 0,
+      "cancelled_dispatches": 141,
+      "cancelled_exchanges": 140,
+      "cancelled_handlers_observed": 140,
+      "exit_window_kib": 1024,
+      "expected_cancel_device_request_heads": 1,
+      "relay_window_kib": 1024
+    }
+  },
+  "end": "2027-01-02T11:22:50.392936+00:00",
+  "exchange_log_enabled": true,
+  "exit_status": 101,
+  "log_sha256": "628e983697d5d06632128638ff2f66784c21700147959db0fcaa7acf5f837761",
+  "platform": "macOS arm64",
+  "redis_shutdown_logged": true,
+  "registered_suite_passed": false,
+  "revision": "0499f3f49c587974130332551e6293b643437a15",
+  "rotation": {
+    "early_response_markers": 1,
+    "phase_events": {
+      "http_forward_actor_carrier_reset": 2,
+      "http_forward_owner_request_ingress_ended": 2
+    },
+    "phase_events_during_early_response": {}
+  },
+  "rust_toolchain": "1.100.1",
+  "schema_version": 1,
+  "stages_started": [
+    "build",
+    "real-path",
+    "long-lived",
+    "rotation",
+    "cloud",
+    "isolation",
+    "residue",
+    "credit"
+  ],
+  "start": "2027-01-02T11:09:48.437981+00:00"
+}

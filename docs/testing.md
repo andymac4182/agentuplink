@@ -4553,6 +4553,17 @@ rotations, held 983,280 bytes at freeze and peaked at three device
 sockets. It emitted no early-response interruption or pressure warning.
 The replay completed and its Redis fixture shut down.
 
+The [registered replay on the H2 deadline candidate](evidence/mesh/m3-h2-deadline-0499f3f49.json)
+reached both early-response scenarios without the archived reset. The
+negotiated-credit rotation completed nine rotations, held 983,280
+bytes at freeze, and peaked at three device sockets. The registered
+suite still failed in the separate saturation test with 1 MiB windows
+on both sides. The matched interrupted-response device record had
+zero request heads where the fixture required one. The same run
+observed 141 owner dispatches for the 140 subsequent cancellations
+and the initial interrupted response. The source records those
+witnesses separately. [Pinned evidence collection](https://github.com/andymac4182/agentuplink/blob/0499f3f49c587974130332551e6293b643437a15/crates/tunnel-test-harness/src/production_cluster/http_forward_real_path.rs#L1534-L1644).
+
 ## MCP through the real cluster (`verify-m3-mcp-cloud-client`)
 
 ```sh
