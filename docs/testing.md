@@ -4492,6 +4492,20 @@ connection termination and stream errors open.
 [Rotation gate budgets](https://github.com/andymac4182/agentuplink/blob/b6967e341d4b8d9c5b70108b438c5e9636748235/crates/tunnel-test-harness/src/production_cluster/http_forward_rotation.rs#L535-L556)
 and [peer body deadline selection](https://github.com/andymac4182/agentuplink/blob/b6967e341d4b8d9c5b70108b438c5e9636748235/crates/tunnel-cluster-runtime/src/peer_runtime/wire.rs#L321-L373).
 
+The captured RESET reason, 4004, is the protocol's adapter-failure code.
+The archived owner actor uses ordinary cancellation when it closes an
+unfinished HTTP stream without a previous RESET. It uses adapter failure
+if connector-to-relay DATA is already being discarded. Separately, the
+owner peer pump translates an inbound carrier ending without FIN or
+RESET into `StreamInterrupted`, which the actor carrier also maps to
+4004. A refused actor DATA write can request the same code. The recorded
+reason narrows the next replay to these boundaries but does not identify
+which boundary fired first. The archived forgotten-stream record contains
+only identifiers, so it adds no terminal cause.
+[Owner actor close](https://github.com/andymac4182/agentuplink/blob/b6967e341d4b8d9c5b70108b438c5e9636748235/crates/tunnel-relay-engine/src/actor/dispatch/streams.rs#L1122-L1156),
+[peer receive termination](https://github.com/andymac4182/agentuplink/blob/b6967e341d4b8d9c5b70108b438c5e9636748235/crates/tunnel-relay-engine/src/http/forward/remote.rs#L734-L755),
+and [actor write refusal](https://github.com/andymac4182/agentuplink/blob/b6967e341d4b8d9c5b70108b438c5e9636748235/crates/tunnel-relay-engine/src/http/forward/actor_carrier.rs#L82-L119).
+
 The [diagnostic patch](experiments/m3-original-reset-diagnostics.patch)
 applies to that revision and reconstructs the tested tree at `7ac5b51c7`.
 It adds operation-correlated actor reset and write-refusal events,
