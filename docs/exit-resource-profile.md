@@ -8017,3 +8017,25 @@ python3 -IB scripts/compare_auth_resources.py   docs/evidence/mesh/published-res
 [Fivefold checker](evidence/mesh/published-resource-e3ebfcbde/fivefold.txt)
 [Host and process checks](evidence/mesh/published-resource-e3ebfcbde/host.txt)
 [Binary hashes](evidence/mesh/published-resource-e3ebfcbde/binaries.sha256)
+
+#### Endpoint limits in the published fivefold score
+
+Individual medians from the same 16 runs show how the remaining
+instruction gap is split. Each endpoint on its own already exceeds
+the combined fivefold instruction limit at both sizes. Even if all
+traffic-path instructions disappeared in one endpoint, a reduction
+in the other would still be necessary.
+
+| Workload | Relay instructions/exchange | Exit instructions/exchange | Combined instruction limit | Ready heap above the combined open-heap limit |
+| --- | ---: | ---: | ---: | ---: |
+| 32 × 16 KiB | 410,967 | 230,809 | 153,091 | 89,978 |
+| 64 × 1 KiB | 116,747 | 61,283 | 42,190 | 68,051 |
+
+Ready heap also exceeds the corresponding open-heap target before
+any consumer streams open. The two endpoints have already touched
+240 KiB of stack at the ready barrier in each tested case, against
+a combined target of 108.8 KiB. Stream-only changes therefore leave
+both memory targets out of reach on this release. Candidate work
+needs to account for allocation and stack use during startup and
+readiness as well as the per-connection and per-stream owners.
+[Published score samples](evidence/mesh/published-resource-e3ebfcbde/paired.csv)
