@@ -7829,3 +7829,16 @@ WebSocket path must consume both slices in order under its existing
 output bound. Fallback transports can use the contiguous encoding.
 Carrier replacement, partial writes and close barriers need live
 coverage before a paired resource comparison.
+
+The [borrowed WebSocket write patch](experiments/websocket-binary-parts.patch)
+on the shared replay candidate implements the next boundary in vendored
+Tungstenite at `adbd8fce707fb6193d1f2e511c30967f74ca93a3`.
+It checks the queued prefix and complete frame size before appending the
+WebSocket header and both slices. It uses the existing write threshold and
+pending control-frame handling. Once appended, an I/O error can leave an
+unsent suffix in the codec. A capacity rejection leaves the slices eligible
+for retry. Client writes continue to use the masking path.
+
+The draft adds tests for canonical wire bytes, queue capacity, partial
+writes, automatic Pong and rejection after Close. Patch application was
+checked. The Rust tests and the Tokio and Axum integration are pending.

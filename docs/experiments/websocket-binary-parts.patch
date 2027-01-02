@@ -1,0 +1,386 @@
+diff --git a/vendor/tungstenite/src/protocol/frame/mod.rs b/vendor/tungstenite/src/protocol/frame/mod.rs
+index 783513d67..cd3f2c31f 100644
+--- a/vendor/tungstenite/src/protocol/frame/mod.rs
++++ b/vendor/tungstenite/src/protocol/frame/mod.rs
+@@ -14,7 +14,7 @@ pub use self::{
+
+ use crate::{
+     error::{CapacityError, Error, ProtocolError, Result},
+-    protocol::frame::mask::apply_mask,
++    protocol::{frame::mask::apply_mask, BinaryPartsWriteError, Role},
+     Message,
+ };
+ use bytes::BytesMut;
+@@ -398,6 +398,64 @@ impl FrameCodec {
+         }
+     }
+
++    /// Append the canonical unmasked binary frame header and two borrowed
++    /// payload pieces directly to the bounded output buffer.
++    ///
++    /// Client role is rejected because this path does not mask client frames.
++    /// `WriteBufferFull` means the codec is unchanged and the caller still owns
++    /// both borrowed slices. Once the bytes are appended, a later I/O error
++    /// leaves the unsent suffix in this codec, so the caller must not retry the
++    /// same pieces. This method never constructs or returns a `Message`.
++    pub(super) fn buffer_unmasked_binary_parts<Stream>(
++        &mut self,
++        stream: &mut Stream,
++        role: Role,
++        tunnel_header: &[u8],
++        body: &[u8],
++    ) -> std::result::Result<(), BinaryPartsWriteError>
++    where
++        Stream: Write,
++    {
++        if role != Role::Server {
++            return Err(BinaryPartsWriteError::UnsupportedRole);
++        }
++
++        let payload_len = tunnel_header
++            .len()
++            .checked_add(body.len())
++            .ok_or(BinaryPartsWriteError::WebSocket(Error::Capacity(
++                CapacityError::MessageTooLong {
++                    size: usize::MAX,
++                    max_size: self.max_out_buffer_len,
++                },
++            )))?;
++        let mut header = FrameHeader::default();
++        header.opcode = coding::OpCode::Data(coding::Data::Binary);
++        let header_len = header.len(payload_len as u64);
++        let frame_len = header_len
++            .checked_add(payload_len)
++            .ok_or(BinaryPartsWriteError::WebSocket(Error::Capacity(
++                CapacityError::MessageTooLong {
++                    size: usize::MAX,
++                    max_size: self.max_out_buffer_len,
++                },
++            )))?;
++        let remaining = self.max_out_buffer_len.saturating_sub(self.out_buffer.len());
++        if frame_len > remaining {
++            return Err(BinaryPartsWriteError::WriteBufferFull);
++        }
++
++        self.out_buffer.reserve(frame_len);
++        header.format(payload_len as u64, &mut self.out_buffer)?;
++        self.out_buffer.extend_from_slice(tunnel_header);
++        self.out_buffer.extend_from_slice(body);
++
++        if self.out_buffer.len() > self.out_buffer_write_len {
++            self.write_out_buffer(stream)?;
++        }
++        Ok(())
++    }
++
+     fn write_immediate(
+         &mut self,
+         stream: &mut impl Write,
+@@ -452,8 +510,11 @@ mod tests {
+
+     use crate::error::{CapacityError, Error};
+
+-    use super::{Frame, FrameCodec, FrameSocket, Read, Result, KEPT_OUT_BUFFER};
++    use super::{
++        BinaryPartsWriteError, Frame, FrameCodec, FrameSocket, Read, Result, KEPT_OUT_BUFFER,
++    };
+
++    use crate::protocol::Role;
+     use std::io::Cursor;
+
+     #[test]
+@@ -502,6 +563,183 @@ mod tests {
+         assert_eq!(buf, vec![0x89, 0x02, 0x04, 0x05, 0x8a, 0x01, 0x01]);
+     }
+
++    #[test]
++    fn binary_parts_match_canonical_binary_frames_and_reject_client_role() {
++        use super::coding::{Data, OpCode};
++
++        for payload_len in [0, 125, 126, 16 * 1024, usize::from(u16::MAX) + 1] {
++            let payload = vec![0x5a; payload_len];
++            let split = payload.len().min(37);
++            let (tunnel_header, body) = payload.split_at(split);
++            let mut expected = Vec::new();
++            Frame::message(payload.clone(), OpCode::Data(Data::Binary), true)
++                .format(&mut expected)
++                .unwrap();
++
++            let mut codec = FrameCodec::new(payload_len + 32);
++            codec.set_max_out_buffer_len(expected.len());
++            codec.set_out_buffer_write_len(usize::MAX);
++            let mut stream = Vec::new();
++            assert!(matches!(
++                codec.buffer_unmasked_binary_parts(
++                    &mut stream,
++                    Role::Server,
++                    tunnel_header,
++                    body,
++                ),
++                Ok(())
++            ));
++            assert!(stream.is_empty());
++            assert_eq!(codec.out_buffer, expected);
++            codec.write_out_buffer(&mut stream).unwrap();
++            assert_eq!(stream, expected);
++
++            let mut client_codec = FrameCodec::new(payload_len + 32);
++            let mut client_stream = Vec::new();
++            assert!(matches!(
++                client_codec.buffer_unmasked_binary_parts(
++                    &mut client_stream,
++                    Role::Client,
++                    tunnel_header,
++                    body,
++                ),
++                Err(BinaryPartsWriteError::UnsupportedRole)
++            ));
++            assert!(client_codec.out_buffer.is_empty());
++            assert!(client_stream.is_empty());
++        }
++    }
++
++    #[test]
++    fn binary_parts_buffer_full_keeps_input_and_existing_prefix_retryable() {
++        use super::coding::{Data, OpCode};
++
++        let tunnel_header = b"tunnel-header";
++        let body = b"payload-body";
++        let payload = [tunnel_header.as_slice(), body.as_slice()].concat();
++        let mut expected_frame = Vec::new();
++        Frame::message(payload.clone(), OpCode::Data(Data::Binary), true)
++            .format(&mut expected_frame)
++            .unwrap();
++        let prefix = [0x89, 1, 0x7f];
++
++        let mut codec = FrameCodec::new(1024);
++        codec.set_out_buffer_write_len(usize::MAX);
++        codec.set_max_out_buffer_len(prefix.len() + expected_frame.len() - 1);
++        let mut stream = Vec::new();
++        codec
++            .buffer_frame(&mut stream, Frame::ping(vec![0x7f]))
++            .unwrap();
++        assert_eq!(codec.out_buffer, prefix);
++
++        let error = codec
++            .buffer_unmasked_binary_parts(
++                &mut stream,
++                Role::Server,
++                tunnel_header,
++                body,
++            )
++            .expect_err("the queued prefix leaves too little room");
++        assert!(matches!(error, BinaryPartsWriteError::WriteBufferFull));
++        assert_eq!(codec.out_buffer, prefix);
++        assert!(stream.is_empty());
++        assert_eq!(tunnel_header, b"tunnel-header");
++        assert_eq!(body, b"payload-body");
++
++        codec.set_max_out_buffer_len(prefix.len() + expected_frame.len());
++        assert!(matches!(
++            codec.buffer_unmasked_binary_parts(
++                &mut stream,
++                Role::Server,
++                tunnel_header,
++                body,
++            ),
++            Ok(())
++        ));
++        assert_eq!(
++            codec.out_buffer,
++            [prefix.as_slice(), expected_frame.as_slice()].concat()
++        );
++    }
++
++    #[test]
++    fn binary_parts_retain_only_the_unsent_suffix_after_short_writes() {
++        use std::io::{self, ErrorKind, Write};
++
++        struct Short {
++            written: Vec<u8>,
++            limit: usize,
++            zero: bool,
++        }
++        impl Write for Short {
++            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
++                if self.written.len() == self.limit {
++                    if self.zero {
++                        return Ok(0);
++                    }
++                    return Err(ErrorKind::WouldBlock.into());
++                }
++                let n = buf.len().min(7).min(self.limit - self.written.len());
++                self.written.extend_from_slice(&buf[..n]);
++                Ok(n)
++            }
++            fn flush(&mut self) -> io::Result<()> {
++                Ok(())
++            }
++        }
++
++        let tunnel_header = [0xa5; 37];
++        let body = [0x5a; 1024];
++        let payload = [tunnel_header.as_slice(), body.as_slice()].concat();
++        let mut wire = Vec::new();
++        Frame::message(
++            payload,
++            super::coding::OpCode::Data(super::coding::Data::Binary),
++            true,
++        )
++        .format(&mut wire)
++        .unwrap();
++
++        for limit in [0, 1, 3, 4, 5, 21, wire.len() - 1, wire.len()] {
++            for zero in [false, true] {
++                let mut stream = Short {
++                    written: Vec::new(),
++                    limit,
++                    zero,
++                };
++                let mut codec = FrameCodec::new(2048);
++                codec.set_out_buffer_write_len(0);
++                let result = codec.buffer_unmasked_binary_parts(
++                    &mut stream,
++                    Role::Server,
++                    &tunnel_header,
++                    &body,
++                );
++                if limit == wire.len() {
++                    assert!(matches!(result, Ok(())));
++                    assert_eq!(codec.out_buffer.capacity(), 0);
++                } else {
++                    let kind = if zero {
++                        ErrorKind::ConnectionReset
++                    } else {
++                        ErrorKind::WouldBlock
++                    };
++                    assert!(matches!(
++                        result,
++                        Err(BinaryPartsWriteError::WebSocket(Error::Io(error))) if error.kind() == kind
++                    ));
++                }
++                assert_eq!(stream.written, wire[..limit]);
++                assert_eq!(codec.out_buffer, wire[limit..]);
++
++                stream.limit = usize::MAX;
++                codec.write_out_buffer(&mut stream).unwrap();
++                assert_eq!(stream.written, wire);
++                assert_eq!(codec.out_buffer.capacity(), 0);
++            }
++        }
++    }
++
+     #[test]
+     fn immediate_writes_retain_only_the_unsent_suffix_after_a_short_write() {
+         use std::io::{self, ErrorKind, Write};
+diff --git a/vendor/tungstenite/src/protocol/mod.rs b/vendor/tungstenite/src/protocol/mod.rs
+index 54cc1e8a0..577d4d727 100644
+--- a/vendor/tungstenite/src/protocol/mod.rs
++++ b/vendor/tungstenite/src/protocol/mod.rs
+@@ -32,6 +32,23 @@ pub enum Role {
+     Client,
+ }
+
++/// Failure to write the two parts of an unmasked binary message.
++#[derive(Debug)]
++pub enum BinaryPartsWriteError {
++    /// This connection is a client and must mask outbound frames.
++    UnsupportedRole,
++    /// Neither part was accepted. Flush pending output before retrying.
++    WriteBufferFull,
++    /// A protocol or transport error. A transport error can follow acceptance.
++    WebSocket(Error),
++}
++
++impl From<Error> for BinaryPartsWriteError {
++    fn from(error: Error) -> Self {
++        Self::WebSocket(error)
++    }
++}
++
+ /// The configuration for WebSocket connection.
+ ///
+ /// # Example
+@@ -305,6 +322,19 @@ impl<Stream: Read + Write> WebSocket<Stream> {
+         self.context.write(&mut self.socket, message)
+     }
+
++    /// Write two slices as a single unmasked server binary message.
++    ///
++    /// Flush after writing a batch. Only `WriteBufferFull` permits resubmitting
++    /// the same parts. In particular, `WouldBlock` may leave accepted bytes
++    /// pending in the socket, which must be driven by flushing.
++    pub fn write_unmasked_binary_parts(
++        &mut self,
++        header: &[u8],
++        body: &[u8],
++    ) -> std::result::Result<(), BinaryPartsWriteError> {
++        self.context.write_unmasked_binary_parts(&mut self.socket, header, body)
++    }
++
+     /// Flush writes.
+     ///
+     /// Ensures all messages previously passed to [`write`](Self::write) and automatic
+@@ -526,6 +556,30 @@ impl WebSocketContext {
+         Ok(())
+     }
+
++    /// Write two slices as a single unmasked server binary message.
++    ///
++    /// Uses the same automatic Pong and Close handling as ordinary writes.
++    /// See [`WebSocket::write_unmasked_binary_parts`] for retry semantics.
++    pub fn write_unmasked_binary_parts<Stream>(
++        &mut self,
++        stream: &mut Stream,
++        header: &[u8],
++        body: &[u8],
++    ) -> std::result::Result<(), BinaryPartsWriteError>
++    where
++        Stream: Read + Write,
++    {
++        self.state.check_not_terminated()?;
++        if !self.state.is_active() {
++            return Err(Error::Protocol(ProtocolError::SendAfterClosing).into());
++        }
++        self.frame.buffer_unmasked_binary_parts(stream, self.role, header, body)?;
++        if self._write(stream, None)? {
++            self.flush(stream)?;
++        }
++        Ok(())
++    }
++
+     /// Flush writes.
+     ///
+     /// Ensures all messages previously passed to [`write`](Self::write) and automatically
+@@ -866,8 +920,8 @@ impl<T> CheckConnectionReset for Result<T> {
+
+ #[cfg(test)]
+ mod tests {
+-    use super::{Message, Role, WebSocket, WebSocketConfig};
+-    use crate::error::{CapacityError, Error};
++    use super::{BinaryPartsWriteError, Message, Role, WebSocket, WebSocketConfig};
++    use crate::error::{CapacityError, Error, ProtocolError};
+
+     use std::{io, io::Cursor};
+
+@@ -888,6 +942,20 @@ mod tests {
+         }
+     }
+
++    #[test]
++    fn binary_parts_preserve_automatic_pong_and_reject_after_close() {
++        let ping = vec![0x89, 0x81, 0x01, 0x02, 0x03, 0x04, b'p' ^ 0x01];
++        let mut socket = WebSocket::from_raw_socket(Cursor::new(ping.clone()), Role::Server, None);
++        assert_eq!(socket.read().unwrap(), Message::Ping(b"p".as_slice().into()));
++        socket.write_unmasked_binary_parts(b"h", b"body").unwrap();
++        assert_eq!(&socket.get_ref().get_ref()[ping.len()..], b"\x82\x05hbody\x8a\x01p");
++        socket.close(None).unwrap();
++        assert!(matches!(
++            socket.write_unmasked_binary_parts(b"h", b"body"),
++            Err(BinaryPartsWriteError::WebSocket(Error::Protocol(ProtocolError::SendAfterClosing)))
++        ));
++    }
++
+     #[test]
+     fn receive_messages() {
+         let incoming = Cursor::new(vec![
