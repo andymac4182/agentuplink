@@ -1498,4 +1498,17 @@ four authenticated TCP tests passed. The library regression covers
 a held local permit with no active H2 stream, a live stream that can
 finish, early and late waiters, and retirement. Both optimized
 binaries are [checksum-pinned](evidence/mesh-mixed/h2-wave4-goaway-latch-pins.json).
-The matched throughput comparison is pending.
+
+The [matched comparison](evidence/mesh-mixed/h2-wave4-goaway-latch.json)
+validated all 32 windows, with 2,368,307 in-window operations and 256
+during drain. The largest cohort had 78,231 verified operations.
+All 64 process checks before and after windows found no competing
+build process.
+
+| Workload | Conditional median isolated/shared | Unconditional median isolated/shared | Pairs at 95%, conditional to unconditional | Paired isolated rate change | Paired shared rate change |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Upload | 93.42% | 92.18% | 0 to 0 of 4 | −2.45% | −1.22% |
+| Download | 93.74% | 93.43% | 1 to 0 of 4 | +0.91% | +0.61% |
+
+The unconditional candidate remains experimental. The eight targeted
+floors and the full 14-profile holdout remain open.

@@ -21,5 +21,5 @@
     "h2-wave4-goaway-latch-agentuplink.patch": "7c063b27e704db32d953e1cd576a61ca75c60876ef80a6363e82a88a98ffdc9b",
     "h2-wave4-goaway-latch-dependency.patch": "0538687d4a3817300359e31a491fce3a273e92706dc7c13a8fac6acd3f1f1bea"
   },
-  "score": "pending"
+  "score": "h2-wave4-goaway-latch.json"
 }
