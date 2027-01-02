@@ -8550,3 +8550,42 @@ Replay `scripts/compare_auth_resources.py` with the paired CSV and
 [Checker output](evidence/mesh/exit-deferred-device-key/comparison.txt)
 [Host and aborted first-arm receipt](evidence/mesh/exit-deferred-device-key/paired-host.txt)
 [Matched executable and bridge hashes](evidence/mesh/exit-deferred-device-key/paired-binaries.sha256)
+
+#### Check the exit stack before the first TLS response
+
+The [paired startup probe](evidence/mesh/exit-deferred-device-key/pre-tls/exit-pre-tls-stacks.py)
+uses the exact authenticated comparison binaries. It stops its own
+disposable relay after the listener comes up, starts the exit, and
+waits for the exit's established TCP connection to that listener.
+The stopped relay cannot respond to the handshake at this barrier.
+The fixture resumes the relay in its cleanup scope and follows the
+same exit through authenticated readiness and the consumer workload.
+The TCP endpoint, credentials, and protection settings are the
+ones used by the ordinary local fixture.
+
+All six untimed fixtures verified 6,144 exchanges in total and
+deleted their six Redis namespaces. They used 64 streams, 1 KiB
+bodies and 16 verified exchanges per stream.
+
+| Exit stack observation | Published | Deferred bridge |
+|---|---:|---:|
+| Before TLS response, main stack | 64 KiB | 32 KiB |
+| Before TLS response, bootstrap stack | 112 KiB | 112 KiB |
+| Authenticated ready, total | 64 KiB | 64 KiB |
+| Streams open or closed, total | 64 KiB | 64 KiB |
+
+Each pair showed the same values. The deferred exit keeps the
+32 KiB main-stack saving through configuration and the first device
+TCP connection. The saving is gone at authenticated readiness. The
+measurement brackets the transition after the first connection and
+before the authenticated-ready sample. It does not isolate the
+operation responsible for the additional pages or measure transient
+peak use.
+
+With the binary directories pinned as above, invoke the probe with
+the repository root, the control directory and the candidate
+directory under a two-CPU MBX reservation. Use the standard matched
+checker for the four-metric score.
+
+[Phase samples](evidence/mesh/exit-deferred-device-key/pre-tls/rows.jsonl)
+[Host and run window](evidence/mesh/exit-deferred-device-key/pre-tls/host.txt)
