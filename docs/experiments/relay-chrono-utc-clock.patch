@@ -1,0 +1,77 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 741bac660..0b45e75c1 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -187,0 +188,2 @@ serde = { version = "1.0.230", features = ["derive"] }
++# Keep UTC now() and Chrono’s WASM clock while omitting local timezone discovery.
++chrono = { version = "0.4.46", default-features = false, features = ["now", "wasmbind"] }
+diff --git a/crates/t3-connect/Cargo.toml b/crates/t3-connect/Cargo.toml
+index 636746212..acf9633bd 100644
+--- a/crates/t3-connect/Cargo.toml
++++ b/crates/t3-connect/Cargo.toml
+@@ -15 +15 @@ bytes = "1.12.2"
+-chrono = { version = "0.4.46", features = ["clock", "serde"] }
++chrono = { workspace = true, features = ["serde"] }
+diff --git a/crates/tunnel-authority-core/Cargo.toml b/crates/tunnel-authority-core/Cargo.toml
+index fa13842b0..e9b9b07b9 100644
+--- a/crates/tunnel-authority-core/Cargo.toml
++++ b/crates/tunnel-authority-core/Cargo.toml
+@@ -12 +12 @@ base64 = "0.23.1"
+-chrono = { version = "0.4.46", features = ["clock", "serde"] }
++chrono = { workspace = true, features = ["serde"] }
+diff --git a/crates/tunnel-authority/Cargo.toml b/crates/tunnel-authority/Cargo.toml
+index 4fe8ea53f..88e71198c 100644
+--- a/crates/tunnel-authority/Cargo.toml
++++ b/crates/tunnel-authority/Cargo.toml
+@@ -11 +11 @@ publish = false
+-chrono = { version = "0.4.46", features = ["clock"] }
++chrono = { workspace = true }
+diff --git a/crates/tunnel-catalog/Cargo.toml b/crates/tunnel-catalog/Cargo.toml
+index 0e841f9d4..e47a45fc9 100644
+--- a/crates/tunnel-catalog/Cargo.toml
++++ b/crates/tunnel-catalog/Cargo.toml
+@@ -20 +20 @@ base64 = "0.23.1"
+-chrono = { version = "0.4.46", features = ["clock", "serde"] }
++chrono = { workspace = true, features = ["serde"] }
+diff --git a/crates/tunnel-cluster-runtime/Cargo.toml b/crates/tunnel-cluster-runtime/Cargo.toml
+index cf18e072b..0b730cb91 100644
+--- a/crates/tunnel-cluster-runtime/Cargo.toml
++++ b/crates/tunnel-cluster-runtime/Cargo.toml
+@@ -14 +14 @@ bytes = "1.12.2"
+-chrono = { version = "0.4.46", features = ["clock"] }
++chrono = { workspace = true }
+diff --git a/crates/tunnel-cluster/Cargo.toml b/crates/tunnel-cluster/Cargo.toml
+index ad6a7c2aa..ba77dfe8c 100644
+--- a/crates/tunnel-cluster/Cargo.toml
++++ b/crates/tunnel-cluster/Cargo.toml
+@@ -16 +16 @@ bytes = "1.12.2"
+-chrono = { version = "0.4.46", features = ["clock", "serde"] }
++chrono = { workspace = true, features = ["serde"] }
+diff --git a/crates/tunnel-public/Cargo.toml b/crates/tunnel-public/Cargo.toml
+index ee5ab8ad2..00cd81f3b 100644
+--- a/crates/tunnel-public/Cargo.toml
++++ b/crates/tunnel-public/Cargo.toml
+@@ -17 +17 @@ bytes = "1.12.2"
+-chrono = { version = "0.4.46", features = ["clock", "serde"] }
++chrono = { workspace = true, features = ["serde"] }
+diff --git a/crates/tunnel-relay-engine/Cargo.toml b/crates/tunnel-relay-engine/Cargo.toml
+index 6e0ed096f..e801d63a4 100644
+--- a/crates/tunnel-relay-engine/Cargo.toml
++++ b/crates/tunnel-relay-engine/Cargo.toml
+@@ -14 +14 @@ bytes = "1.12.2"
+-chrono = { version = "0.4.46", features = ["clock"] }
++chrono = { workspace = true }
+diff --git a/crates/tunnel-relay/Cargo.toml b/crates/tunnel-relay/Cargo.toml
+index 543dc809a..68ef70fb5 100644
+--- a/crates/tunnel-relay/Cargo.toml
++++ b/crates/tunnel-relay/Cargo.toml
+@@ -24 +24 @@ http = "1.6.0"
+-chrono = { version = "0.4.46", features = ["clock"] }
++chrono = { workspace = true }
+diff --git a/crates/tunnel-test-harness/Cargo.toml b/crates/tunnel-test-harness/Cargo.toml
+index daa040fe2..3ec157725 100644
+--- a/crates/tunnel-test-harness/Cargo.toml
++++ b/crates/tunnel-test-harness/Cargo.toml
+@@ -44 +44 @@ tracing = "0.1.45"
+-chrono = { version = "0.4.46", features = ["clock", "serde"] }
++chrono = { workspace = true, features = ["serde"] }

@@ -1,0 +1,30 @@
+{
+  "candidate": {
+    "patch_base": "f9320a65a4e3f93fe535272c18f8432ce80c70c4",
+    "revision": "c2bf431107c5d53d3755628a9e578352f37833da",
+    "sha256": "b12d2048bc8fd21b4f20b3c3c55f5faaeb6a57b1fc19ada917d4be543a89c4fd"
+  },
+  "candidate_direct_imports": [
+    "libiconv.2.dylib",
+    "libSystem.B.dylib"
+  ],
+  "candidate_version_loader_absent": [
+    "CoreFoundation.framework",
+    "CryptoKit.framework",
+    "Foundation.framework",
+    "Security.framework",
+    "libswiftCore.dylib"
+  ],
+  "candidate_version_loader_lines": 83,
+  "control": {
+    "revision": "200170694af2e15afaebc4d3fbaad7107d8d44ae",
+    "sha256": "ce41aa51ac8b90cf0e5d5ca7cfd07533106551828feb52459be36469c483b982"
+  },
+  "graph_checks": {
+    "linux_x86_64": 15,
+    "macos_arm64": 15
+  },
+  "runtime": "Process blocked on version output, no listeners or authentication",
+  "stack_probe_end_utc": "2027-01-02T02:23:03Z",
+  "stack_probe_start_utc": "2027-01-02T02:23:01Z"
+}

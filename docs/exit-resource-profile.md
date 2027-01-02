@@ -7519,3 +7519,30 @@ AGENTUPLINK_PROFILE_TLS_HELPER=1 cargo test -p tunnel-transport \
 The helper remains experimental. This qualification covers
 ownership and shutdown. A matched optimized release comparison and
 full authenticated rotation and recovery acceptance are pending.
+
+### Use UTC without platform timezone discovery in the relay
+
+The normal macOS relay graph reached CoreFoundation through
+Chrono’s platform timezone feature and `iana-time-zone`. The
+[experiment](experiments/relay-chrono-utc-clock.patch) shares Chrono 0.4.46 with
+defaults disabled and retains UTC time, WASM time support and each
+existing Serde feature. Apply with `git apply --unidiff-zero` at
+`f9320a65a`. The runtime sources and lock at that base match the
+ordinary `200170694` resource control.
+
+The candidate `c2bf43110` passed formatting, a locked optimized relay
+build and all 15 independent graph checks on each of the macOS arm64
+and Linux x86_64 targets. Its normal macOS relay graph resolved neither
+`iana-time-zone` nor `core-foundation-sys`. The built relay directly
+imports libiconv and libSystem. Its version loader trace contains no
+CoreFoundation, CryptoKit, Security, Foundation or Swift Core.
+
+The [executable pins](evidence/mesh/relay-chrono-utc-startup/pins.json)
+identify the ordinary control and candidate. Three socket-free
+version commands per binary used the same minimal environment. The
+[control](evidence/mesh/relay-chrono-utc-startup/control-version-stacks.jsonl)
+dirtied four 16 KiB main-stack pages each time. The
+[candidate](evidence/mesh/relay-chrono-utc-startup/candidate-version-stacks.jsonl)
+dirtied two each time. These are startup observations while version
+output was blocked. Listening, first TLS, authenticated steady state,
+and the fivefold resource criteria still need a matched comparison.
