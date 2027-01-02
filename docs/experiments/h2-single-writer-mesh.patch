@@ -1,0 +1,107 @@
+diff --git a/crates/mesh-transport/src/http2/queued.rs b/crates/mesh-transport/src/http2/queued.rs
+index 3aa563312..57e1879eb 100644
+--- a/crates/mesh-transport/src/http2/queued.rs
++++ b/crates/mesh-transport/src/http2/queued.rs
+@@ -6 +6,4 @@
+-use std::sync::Arc;
++use std::sync::{
++    Arc,
++    atomic::{AtomicUsize, Ordering},
++};
+@@ -11 +14,2 @@ use tokio::{
+-    sync::{OwnedSemaphorePermit, Semaphore},
++    sync::{Notify, Semaphore},
++    task::coop::cooperative,
+@@ -21 +25,20 @@ mod sender_window;
+-pub(super) struct SendQueue(Option<Arc<Semaphore>>);
++pub(super) struct SendQueue(Option<Arc<QueueCredit>>);
++
++struct QueueCredit {
++    available: AtomicUsize,
++    returned: Notify,
++}
++
++struct QueuePermit {
++    credit: Arc<QueueCredit>,
++    units: usize,
++}
++
++impl Drop for QueuePermit {
++    fn drop(&mut self) {
++        self.credit
++            .available
++            .fetch_add(self.units, Ordering::Release);
++        self.credit.returned.notify_one();
++    }
++}
+@@ -40,3 +63,6 @@ impl SendQueue {
+-        let queue = self
+-            .0
+-            .get_or_insert_with(|| Arc::new(Semaphore::new(capacity)));
++        let queue = self.0.get_or_insert_with(|| {
++            Arc::new(QueueCredit {
++                available: AtomicUsize::new(capacity),
++                returned: Notify::new(),
++            })
++        });
+@@ -50,5 +76,22 @@ impl SendQueue {
+-        let units = plan.permits.ok_or(Error::InvalidLimits)?;
+-        let permit = timeout_at(deadline, queue.clone().acquire_many_owned(units))
+-            .await
+-            .map_err(|_| Error::Timeout)?
+-            .map_err(|_| Error::StreamEnded)?;
++        let units = plan.permits.ok_or(Error::InvalidLimits)? as usize;
++        // The mutable sender permits only one acquirer. Retained DATA may
++        // return credit concurrently, but no other task can subtract it.
++        let permit = timeout_at(
++            deadline,
++            cooperative(async {
++                loop {
++                    if queue.available.load(Ordering::Acquire) >= units {
++                        queue.available.fetch_sub(units, Ordering::Relaxed);
++                        break QueuePermit {
++                            credit: Arc::clone(queue),
++                            units,
++                        };
++                    }
++                    // Notify retains one permit across the check-to-wait gap.
++                    // There is no second waiter that could take it.
++                    queue.returned.notified().await;
++                }
++            }),
++        )
++        .await
++        .map_err(|_| Error::Timeout)?;
+@@ -73 +116 @@ struct QueuedData {
+-    _permit: OwnedSemaphorePermit,
++    _permit: QueuePermit,
+@@ -122 +165 @@ mod tests {
+-    async fn timeout_and_cancellation_return_partial_permits_without_a_second_charge() {
++    async fn timeout_and_cancellation_leave_available_credit_for_the_next_write() {
+diff --git a/crates/mesh-transport/tests/http2_peer.rs b/crates/mesh-transport/tests/http2_peer.rs
+index 64b3e7214..c261286ac 100644
+--- a/crates/mesh-transport/tests/http2_peer.rs
++++ b/crates/mesh-transport/tests/http2_peer.rs
+@@ -13,0 +14 @@ use http::{Request, Response, StatusCode};
++use mesh_http::BodyBudget;
+@@ -759 +760,7 @@ async fn dropping_a_partial_request_write_resets_only_that_stream() -> TestResul
+-    let mut partial = Box::pin(send.send_chunk_until(
++    let budget = BodyBudget::new(
++        Arc::new(AtomicUsize::new(0)),
++        limits.max_chunk_bytes,
++        limits.max_chunk_bytes,
++        limits.max_chunk_bytes,
++    );
++    let mut partial = Box::pin(send.send_budgeted_chunk_until(
+@@ -761,0 +769 @@ async fn dropping_a_partial_request_write_resets_only_that_stream() -> TestResul
++        &budget,
+@@ -768,0 +777 @@ async fn dropping_a_partial_request_write_resets_only_that_stream() -> TestResul
++    assert_eq!(budget.stream_bytes(), limits.max_chunk_bytes);
+@@ -791,0 +801,7 @@ async fn dropping_a_partial_request_write_resets_only_that_stream() -> TestResul
++    tokio::time::timeout(Duration::from_secs(3), async {
++        while budget.stream_bytes() != 0 {
++            tokio::time::sleep(Duration::from_millis(1)).await;
++        }
++    })
++    .await?;
++    assert_eq!(budget.connection_bytes(), 0);

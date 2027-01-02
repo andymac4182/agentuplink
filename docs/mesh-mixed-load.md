@@ -1652,3 +1652,30 @@ checks were clear.
 Inline ownership cleared one of eight frozen floors. Both
 download arms missed all four floors. The native H2 charge change
 remains experimental, and the full isolation holdout stays open.
+
+### Track H2 queued DATA with a single-writer counter
+
+The [patch](experiments/h2-single-writer-mesh.patch) keeps per-sender
+byte capacity in an atomic counter. Only the mutable sender subtracts
+from it. DATA owners can return credit concurrently after returning
+the body charges, with one notification slot for the waiting sender.
+The original cooperative budget, deadline and weighted capacity still
+apply. The carrier continues to send `Bytes` and retains credit until
+the final owner drops. Apply with `git apply --unidiff-zero` at
+`ab6b3ffd3`. The candidate source is `749cc700e`.
+
+Workspace formatting, strict focused Clippy, four queue unit tests and
+eight authenticated socket tests passed. The budgeted partial-write
+test checks the held charge, release after reset and progress on a
+sibling stream. The [matched run](evidence/mesh-mixed/h2-single-writer.json)
+verified 2,494,278 operations in 32 four-second windows and 256 during
+drain. The largest verified cohort was 81,693, and all 64 process
+checks were clear.
+
+| Workload | Control median isolated/shared | Single writer median isolated/shared | Pairs at 95%, control to candidate | Paired isolated rate change | Paired shared rate change |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Upload | 93.19% | 93.58% | 0 to 0 of 4 | +0.37% | +0.20% |
+| Download | 93.03% | 92.64% | 0 to 0 of 4 | +0.29% | +0.89% |
+
+Both binaries missed all eight frozen floors. The counter remains
+experimental and the original holdout remains open.
