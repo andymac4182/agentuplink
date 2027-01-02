@@ -1635,4 +1635,6 @@ Workspace formatting, strict focused Clippy, five queue tests and
 eight authenticated socket tests passed. The partial-write regression
 holds a full chunk charge while the request is stalled, cancels the
 write, verifies that both counters return to zero, and completes a
-sibling request. The matched throughput comparison is pending.
+sibling request. Both locked release binaries passed checksum and
+frozen-policy preflight. The 32-window comparison is pending.
+[Build and binary checksums](evidence/mesh-mixed/h2-inline-data-build.json)

@@ -1,0 +1,20 @@
+{
+  "build_completed_at": "2027-01-02T09:01:04Z",
+  "candidate": {
+    "executable_sha256": "2eca75ed23c0c067e43598c6c225880bd5de36e9ee361d192d12479ed15e330e",
+    "socket_test_executable_sha256": "0e9ba5d4b990d317df4a2979f249b1c459ea1269bc69b9190a293fedb7fe19a3",
+    "source_revision": "4429f68e02c61addb10088bd85e89759e21f9638"
+  },
+  "checks": {
+    "authenticated_socket_tests_passed": 8,
+    "format": true,
+    "queue_tests_passed": 5,
+    "strict_clippy": true
+  },
+  "control": {
+    "executable_sha256": "6c3893b86834aac967b8a453116d212247609e0f1bab8955e84dfd1bb0a380b1",
+    "source_revision": "1b2888a0f3dc1a64731872debcee6846af8a8172"
+  },
+  "platform": "arm64 macOS",
+  "toolchain": "rustc-1.100.1"
+}
