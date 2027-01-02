@@ -1636,5 +1636,19 @@ eight authenticated socket tests passed. The partial-write regression
 holds a full chunk charge while the request is stalled, cancels the
 write, verifies that both counters return to zero, and completes a
 sibling request. Both locked release binaries passed checksum and
-frozen-policy preflight. The 32-window comparison is pending.
+frozen-policy preflight.
 [Build and binary checksums](evidence/mesh-mixed/h2-inline-data-build.json)
+
+The [matched run](evidence/mesh-mixed/h2-inline-data.json) verified
+2,504,431 operations in 32 four-second windows and 256 during drain.
+The largest cohort was 83,141 verified operations. All 64 process
+checks were clear.
+
+| Workload | Control median isolated/shared | Inline median isolated/shared | Pairs at 95%, control to inline | Paired isolated rate change | Paired shared rate change |
+| --- | ---: | ---: | ---: | ---: |
+| Upload | 93.05% | 93.48% | 0 to 1 of 4 | +0.73% | +0.23% |
+| Download | 92.87% | 92.64% | 0 to 0 of 4 | +0.22% | +0.45% |
+
+Inline ownership cleared one of eight frozen floors. Both
+download arms missed all four floors. The native H2 charge change
+remains experimental, and the full isolation holdout stays open.
