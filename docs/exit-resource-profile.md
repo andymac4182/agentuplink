@@ -8633,3 +8633,47 @@ takes the two pinned exit executable paths.
 
 [Phase samples](evidence/mesh/exit-deferred-device-key/handoff/rows.jsonl)
 [Host and run window](evidence/mesh/exit-deferred-device-key/handoff/host.txt)
+
+### Redesign boundaries for the original fivefold goal
+
+The owner approved transport and startup redesign on January 2, 2027.
+The clean `1b1c6975b` Mac control, two existing workloads, verified
+payloads and all four checker criteria define acceptance. Both
+endpoints retain authorized TLS and tenant and device isolation.
+Queue bounds, replay, two steady device sockets and the bounded
+rotation overlap still apply.
+
+The first startup target is the exit's steady poll path after the
+bootstrap join. The exact handoff sample keeps the candidate's
+32 KiB main-stack advantage through the authenticated ready
+callback, then loses it on the serving runtime. The disposable
+bridge build also shows lower live open heap, independently of its
+flat ready and open stack. A follow-up must show a smaller
+authenticated stack footprint under the same ordinary scorer,
+then qualify both startup and recovery.
+
+The documented macOS release signs and notarizes its enumerated
+executables. A shipped bridge would need explicit archive and
+installer coverage for a stable artifact, its architecture and its
+identity. Apple's hardened runtime validates dynamically loaded
+libraries against Apple or the executable's signing team. A
+same-team bridge keeps that protection enabled. [Apple library validation documentation](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.security.cs.disable-library-validation).
+
+The supported unsigned release and source installation also
+need a defined trusted artifact path and failure behavior before
+a bridge can ship. Candidate qualification must preserve hardware
+key policy, signature and key-reference compatibility, existing
+credentials, offline startup and recovery. A copy with a valid
+ad hoc signature in a private fixture has only loader-test
+provenance. Moving the bridge into a signed release changes the
+artifact inventory, verification and installation workflows.
+[Apple code-signing guide](https://developer.apple.com/library/archive/technotes/tn2206/_index.html).
+
+The transport design must reduce work on the measured relay and
+exit while carrying the same authenticated traffic and delivering
+the same verified exchanges. The existing protected path's measured
+bulk cost motivates a redesign before further tuning small
+application allocations. Compare any new path with the pinned
+release and the clean baseline using the unchanged checker. Retain
+only changes with matched correctness and the applicable workspace
+and live acceptance evidence.
