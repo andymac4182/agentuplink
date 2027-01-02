@@ -50,6 +50,19 @@
   },
   "revision": "b6967e341d4b8d9c5b70108b438c5e9636748235",
   "rotation_observation": {
+    "failure_snapshot": {
+      "device_phase": "active",
+      "device_recovery_reason": null,
+      "device_rotations_completed": 11,
+      "owner_active_streams": 0,
+      "owner_deadline_forced_retirement": false,
+      "owner_recovery_reason": null,
+      "owner_replayed_frames": 0,
+      "owner_rotations_completed": 11,
+      "owner_session_terminal_events": 0,
+      "response_object_held_by_fixture": true,
+      "upload_sender_held_by_fixture": true
+    },
     "matching_observation": false,
     "wait_started_after_rotation": 5
   },

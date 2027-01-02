@@ -4458,6 +4458,18 @@ independent per-exchange lifetime peaks. The capture lacks the owner
 session's aggregate byte usage at the reset, so the peaks cannot
 rule out a session-budget refusal.
 
+The failing wait captured the owner RESET and device interruption
+before it returned an error. At that snapshot the fixture still held
+its upload sender and response object. Those handles are used only
+after a matching observation, so dropping them when the observation
+wait unwound could not have triggered the captured RESET. The owner
+and device each reported 11 completed rotations, with no recovery
+reason. The terminal-event list was empty and the device was active.
+The RESET itself was recorded on generation 6. These are end-of-wait
+observations and do not distinguish a brief earlier carrier interruption
+from an owner-side stream failure.
+[Failing fixture source](https://github.com/andymac4182/agentuplink/blob/b6967e341d4b8d9c5b70108b438c5e9636748235/crates/tunnel-test-harness/src/production_cluster/http_forward_rotation.rs#L1364-L1402)
+
 The [diagnostic patch](experiments/m3-original-reset-diagnostics.patch)
 applies to that revision and reconstructs the tested tree at `7ac5b51c7`.
 It adds operation-correlated actor reset and write-refusal events,
