@@ -7261,9 +7261,10 @@ with one worker per server. The wrapper enables the TLS helper and
 the relay's 512 idle and 32 busy event limits only for the candidate.
 
 ```sh
-python3 -IB docs/evidence/mesh/relay-only-current-resource/compare-relay-only.py \
+mbx reserve --cpus 2 -- python3 -IB docs/evidence/mesh/relay-only-current-resource/compare-relay-only.py \
   . /path/to/ordinary/bin /path/to/candidate/bin > paired.csv
 ```
 
 [Metric summary](evidence/mesh/relay-only-current-resource/comparison.txt)
 [Host and executable pin verification](evidence/mesh/relay-only-current-resource/host.txt)
+[Executable SHA-256 hashes](evidence/mesh/relay-only-current-resource/binaries.sha256)
