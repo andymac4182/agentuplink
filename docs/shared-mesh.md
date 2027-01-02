@@ -116,11 +116,12 @@ The independent parser and client checks live in the
 [Redis contract harness](../tests/redis-transport-contract/README.md).
 See [Redis consolidation](redis-transport-switch.md) for migration details.
 
-The workspace lock and seven standalone crate and test locks at `b9f33d4cf`
-contain one entry per shared package wherever it appears. The standalone
-locks cover the cache benchmark, Redis benchmark and concurrency models,
-peer identity rotation, and the Redis contract fixtures. All eight locks
-exclude the retired `redis` and `redis-twin` packages.
+All ten tracked Cargo lockfiles at `05a49bc5e` resolve one local source
+per shared package wherever it appears. They cover the workspace,
+standalone benchmarks, concurrency models, peer identity rotation,
+Redis contract fixtures and the vendored H3 and QUIC workspaces.
+The five locks that contain a Redis client resolve only
+`redis-transport` 0.2.0.
 
 Distributed cache and coordination run in the optional transport
 qualification example. The normal relay and exit graph has neither crate.
