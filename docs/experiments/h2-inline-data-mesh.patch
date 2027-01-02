@@ -1,0 +1,248 @@
+diff --git a/crates/mesh-transport/src/http2.rs b/crates/mesh-transport/src/http2.rs
+index 5dc119ead..4e991d9cd 100644
+--- a/crates/mesh-transport/src/http2.rs
++++ b/crates/mesh-transport/src/http2.rs
+@@ -19 +19 @@ pub use crate::identity::{PeerIdentity, PeerIdentityError};
+-use bytes::Bytes;
++use bytes::{Buf, Bytes};
+@@ -21,0 +22,2 @@ use mesh_http::BodyBudget;
++#[doc(hidden)]
++pub use queued::OutboundData;
+@@ -345 +347 @@ pub struct ClientHandshake<S> {
+-    pub driver: h2::client::Connection<S, Bytes>,
++    pub driver: h2::client::Connection<S, OutboundData>,
+@@ -351 +353 @@ pub struct ServerConnection<S> {
+-    connection: h2::server::Connection<S, Bytes>,
++    connection: h2::server::Connection<S, OutboundData>,
+@@ -410 +412 @@ pub struct Client {
+-    sender: h2::client::SendRequest<Bytes>,
++    sender: h2::client::SendRequest<OutboundData>,
+@@ -497 +499 @@ pub struct ClientSend {
+-    stream: Option<h2::SendStream<Bytes>>,
++    stream: Option<h2::SendStream<OutboundData>>,
+@@ -517 +519 @@ impl ClientSend {
+-    fn new(stream: h2::SendStream<Bytes>, limits: Limits) -> Self {
++    fn new(stream: h2::SendStream<OutboundData>, limits: Limits) -> Self {
+@@ -594 +596 @@ impl ClientSend {
+-                    .send_data(Bytes::new(), true)
++                    .send_data(OutboundData::default(), true)
+@@ -686 +688 @@ struct PendingInner {
+-    reply: h2::server::SendResponse<Bytes>,
++    reply: h2::server::SendResponse<OutboundData>,
+@@ -790,2 +792,2 @@ enum ServerSendState {
+-    Head(h2::server::SendResponse<Bytes>),
+-    Body(h2::SendStream<Bytes>),
++    Head(h2::server::SendResponse<OutboundData>),
++    Body(h2::SendStream<OutboundData>),
+@@ -809 +811 @@ impl ServerSend {
+-    fn new(reply: h2::server::SendResponse<Bytes>, limits: Limits) -> Self {
++    fn new(reply: h2::server::SendResponse<OutboundData>, limits: Limits) -> Self {
+@@ -934 +936 @@ impl ServerSend {
+-                    .send_data(Bytes::new(), true)
++                    .send_data(OutboundData::default(), true)
+@@ -1061,2 +1063,2 @@ async fn send_h2_chunk(
+-    stream: &mut h2::SendStream<Bytes>,
+-    mut chunk: Bytes,
++    stream: &mut h2::SendStream<OutboundData>,
++    chunk: Bytes,
+@@ -1068,7 +1070,10 @@ async fn send_h2_chunk(
+-    if let Some(budget) = budget {
+-        chunk = queue
+-            .charge(chunk, deadline, budget, max_chunk_bytes)
+-            .await?;
+-    }
+-    while !chunk.is_empty() {
+-        let length = chunk.len();
++    let mut chunk = match budget {
++        Some(budget) => {
++            queue
++                .charge(chunk, deadline, budget, max_chunk_bytes)
++                .await?
++        }
++        None => OutboundData::from(chunk),
++    };
++    while chunk.has_remaining() {
++        let length = chunk.remaining();
+@@ -1097,2 +1102,2 @@ async fn send_h2_chunk(
+-        let part = chunk.split_to(capacity.min(chunk.len()));
+-        if !part.is_empty() {
++        if capacity != 0 {
++            let part = chunk.take_prefix(capacity.min(length));
+@@ -1149 +1154 @@ where
+-    let (sender, driver) = timeout_at(deadline, builder.handshake::<_, Bytes>(io))
++    let (sender, driver) = timeout_at(deadline, builder.handshake::<_, OutboundData>(io))
+@@ -1184 +1189 @@ where
+-    let connection = timeout_at(deadline, builder.handshake::<_, Bytes>(io))
++    let connection = timeout_at(deadline, builder.handshake::<_, OutboundData>(io))
+diff --git a/crates/mesh-transport/src/http2/queued.rs b/crates/mesh-transport/src/http2/queued.rs
+index 3aa563312..0d4d751eb 100644
+--- a/crates/mesh-transport/src/http2/queued.rs
++++ b/crates/mesh-transport/src/http2/queued.rs
+@@ -6 +6 @@
+-use std::sync::Arc;
++use std::{io::IoSlice, sync::Arc};
+@@ -8 +8 @@ use std::sync::Arc;
+-use bytes::Bytes;
++use bytes::{Buf, Bytes};
+@@ -30 +30 @@ impl SendQueue {
+-    ) -> Result<Bytes, Error> {
++    ) -> Result<OutboundData, Error> {
+@@ -32 +32 @@ impl SendQueue {
+-            return Ok(bytes);
++            return Ok(OutboundData::from(bytes));
+@@ -61 +61 @@ impl SendQueue {
+-        Ok(Bytes::from_owner(QueuedData {
++        Ok(OutboundData {
+@@ -63,3 +63,5 @@ impl SendQueue {
+-            _charge: charge,
+-            _permit: permit,
+-        }))
++            credit: Credit::Inline(QueueCredit {
++                _charge: charge,
++                _permit: permit,
++            }),
++        })
+@@ -69,3 +71,2 @@ impl SendQueue {
+-struct QueuedData {
+-    bytes: Bytes,
+-    // Field order matters. Release all body counters before waking a writer.
++struct QueueCredit {
++    // Release all body counters before waking a writer.
+@@ -76,3 +77,61 @@ struct QueuedData {
+-impl AsRef<[u8]> for QueuedData {
+-    fn as_ref(&self) -> &[u8] {
+-        &self.bytes
++#[derive(Default)]
++enum Credit {
++    #[default]
++    None,
++    Inline(QueueCredit),
++    Shared(Arc<QueueCredit>),
++}
++
++/// Outbound DATA and the credit it retains until the carrier releases it.
++#[derive(Default)]
++pub struct OutboundData {
++    bytes: Bytes,
++    credit: Credit,
++}
++
++impl From<Bytes> for OutboundData {
++    fn from(bytes: Bytes) -> Self {
++        Self {
++            bytes,
++            credit: Credit::None,
++        }
++    }
++}
++
++impl OutboundData {
++    pub(super) fn take_prefix(&mut self, length: usize) -> Self {
++        if length == self.bytes.len() {
++            return std::mem::take(self);
++        }
++        let bytes = self.bytes.split_to(length);
++        let credit = match std::mem::take(&mut self.credit) {
++            Credit::None => Credit::None,
++            Credit::Inline(credit) => {
++                let credit = Arc::new(credit);
++                self.credit = Credit::Shared(credit.clone());
++                Credit::Shared(credit)
++            }
++            Credit::Shared(credit) => {
++                self.credit = Credit::Shared(credit.clone());
++                Credit::Shared(credit)
++            }
++        };
++        Self { bytes, credit }
++    }
++}
++
++impl Buf for OutboundData {
++    fn remaining(&self) -> usize {
++        self.bytes.remaining()
++    }
++
++    fn chunk(&self) -> &[u8] {
++        self.bytes.chunk()
++    }
++
++    fn advance(&mut self, count: usize) {
++        self.bytes.advance(count);
++    }
++
++    fn chunks_vectored<'a>(&'a self, dst: &mut [IoSlice<'a>]) -> usize {
++        self.bytes.chunks_vectored(dst)
+@@ -94,0 +154,17 @@ mod tests {
++    #[tokio::test(start_paused = true)]
++    async fn a_complete_frame_moves_credit_without_a_shared_owner() {
++        let budget = budget();
++        let mut queue = SendQueue::default();
++        let mut data = queue
++            .charge(Bytes::from_static(b"abcd"), deadline(), &budget, 4)
++            .await
++            .unwrap();
++        let mut frame = data.take_prefix(4);
++        assert!(matches!(frame.credit, Credit::Inline(_)));
++        assert!(matches!(data.credit, Credit::None));
++        frame.advance(4);
++        assert_eq!(budget.stream_bytes(), 4);
++        drop(frame);
++        assert_eq!(budget.stream_bytes(), 0);
++    }
++
+@@ -103 +179 @@ mod tests {
+-        let retained = data.split_to(1);
++        let retained = data.take_prefix(1);
+@@ -109 +185 @@ mod tests {
+-            result = &mut next => panic!("retained split released credit: {result:?}"),
++            result = &mut next => panic!("retained split released credit: {:?}", result.err()),
+@@ -115 +191 @@ mod tests {
+-        assert_eq!(accepted.as_ref(), b"efgh");
++        assert_eq!(accepted.chunk(), b"efgh");
+@@ -132,2 +208,2 @@ mod tests {
+-            queue.charge(next.clone(), cut, &budget, 4).await,
+-            Err(Error::Timeout)
++            queue.charge(next.clone(), cut, &budget, 4).await.err(),
++            Some(Error::Timeout)
+@@ -138 +214 @@ mod tests {
+-            result = queue.charge(next, deadline(), &budget, 4) => panic!("queue overrun: {result:?}"),
++            result = queue.charge(next, deadline(), &budget, 4) => panic!("queue overrun: {:?}", result.err()),
+@@ -167 +243 @@ mod tests {
+-            result = &mut second => panic!("second half consumed reply credit: {result:?}"),
++            result = &mut second => panic!("second half consumed reply credit: {:?}", result.err()),
+@@ -188,2 +264,5 @@ mod tests {
+-            queue.charge(next.clone(), deadline(), &budget, 4).await,
+-            Err(Error::BodyTooLarge {
++            queue
++                .charge(next.clone(), deadline(), &budget, 4)
++                .await
++                .err(),
++            Some(Error::BodyTooLarge {
+diff --git a/crates/mesh-transport/tests/http2_peer.rs b/crates/mesh-transport/tests/http2_peer.rs
+index 64b3e7214..c261286ac 100644
+--- a/crates/mesh-transport/tests/http2_peer.rs
++++ b/crates/mesh-transport/tests/http2_peer.rs
+@@ -13,0 +14 @@ use http::{Request, Response, StatusCode};
++use mesh_http::BodyBudget;
+@@ -759 +760,7 @@ async fn dropping_a_partial_request_write_resets_only_that_stream() -> TestResul
+-    let mut partial = Box::pin(send.send_chunk_until(
++    let budget = BodyBudget::new(
++        Arc::new(AtomicUsize::new(0)),
++        limits.max_chunk_bytes,
++        limits.max_chunk_bytes,
++        limits.max_chunk_bytes,
++    );
++    let mut partial = Box::pin(send.send_budgeted_chunk_until(
+@@ -761,0 +769 @@ async fn dropping_a_partial_request_write_resets_only_that_stream() -> TestResul
++        &budget,
+@@ -768,0 +777 @@ async fn dropping_a_partial_request_write_resets_only_that_stream() -> TestResul
++    assert_eq!(budget.stream_bytes(), limits.max_chunk_bytes);
+@@ -791,0 +801,7 @@ async fn dropping_a_partial_request_write_resets_only_that_stream() -> TestResul
++    tokio::time::timeout(Duration::from_secs(3), async {
++        while budget.stream_bytes() != 0 {
++            tokio::time::sleep(Duration::from_millis(1)).await;
++        }
++    })
++    .await?;
++    assert_eq!(budget.connection_bytes(), 0);

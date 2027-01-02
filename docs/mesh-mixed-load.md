@@ -1614,3 +1614,25 @@ and all 64 process checks were clear.
 Absolute throughput rose modestly, with larger gains on the shared
 pool. Both releases missed all eight frozen throughput floors.
 The batching patch remains experimental.
+
+### Keep queued H2 DATA credit in the outbound buffer
+
+The [experiment](experiments/h2-inline-data-mesh.patch) carries the
+body charge and the sender permit in h2's outbound `Buf` when the
+whole application chunk fits the send grant. If the grant requires
+an application-level split, both pieces share the original credit.
+The final owner releases body counters before returning the sender
+permit. h2's own frame splitting moves the buffer through its
+existing cursor. The receive path and the configured wire and byte
+limits follow the existing implementation.
+
+Apply with `git apply --unidiff-zero` at `1b2888a0f`. The candidate
+is `4429f68e0`. The experiment changes the exposed client driver's
+generic buffer type. A production integration would need a
+compatibility boundary for explicitly typed callers.
+
+Workspace formatting, strict focused Clippy, five queue tests and
+eight authenticated socket tests passed. The partial-write regression
+holds a full chunk charge while the request is stalled, cancels the
+write, verifies that both counters return to zero, and completes a
+sibling request. The matched throughput comparison is pending.
