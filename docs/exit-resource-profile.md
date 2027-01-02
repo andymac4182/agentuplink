@@ -8737,8 +8737,8 @@ the exit's previously tested deferred bridge differs between arms.
 | Streams open and after close | 64 KiB | 64 KiB |
 
 All three alternating pairs agreed. Before the first main-thread task
-poll, only one stack mapping had dirtied or swapped pages. The ready
-sample follows one second without consumers. The matching relay
+poll, only one stack mapping had dirtied or swapped pages. The ready sample follows the first verified warm-up echo and one
+second without consumers. The matching relay
 touched 144 KiB at listener startup and 176 KiB in the subsequent
 samples. All six runs at 64 streams and 1 KiB verified 6,144 exchanges
 and deleted their disposable Redis namespaces.
@@ -8764,3 +8764,37 @@ continues to use the ordinary releases.
 [Raw samples](evidence/mesh/exit-deferred-device-key/handoff-markers/rows.jsonl)
 [Summary](evidence/mesh/exit-deferred-device-key/handoff-markers/summary.csv)
 [Build and run pins](evidence/mesh/exit-deferred-device-key/handoff-markers/pins.json)
+
+#### Separate idle runtime startup from the first echo
+
+The [extended marker](evidence/mesh/exit-deferred-device-key/first-poll/handoff-phase-probe-v2.patch)
+pauses immediately after the inner connected task returns from its
+first main-thread poll. It samples before the wrapper returns to
+Tokio's current-thread scheduler. A second observation waits one
+second after releasing that marker, verifies that the relay has one
+device session, two sockets and zero consumer streams or buffered
+bytes, then samples before the first warm-up echo.
+
+| Deferred exit stack phase | Touched stack |
+|---|---:|
+| After bootstrap join and before the first task poll | 32 KiB |
+| Immediately after the first task poll | 48 KiB |
+| One second idle, before the warm-up echo | 48 KiB |
+| After the warm-up echo, with streams open or closed | 64 KiB |
+
+Three repeated fixtures verified 3,072 exchanges and deleted three
+dedicated Redis namespaces. The first page becomes visible during
+the connected task's first poll. The second appears after the
+pre-warm-up sample and by the ready sample after a verified echo.
+The paired probes include their own marker frames and the ordinary
+release score remains a separate result.
+
+Build the same deferred exit as in the preceding comparison with the
+extended marker in place of the original patch. Use the same pinned
+relay and MCP fixture. Run the new fixture with the repository and
+deferred binary directory under a two-CPU MBX reservation.
+
+[Fixture driver](evidence/mesh/exit-deferred-device-key/first-poll/first-poll.py)
+[Raw samples](evidence/mesh/exit-deferred-device-key/first-poll/rows.jsonl)
+[Summary](evidence/mesh/exit-deferred-device-key/first-poll/summary.csv)
+[Build and run pins](evidence/mesh/exit-deferred-device-key/first-poll/pins.json)
