@@ -1,0 +1,15 @@
+Profile revision, endpoint revisions, host and run window
+2027-01-02T10:13:57Z
+arm64
+27.0
+e3ebfcbdeef5749f9d861c2e11fdbb42c946e919
+cfc913727d0d4794db175c71c1319fbcca9a61f7
+16894750eb2bc3f421b3baa86151cae95886510f
+crates/tunnel-device-key/build.rs
+crates/tunnel-device-key/macos_deferred_probe.c
+{"instructions": 228003227, "mach_calls": 0, "switches": 1, "threads": 1, "unix_calls": 2}
+2027-01-02T10:17:23Z
+Control and candidate used the same relay and MCP fixture files and one Tokio worker per process.
+Retry accepted 16 arms and 393216 verified exchanges. All 32 process boundary checks cleared and 16 disposable Redis namespaces were deleted.
+Initial attempt exited without an accepted row: the first 64-stream control arm had 3692 queued bytes at the settled check, with zero replay bytes, 64 streams, one device session and two device sockets. That namespace was deleted.
+The complete run was restarted with the original checks.

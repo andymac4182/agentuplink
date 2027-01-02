@@ -8500,10 +8500,53 @@ The connect command retained the same additional runtime stack. A
 separate version trace loaded all four selected system frameworks
 in the control and none in the candidate.
 
-The score still requires the original matched authenticated
-measurements. A production design would require signed artifact
+The authenticated comparison follows below. A production design
+would require signed artifact
 identity at load time, release and installation integration, and
 hardware-key lifecycle coverage.
 
 [Matched stack samples](evidence/mesh/exit-deferred-device-key/cli.jsonl)
 [Build, binary and loader evidence](evidence/mesh/exit-deferred-device-key/pins.json)
+
+#### Measure the deferred bridge exit under authenticated load
+
+The [standard matched comparison](evidence/mesh/exit-deferred-device-key/paired.csv)
+pairs the exact published `e3ebfcbde` release with experimental exit
+`cfc913727` and the same relay and MCP fixture binaries. Both arms
+used disposable software credentials, the original TLS and Redis
+settings, one worker per process and 512 verified exchanges per
+stream. A first attempt stopped because the 64-stream control had
+3,692 queued bytes at the settled check with zero replay. It
+accepted no sample and deleted that Redis namespace. The full
+retry preserved the same resource sampler and assertions. It
+verified 393,216 exchanges, deleted all 16 disposable namespaces,
+and cleared all 32 process boundary checks.
+
+| Workload | Instructions/exchange | Switches/exchange | Live open heap bytes | Touched stack KiB | Exchanges/s | p99 ms |
+|---|---:|---:|---:|---:|---:|---:|
+| 32 × 16 KiB | 641,646 → 642,284 | 0.758 → 0.764 | 2,013,536 → 1,942,416 | 240 → 240 | 17,484 → 17,552 | 1.732 → 1.995 |
+| 64 × 1 KiB | 177,382 → 177,950 | 0.942 → 0.942 | 2,546,096 → 2,468,416 | 240 → 240 | 29,155 → 29,279 | 2.086 → 2.033 |
+
+Combined live open heap fell in all eight pairs, by 71,120 and
+77,680 bytes at the medians. Combined ready heap fell from
+1,295,424 to 1,223,152 bytes at both sizes. Median instructions rose
+0.10% and 0.32%. Median large-workload p99 rose 15.2%.
+
+Both exits touched 64 KiB at authenticated readiness and with
+streams open. The relay held at 176 KiB. The earlier private
+configuration FIFO runs before the connect bootstrap handoff.
+After authentication, the exit joins its bootstrap thread and
+polls the serving task on the main thread. The snapshots show
+the same ready and open totals and do not identify when the
+candidate touched the additional early stack pages. The candidate
+remains experimental.
+
+Reproduce with the [exit CLI build and receipt](evidence/mesh/exit-deferred-device-key/pins.json)
+and the pinned binaries below. Run `scripts/auth_resource_pair.py
+BASE_BINS CANDIDATE_BINS --pairs 4` under a two-CPU MBX reservation.
+Replay `scripts/compare_auth_resources.py` with the paired CSV and
+`base candidate --pairs 4 --workers 1 --case 32 16384 512 --case 64 1024 512`.
+
+[Checker output](evidence/mesh/exit-deferred-device-key/comparison.txt)
+[Host and aborted first-arm receipt](evidence/mesh/exit-deferred-device-key/paired-host.txt)
+[Matched executable and bridge hashes](evidence/mesh/exit-deferred-device-key/paired-binaries.sha256)
