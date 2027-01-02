@@ -1,0 +1,586 @@
+diff --git a/crates/tunnel-relay/src/main.rs b/crates/tunnel-relay/src/main.rs
+index cae206ab0..a0e0f1b6f 100644
+--- a/crates/tunnel-relay/src/main.rs
++++ b/crates/tunnel-relay/src/main.rs
+@@ -108,7 +108,17 @@ fn run_on_unix() -> ExitCode {
+         }
+     };
+     let status = runtime.block_on(main_task());
+-    runtime.shutdown_timeout(RUNTIME_SHUTDOWN_BOUND);
++    let shutdown_started = std::time::Instant::now();
++    let helper_status = runtime.block_on(tunnel_transport::shutdown_tls_handshake_helper(
++        RUNTIME_SHUTDOWN_BOUND,
++    ));
++    runtime.shutdown_timeout(RUNTIME_SHUTDOWN_BOUND.saturating_sub(shutdown_started.elapsed()));
++    if let Err(error) = helper_status {
++        eprintln!("tunnel-relay: could not stop transient TLS helper: {error}");
++        if status == ExitCode::SUCCESS {
++            return ExitCode::FAILURE;
++        }
++    }
+     status
+ }
+
+diff --git a/crates/tunnel-rush/src/lib.rs b/crates/tunnel-rush/src/lib.rs
+index 28008fd9d..7c804d94d 100644
+--- a/crates/tunnel-rush/src/lib.rs
++++ b/crates/tunnel-rush/src/lib.rs
+@@ -401,4 +401,4 @@ mod tests {
+ }
+
+ mod transient;
+-pub use transient::run_tcp_handshake;
++pub use transient::{run_tcp_handshake, shutdown_tcp_handshake_helper};
+diff --git a/crates/tunnel-rush/src/transient.rs b/crates/tunnel-rush/src/transient.rs
+index b16e733f1..e4158904a 100644
+--- a/crates/tunnel-rush/src/transient.rs
++++ b/crates/tunnel-rush/src/transient.rs
+@@ -17,6 +17,22 @@ type Handshake = Pin<Box<dyn Future<Output = ()> + Send>>;
+ struct Helper {
+     runtime: Id,
+     jobs: mpsc::Sender<Handshake>,
++    thread: thread::JoinHandle<()>,
++    state: HelperState,
++}
++
++enum HelperState {
++    Accepting(oneshot::Sender<()>),
++    Retiring,
++    ShuttingDown,
++}
++
++impl Helper {
++    fn stop(&mut self, state: HelperState) {
++        if let HelperState::Accepting(stop) = std::mem::replace(&mut self.state, state) {
++            let _ = stop.send(());
++        }
++    }
+ }
+
+ thread_local! {
+@@ -31,8 +47,8 @@ thread_local! {
+ ///
+ /// # Errors
+ ///
+-/// Returns the TLS error or an I/O error if the helper cannot start or exits
+-/// without returning a result.
++/// Returns the TLS error or an I/O error if the helper exits without returning
++/// a result.
+ #[doc(hidden)]
+ pub async fn run_tcp_handshake<T>(
+     handshake: impl Future<Output = io::Result<T>> + Send + 'static,
+@@ -56,60 +72,148 @@ async fn run_on_helper<T>(
+ where
+     T: Send + 'static,
+ {
++    let runtime = Handle::current();
++    let jobs = match sender(&runtime) {
++        Ok(Some(jobs)) => jobs,
++        Ok(None) | Err(_) => return handshake.await,
++    };
++
+     let (mut reply, result) = oneshot::channel();
+-    let job: Handshake = Box::pin(async move {
++    let job: Handshake = Box::into_pin(Box::write(Box::new_uninit(), async move {
+         let outcome = tokio::select! {
+             biased;
+             () = reply.closed() => return,
+             outcome = handshake => outcome,
+         };
+         let _ = reply.send(outcome);
+-    });
+-    let runtime = Handle::current();
+-    if let Err(closed) = sender(&runtime)?.send(job).await {
+-        // The old helper can finish its idle shutdown between the sender
+-        // lookup and the send. The closed send returns the unpolled job.
+-        sender(&runtime)?
+-            .send(closed.0)
+-            .await
+-            .map_err(|_| io::Error::other("TLS helper stopped before accepting handshake"))?;
++    }));
++    if let Err(closed) = jobs.send(job).await {
++        // The worker closes its queue after an idle interval. Running the
++        // recovered, unpolled job inline preserves the handshake and its
++        // admission permit while a later call reaps or replaces the worker.
++        closed.0.await;
+     }
+     result.await.map_err(io::Error::other)?
+ }
+
+-fn sender(runtime: &Handle) -> io::Result<mpsc::Sender<Handshake>> {
++fn sender(runtime: &Handle) -> io::Result<Option<mpsc::Sender<Handshake>>> {
+     HELPER.with_borrow_mut(|slot| {
++        if slot
++            .as_ref()
++            .is_some_and(|helper| matches!(helper.state, HelperState::ShuttingDown))
++        {
++            return Ok(None);
++        }
++
+         if let Some(helper) = slot
+             && helper.runtime == runtime.id()
++            && matches!(helper.state, HelperState::Accepting(_))
+             && !helper.jobs.is_closed()
+         {
+-            return Ok(helper.jobs.clone());
++            return Ok(Some(helper.jobs.clone()));
++        }
++
++        if let Some(helper) = slot.as_mut() {
++            if helper.runtime != runtime.id() && matches!(helper.state, HelperState::Accepting(_)) {
++                helper.stop(HelperState::Retiring);
++            }
++            if !helper.thread.is_finished() {
++                // Never stack another temporary thread behind a worker that
++                // is still draining or retiring. This connection stays on
++                // the ordinary runtime until the old worker can be joined.
++                return Ok(None);
++            }
++        }
++
++        if let Some(helper) = slot.take() {
++            helper
++                .thread
++                .join()
++                .map_err(|_| io::Error::other("TLS helper thread panicked"))?;
+         }
+
+         let (jobs, queue) = mpsc::channel(MAX_QUEUED);
++        let (stop, stopped) = oneshot::channel();
+         let driver = runtime.clone();
+-        let helper = thread::Builder::new()
++        let thread = thread::Builder::new()
+             .name("uplink-tls-probe".to_owned())
+             .spawn(move || {
+                 let tasks = LocalSet::new();
+-                driver.block_on(tasks.run_until(drive(queue)));
++                driver.block_on(tasks.run_until(drive(queue, stopped)));
+             })?;
+-        drop(helper);
+         *slot = Some(Helper {
+             runtime: runtime.id(),
+             jobs: jobs.clone(),
++            thread,
++            state: HelperState::Accepting(stop),
+         });
+-        Ok(jobs)
++        Ok(Some(jobs))
+     })
+ }
+
+-async fn drive(mut queue: mpsc::Receiver<Handshake>) {
++/// Stop and join the optional transient TLS handshake helper owned by this
++/// thread. The embedding runtime must still be running and driving its I/O
++/// driver while this future completes.
++///
++/// # Errors
++/// Returns an error if the helper panics or fails to stop within `bound`.
++#[doc(hidden)]
++pub async fn shutdown_tcp_handshake_helper(bound: Duration) -> io::Result<()> {
++    let requested = HELPER.with_borrow_mut(|slot| {
++        let Some(helper) = slot.as_mut() else {
++            return false;
++        };
++        helper.stop(HelperState::ShuttingDown);
++        true
++    });
++    if !requested {
++        return Ok(());
++    }
++
++    let joined = tokio::time::timeout(bound, async {
++        loop {
++            let finished = HELPER.with(|slot| {
++                slot.borrow()
++                    .as_ref()
++                    .is_none_or(|helper| helper.thread.is_finished())
++            });
++            if finished {
++                break;
++            }
++            tokio::time::sleep(Duration::from_millis(1)).await;
++        }
++    })
++    .await;
++    if joined.is_err() {
++        // Keep the retiring helper in the slot so new handshakes stay inline
++        // and another shutdown call can finish the join.
++        return Err(io::Error::new(
++            io::ErrorKind::TimedOut,
++            "TLS helper did not stop before the shutdown bound",
++        ));
++    }
++
++    let Some(helper) = HELPER.with_borrow_mut(|slot| slot.take()) else {
++        return Ok(());
++    };
++    helper
++        .thread
++        .join()
++        .map_err(|_| io::Error::other("TLS helper thread panicked"))
++}
++
++async fn drive(mut queue: mpsc::Receiver<Handshake>, mut stop: oneshot::Receiver<()>) {
+     let mut active = JoinSet::new();
+     let mut receiving = true;
+     while receiving || !active.is_empty() {
+         if active.is_empty() {
+             let job = tokio::select! {
+                 biased;
++                _ = &mut stop => {
++                    queue.close();
++                    active.shutdown().await;
++                    return;
++                }
+                 job = queue.recv() => job,
+                 () = tokio::time::sleep(IDLE) => {
+                     // Close before draining to recover sends that raced
+@@ -122,6 +226,11 @@ async fn drive(mut queue: mpsc::Receiver<Handshake>) {
+             active.spawn_local(job);
+         } else {
+             tokio::select! {
++                _ = &mut stop => {
++                    queue.close();
++                    active.shutdown().await;
++                    return;
++                }
+                 _ = active.join_next() => {}
+                 job = queue.recv(), if receiving && active.len() < MAX_ACTIVE => {
+                     if let Some(job) = job {
+@@ -141,6 +250,7 @@ mod tests {
+
+     use tokio::{
+         io::{AsyncReadExt, AsyncWriteExt, duplex},
++        sync::Semaphore,
+         time::timeout,
+     };
+
+@@ -169,12 +279,15 @@ mod tests {
+         slow.abort();
+         assert!(slow.await.unwrap_err().is_cancelled());
+         assert!(timeout(limit, released).await.unwrap().is_err());
++        shutdown_tcp_handshake_helper(Duration::from_secs(5))
++            .await
++            .unwrap();
+     }
+
+     #[tokio::test]
+     async fn helper_exchanges_io_and_a_new_worker_starts_after_idle() {
+         let runtime = Handle::current();
+-        let original = sender(&runtime).unwrap();
++        let original = sender(&runtime).unwrap().unwrap();
+         let (mut caller, mut peer) = duplex(4);
+         let limit = Duration::from_secs(5);
+         let (handled, observed) = timeout(limit, async {
+@@ -199,11 +312,83 @@ mod tests {
+         assert_eq!(&observed, b"pong");
+
+         timeout(limit, original.closed()).await.unwrap();
++        timeout(limit, async {
++            loop {
++                let finished = HELPER.with(|slot| {
++                    slot.borrow()
++                        .as_ref()
++                        .is_some_and(|helper| helper.thread.is_finished())
++                });
++                if finished {
++                    break;
++                }
++                tokio::task::yield_now().await;
++            }
++        })
++        .await
++        .expect("idle helper thread exited");
++        let caller = thread::current().id();
+         let replacement = timeout(limit, run_on_helper(async { Ok(thread::current().id()) }))
+             .await
+             .unwrap()
+             .unwrap();
+-        assert_ne!(handled.unwrap(), replacement);
++        assert_ne!(handled.unwrap(), caller);
++        assert_ne!(replacement, caller);
++        shutdown_tcp_handshake_helper(Duration::from_secs(5))
++            .await
++            .unwrap();
++    }
++
++    #[tokio::test]
++    async fn queued_cancellation_keeps_the_admission_permit_until_the_worker_drops_the_job() {
++        let limit = Duration::from_secs(5);
++        let semaphore = std::sync::Arc::new(Semaphore::new(MAX_ACTIVE + 1));
++        let jobs = sender(&Handle::current()).unwrap().unwrap();
++        let mut active = Vec::with_capacity(MAX_ACTIVE);
++
++        for _ in 0..MAX_ACTIVE {
++            let permit = semaphore.clone().acquire_owned().await.unwrap();
++            let (started, running) = oneshot::channel();
++            let task = tokio::spawn(run_on_helper(async move {
++                let _permit = permit;
++                let _ = started.send(());
++                pending::<io::Result<()>>().await
++            }));
++            timeout(limit, running).await.unwrap().unwrap();
++            active.push(task);
++        }
++
++        let permit = semaphore.clone().acquire_owned().await.unwrap();
++        let queued = tokio::spawn(run_on_helper(async move {
++            let _permit = permit;
++            pending::<io::Result<()>>().await
++        }));
++        timeout(limit, async {
++            while jobs.capacity() == MAX_QUEUED {
++                tokio::task::yield_now().await;
++            }
++        })
++        .await
++        .expect("the final job was queued behind all active jobs");
++
++        queued.abort();
++        assert!(queued.await.unwrap_err().is_cancelled());
++        assert_eq!(semaphore.available_permits(), 0);
++
++        for task in active {
++            task.abort();
++            assert!(task.await.unwrap_err().is_cancelled());
++        }
++        timeout(limit, async {
++            while semaphore.available_permits() != MAX_ACTIVE + 1 {
++                tokio::task::yield_now().await;
++            }
++        })
++        .await
++        .expect("the worker dropped every cancelled job");
++        shutdown_tcp_handshake_helper(Duration::from_secs(5))
++            .await
++            .unwrap();
+     }
+
+     fn identity(
+@@ -300,5 +485,34 @@ mod tests {
+                 );
+             }
+         }
++        shutdown_tcp_handshake_helper(Duration::from_secs(5))
++            .await
++            .unwrap();
++    }
++
++    #[tokio::test]
++    async fn shutdown_cancels_active_jobs_and_joins_the_helper() {
++        let semaphore = std::sync::Arc::new(Semaphore::new(1));
++        let permit = semaphore.clone().acquire_owned().await.unwrap();
++        let (started, running) = oneshot::channel();
++        let task = tokio::spawn(run_on_helper(async move {
++            let _permit = permit;
++            let _ = started.send(());
++            pending::<io::Result<()>>().await
++        }));
++        timeout(Duration::from_secs(5), running)
++            .await
++            .unwrap()
++            .unwrap();
++
++        timeout(
++            Duration::from_secs(5),
++            shutdown_tcp_handshake_helper(Duration::from_secs(5)),
++        )
++        .await
++        .expect("helper shutdown is bounded")
++        .unwrap();
++        assert_eq!(semaphore.available_permits(), 1);
++        assert!(task.await.unwrap().is_err());
+     }
+ }
+diff --git a/crates/tunnel-transport/src/lib.rs b/crates/tunnel-transport/src/lib.rs
+index 47baec779..d1d4090ce 100644
+--- a/crates/tunnel-transport/src/lib.rs
++++ b/crates/tunnel-transport/src/lib.rs
+@@ -86,6 +86,16 @@ pub use tls::{
+     require_root_certificates, sign_key_proof, spki_sha256_from_der,
+     verify_device_certificate_chain_pem, verify_ml_dsa_65_device_certificate_chain_pem,
+ };
++
++/// Stop and join the optional transient TLS handshake helper owned by this
++/// thread before shutting down its Tokio runtime.
++///
++/// # Errors
++/// Returns an error if the helper panics or fails to stop within `bound`.
++#[doc(hidden)]
++pub async fn shutdown_tls_handshake_helper(bound: std::time::Duration) -> std::io::Result<()> {
++    tunnel_rush::shutdown_tcp_handshake_helper(bound).await
++}
+ #[cfg(feature = "http3")]
+ pub use tls::{
+     load_peer_client_config_from_pem, load_peer_server_config_from_pem, load_quinn_client_config,
+diff --git a/crates/tunnel-transport/src/server.rs b/crates/tunnel-transport/src/server.rs
+index 0ced6238f..38cbb970f 100644
+--- a/crates/tunnel-transport/src/server.rs
++++ b/crates/tunnel-transport/src/server.rs
+@@ -1319,19 +1319,43 @@ struct AuthenticatedRoutes {
+     tcp_start: TcpStart,
+ }
+
++struct AdmittedSocket<IO> {
++    // Unpolled jobs drop the socket before returning the admission slot.
++    stream: IO,
++    permit: tokio::sync::OwnedSemaphorePermit,
++}
++
++async fn accept_admitted_tls<IO>(
++    socket: AdmittedSocket<IO>,
++    acceptor: TlsAcceptor,
++) -> std::io::Result<AdmittedSocket<TlsStream<IO>>>
++where
++    IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
++{
++    let stream = acceptor.accept(socket.stream).await?;
++    Ok(AdmittedSocket {
++        stream,
++        permit: socket.permit,
++    })
++}
++
+ async fn accept_tls<IO>(
+     stream: IO,
++    permit: tokio::sync::OwnedSemaphorePermit,
+     acceptor: TlsAcceptor,
+     cancel: &CancellationToken,
+     timeouts: ListenerTimeouts,
+     listener: &'static str,
+-) -> Option<TlsStream<IO>>
++) -> Option<AdmittedSocket<TlsStream<IO>>>
+ where
+     IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+ {
+     let handshake = timeout(
+         timeouts.handshake_timeout,
+-        run_tcp_handshake(acceptor.accept(stream)),
++        run_tcp_handshake(accept_admitted_tls(
++            AdmittedSocket { stream, permit },
++            acceptor,
++        )),
+     );
+     match tokio::select! {
+         _ = cancel.cancelled() => return None,
+@@ -1452,9 +1476,13 @@ async fn serve_connection(
+         let stream = loopback::Loopback::new(socket.0);
+         let accepted = Box::into_pin(Box::write(
+             Box::new_uninit(),
+-            accept_tls(stream, acceptor, &cancel, timeouts, listener),
++            accept_tls(stream, permit, acceptor, &cancel, timeouts, listener),
+         ));
+-        let Some(tls) = accepted.await else {
++        let Some(AdmittedSocket {
++            permit: _permit,
++            stream: tls,
++        }) = accepted.await
++        else {
+             return Ok(());
+         };
+         let identity = verified_identity(&tls)?;
+@@ -1476,9 +1504,13 @@ async fn serve_connection(
+     let stream = tcp_start.wrap(socket.0);
+     let accepted = Box::into_pin(Box::write(
+         Box::new_uninit(),
+-        accept_tls(stream, acceptor, &cancel, timeouts, listener),
++        accept_tls(stream, permit, acceptor, &cancel, timeouts, listener),
+     ));
+-    let Some(tls_stream) = accepted.await else {
++    let Some(AdmittedSocket {
++        permit,
++        stream: tls_stream,
++    }) = accepted.await
++    else {
+         return Ok(());
+     };
+
+diff --git a/crates/tunnel-transport/src/server/refusals/tests.rs b/crates/tunnel-transport/src/server/refusals/tests.rs
+index aa05bb918..8a2c7ee4f 100644
+--- a/crates/tunnel-transport/src/server/refusals/tests.rs
++++ b/crates/tunnel-transport/src/server/refusals/tests.rs
+@@ -230,6 +230,61 @@ async fn loopback_consumer_alert_counts_served_and_over_capacity_once_each() {
+     .await;
+ }
+
++#[tokio::test]
++async fn accepted_tls_keeps_its_admission_permit_with_the_stream() {
++    use super::super::{AdmittedSocket, ListenerTimeouts, accept_tls};
++
++    let (certificate, key) = server_identity("consumer");
++    let server =
++        crate::load_consumer_server_config_from_pem(certificate.as_bytes(), key.as_bytes(), None)
++            .expect("consumer listener");
++    let connector = connector(&certificate);
++    let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
++    let address = listener.local_addr().expect("address");
++    let permits = Arc::new(tokio::sync::Semaphore::new(1));
++    let cancel = CancellationToken::new();
++
++    let relay = async {
++        let (tcp, _) = listener.accept().await.expect("accept");
++        let permit = permits
++            .clone()
++            .acquire_owned()
++            .await
++            .expect("admission permit");
++        let acceptor = crate::DeviceTlsAcceptor::new(server, false);
++        accept_tls(
++            tcp,
++            permit,
++            acceptor,
++            &cancel,
++            ListenerTimeouts::default(),
++            "consumer",
++        )
++        .await
++    };
++    let device = async {
++        let tcp = TcpStream::connect(address).await.expect("connect");
++        connector
++            .connect("localhost".try_into().expect("server name"), tcp)
++            .await
++            .expect("TLS connection")
++    };
++    let (accepted, _device) = tokio::time::timeout(Duration::from_secs(10), async {
++        tokio::join!(relay, device)
++    })
++    .await
++    .expect("TLS handshake finished");
++    let AdmittedSocket { permit, stream } = accepted.expect("accepted TLS stream");
++    assert_eq!(permits.available_permits(), 0);
++    drop(stream);
++    assert_eq!(permits.available_permits(), 0);
++    drop(permit);
++    assert_eq!(permits.available_permits(), 1);
++    crate::shutdown_tls_handshake_helper(Duration::from_secs(5))
++        .await
++        .expect("TLS helper stopped");
++}
++
+ // Exercise both implementations of the shared helpers. Only the device
+ // listener can opt in to quiet TLS through the relay configuration.
+ async fn check_paths(
+@@ -281,9 +336,19 @@ async fn check_paths(
+                 assert_eq!(limiter.admit(reason), None);
+             } else {
+                 assert!(
+-                    accept_tls(tcp, acceptor, &cancel, timeouts, name)
+-                        .await
+-                        .is_none()
++                    accept_tls(
++                        tcp,
++                        std::sync::Arc::new(tokio::sync::Semaphore::new(1))
++                            .acquire_owned()
++                            .await
++                            .expect("test permit"),
++                        acceptor,
++                        &cancel,
++                        timeouts,
++                        name,
++                    )
++                    .await
++                    .is_none()
+                 );
+             }
+         };

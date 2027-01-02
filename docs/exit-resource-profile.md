@@ -7490,3 +7490,32 @@ measured candidate, and cancelling an outer handshake can return its
 admission permit before the worker drops the socket. The follow-up
 needs to keep the permit with the handshake and close and join the
 helper within the relay's shutdown boundary before production use.
+
+#### Keep transient TLS helper ownership through cancellation
+
+The [ownership follow-up](experiments/transient-tls-helper-ownership.patch)
+applies to experimental `b797a74d6`. It carries each admission
+permit with the socket from the queued handshake through the
+accepted stream. The relay requests worker shutdown and joins it
+while the Tokio runtime still drives I/O. Helper shutdown and
+runtime shutdown share the existing five-second budget.
+
+The exact scratch source was `2fa17eb8b33bbed264952fbe9b3ce8a960856724`.
+Formatting and strict focused Clippy passed across the three
+affected crates, with an additional strict transport check under
+`tls-refusal-diagnostics`. Five helper tests passed, including
+queued cancellation, idle restart, active shutdown and verified
+device TLS. A separate real loopback TLS test passed with the
+helper enabled and the diagnostics feature selected. It verified
+that the accepted stream retains the admission permit through
+handoff. With default transport features the test is excluded.
+
+```sh
+AGENTUPLINK_PROFILE_TLS_HELPER=1 cargo test -p tunnel-transport \
+  --lib --locked --features tls-refusal-diagnostics \
+  server::refusals::tests::accepted_tls_keeps_its_admission_permit_with_the_stream -- --exact
+```
+
+The helper remains experimental. This qualification covers
+ownership and shutdown. A matched optimized release comparison and
+full authenticated rotation and recovery acceptance are pending.
