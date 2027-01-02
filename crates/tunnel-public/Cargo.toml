@@ -14,7 +14,7 @@ aws-lc-rs = "1.20.0"
 axum = { version = "0.8.9", features = ["ws"] }
 base64 = "0.23.1"
 bytes = "1.12.2"
-chrono = { version = "0.4.46", features = ["clock", "serde"] }
+chrono = { workspace = true, features = ["serde"] }
 http = "1.6.0"
 http-body-util = "0.1.5"
 futures-util = { version = "0.3.34", features = ["sink"] }
