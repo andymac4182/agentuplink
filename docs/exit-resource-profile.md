@@ -7786,6 +7786,12 @@ as the other resource screens.
 [Matched summary](evidence/mesh/redis-busy-scratch/comparison.txt)
 [Host and preflight](evidence/mesh/redis-busy-scratch/pair-host.txt)
 
+The source port onto `d17bd9d44` passed formatting, all 217 locked
+Redis library tests and strict locked workspace all-target Clippy at
+`31c356c90a01b4ffaa1d2c5c661ef488b85291ce`. Workspace tests, repeated
+admission and live acceptance are pending.
+[Integration receipt](evidence/mesh/redis-busy-scratch/integration-static.txt)
+
 ### Prepare a separate header for the relay's DATA frame writer
 
 The complete local WebSocket record path transfers the existing

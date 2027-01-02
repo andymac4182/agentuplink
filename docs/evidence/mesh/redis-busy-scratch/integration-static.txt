@@ -1,0 +1,5 @@
+Base revision d17bd9d44b120e7dca439059a74c2e297abb9c42
+Integration revision 31c356c90a01b4ffaa1d2c5c661ef488b85291ce
+Formatting, Redis library tests, and strict locked workspace all-target Clippy exited 0 at 2027-01-02T15:40:43+10:00.
+test result: ok. 217 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.41s
+    Finished `dev` profile [unoptimized] target(s) in 14m 56s
