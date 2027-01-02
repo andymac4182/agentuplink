@@ -1,0 +1,86 @@
+diff --git a/src/client.rs b/src/client.rs
+index 758fcb6..1053ec3 100644
+--- a/src/client.rs
++++ b/src/client.rs
+@@ -1521,0 +1522,6 @@ impl ResponseFuture {
++    /// Opt into observing the stream's clean active-count retirement.
++    #[doc(hidden)]
++    pub fn observe_clean_retirement(&self) {
++        self.inner.observe_clean_retirement();
++    }
++
+diff --git a/src/proto/streams/counts.rs b/src/proto/streams/counts.rs
+index 2b43565..b8023ed 100644
+--- a/src/proto/streams/counts.rs
++++ b/src/proto/streams/counts.rs
+@@ -314,0 +315,8 @@ impl Counts {
++                if stream.state.ended_cleanly()
++                    && matches!(stream.retirement_probe, super::stream::RetirementProbe::Armed)
++                {
++                    stream.retirement_probe = super::stream::RetirementProbe::Seen(
++                        std::time::Instant::now(),
++                        stream.in_flight_recv_data,
++                    );
++                }
+diff --git a/src/proto/streams/state.rs b/src/proto/streams/state.rs
+index 86955b3..dffaa56 100644
+--- a/src/proto/streams/state.rs
++++ b/src/proto/streams/state.rs
+@@ -441,0 +442,4 @@ impl State {
++    pub fn ended_cleanly(&self) -> bool {
++        matches!(self.inner, Closed(Cause::EndStream))
++    }
++
+diff --git a/src/proto/streams/stream.rs b/src/proto/streams/stream.rs
+index 0f16b8f..bb01461 100644
+--- a/src/proto/streams/stream.rs
++++ b/src/proto/streams/stream.rs
+@@ -8,0 +9,7 @@ use std::time::Instant;
++/// Opt-in timestamp for an experimental clean-retirement observation.
++pub(super) enum RetirementProbe {
++    Disabled,
++    Armed,
++    Seen(Instant, WindowSize),
++}
++
+@@ -29,0 +37 @@ pub(super) struct Stream {
++    pub retirement_probe: RetirementProbe,
+@@ -171,0 +180 @@ impl Stream {
++            retirement_probe: RetirementProbe::Disabled,
+diff --git a/src/proto/streams/streams.rs b/src/proto/streams/streams.rs
+index 5b94e6c..0ce1e5c 100644
+--- a/src/proto/streams/streams.rs
++++ b/src/proto/streams/streams.rs
+@@ -1522,0 +1523,21 @@ impl OpaqueStreamRef {
++    pub fn observe_clean_retirement(&self) {
++        use super::stream::RetirementProbe;
++
++        let mut me = self.inner.lock().unwrap();
++        let mut stream = me.store.resolve(self.key);
++        if matches!(stream.retirement_probe, RetirementProbe::Disabled) {
++            stream.retirement_probe = RetirementProbe::Armed;
++        }
++    }
++
++    pub fn clean_retirement(&self) -> Option<(std::time::Instant, u32)> {
++        use super::stream::RetirementProbe;
++
++        let mut me = self.inner.lock().unwrap();
++        let stream = me.store.resolve(self.key);
++        match stream.retirement_probe {
++            RetirementProbe::Seen(time, credit) => Some((time, credit)),
++            RetirementProbe::Disabled | RetirementProbe::Armed => None,
++        }
++    }
++
+diff --git a/src/share.rs b/src/share.rs
+index 1019873..188da05 100644
+--- a/src/share.rs
++++ b/src/share.rs
+@@ -406,0 +407,6 @@ impl RecvStream {
++    /// Return the clean stream retirement time and unreleased native credit.
++    #[doc(hidden)]
++    pub fn clean_retirement(&self) -> Option<(std::time::Instant, u32)> {
++        self.inner.inner.clean_retirement()
++    }
++

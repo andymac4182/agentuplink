@@ -1,0 +1,210 @@
+diff --git a/crates/mesh-transport/src/http2.rs b/crates/mesh-transport/src/http2.rs
+index 5dc119e..ec44a32 100644
+--- a/crates/mesh-transport/src/http2.rs
++++ b/crates/mesh-transport/src/http2.rs
+@@ -647,0 +648,17 @@ impl ClientRecv {
++    /// Arm the experimental native clean-retirement observation.
++    #[doc(hidden)]
++    pub fn observe_clean_retirement(&self) {
++        if let ClientResponse::Head(head) = &self.state {
++            head.observe_clean_retirement();
++        }
++    }
++
++    /// Read the driver timestamp and native receive credit at retirement.
++    #[doc(hidden)]
++    pub fn clean_retirement(&self) -> Option<(std::time::Instant, u32)> {
++        match &self.state {
++            ClientResponse::Body(body) => body.stream.clean_retirement(),
++            ClientResponse::Head(_) | ClientResponse::Ended => None,
++        }
++    }
++
+diff --git a/crates/tunnel-transport/examples/mesh_bench/carrier.rs b/crates/tunnel-transport/examples/mesh_bench/carrier.rs
+index d8f6b32..e10c178 100644
+--- a/crates/tunnel-transport/examples/mesh_bench/carrier.rs
++++ b/crates/tunnel-transport/examples/mesh_bench/carrier.rs
+@@ -68 +68 @@ impl ReceiveWakeMetric {
+-    fn record(&mut self, elapsed_ns: u64) {
++    fn record(&mut self, value: u64) {
+@@ -70,2 +70,8 @@ impl ReceiveWakeMetric {
+-        self.sum_ns += elapsed_ns;
+-        self.max_ns = self.max_ns.max(elapsed_ns);
++        self.sum_ns += value;
++        self.max_ns = self.max_ns.max(value);
++    }
++
++    fn merge(&mut self, other: Self) {
++        self.count += other.count;
++        self.sum_ns += other.sum_ns;
++        self.max_ns = self.max_ns.max(other.max_ns);
+@@ -83,0 +90,6 @@ pub(super) struct ReceiveWakeTotals {
++    pub(super) eof_calls: u64,
++    pub(super) eof_wake_to_ready_poll_ns: ReceiveWakeMetric,
++    pub(super) native_retirement_to_eof_observed_ns: ReceiveWakeMetric,
++    pub(super) retirement_seen_after_eof: u64,
++    pub(super) native_retirement_recv_credit_sum_bytes: u64,
++    pub(super) native_retirement_recv_credit_max_bytes: u32,
+@@ -86,0 +99,17 @@ impl ReceiveWakeTotals {
++    pub(super) fn note_native_retirement(
++        &mut self,
++        observed_eof: std::time::Instant,
++        retired: std::time::Instant,
++        credit: u32,
++    ) {
++        let Some(delay) = observed_eof.checked_duration_since(retired) else {
++            self.retirement_seen_after_eof += 1;
++            return;
++        };
++        self.native_retirement_to_eof_observed_ns
++            .record(u64::try_from(delay.as_nanos()).unwrap_or(u64::MAX));
++        self.native_retirement_recv_credit_sum_bytes += u64::from(credit);
++        self.native_retirement_recv_credit_max_bytes =
++            self.native_retirement_recv_credit_max_bytes.max(credit);
++    }
++
+@@ -102,0 +132,7 @@ impl ReceiveWakeTotals {
++        self.native_retirement_to_eof_observed_ns
++            .merge(other.native_retirement_to_eof_observed_ns);
++        self.retirement_seen_after_eof += other.retirement_seen_after_eof;
++        self.native_retirement_recv_credit_sum_bytes += other.native_retirement_recv_credit_sum_bytes;
++        self.native_retirement_recv_credit_max_bytes = self
++            .native_retirement_recv_credit_max_bytes
++            .max(other.native_retirement_recv_credit_max_bytes);
+@@ -104,0 +141,7 @@ impl ReceiveWakeTotals {
++        self.eof_calls += other.eof_calls;
++        self.eof_wake_to_ready_poll_ns.count += other.eof_wake_to_ready_poll_ns.count;
++        self.eof_wake_to_ready_poll_ns.sum_ns += other.eof_wake_to_ready_poll_ns.sum_ns;
++        self.eof_wake_to_ready_poll_ns.max_ns = self
++            .eof_wake_to_ready_poll_ns
++            .max_ns
++            .max(other.eof_wake_to_ready_poll_ns.max_ns);
+@@ -113,0 +157 @@ struct ReceiveWakeObservation {
++    eof_wake_to_ready_poll_ns: ReceiveWakeMetric,
+@@ -211,0 +256 @@ impl ReceiveWakeProbe {
++            let mut wake_to_poll = None;
+@@ -222 +267 @@ impl ReceiveWakeProbe {
+-                    observation.first_wake_to_next_poll_ns.record(
++                    let delay =
+@@ -225,2 +270,3 @@ impl ReceiveWakeProbe {
+-                            .saturating_sub(wake_at),
+-                    );
++                            .saturating_sub(wake_at);
++                    observation.first_wake_to_next_poll_ns.record(delay);
++                    wake_to_poll = Some(delay);
+@@ -249,0 +296,7 @@ impl ReceiveWakeProbe {
++                    // Attribute only the wait immediately before clean EOF.
++                    // An earlier DATA or unrelated wake cannot contribute.
++                    if matches!(result, Ok(None))
++                        && let Some(delay) = wake_to_poll
++                    {
++                        observation.eof_wake_to_ready_poll_ns.record(delay);
++                    }
+@@ -267,0 +321,2 @@ impl ReceiveWakeProbe {
++            eof_calls: u64::from(result.is_none()),
++            eof_wake_to_ready_poll_ns: observation.eof_wake_to_ready_poll_ns,
+@@ -321,0 +377,2 @@ struct H2ReceiveWakeReporter {
++    eof_calls: AtomicU64,
++    eof_wake_to_ready_poll_ns: H2PhaseMetric,
+@@ -337,0 +395,3 @@ impl H2ReceiveWakeReporter {
++        self.eof_calls.fetch_add(totals.eof_calls, Ordering::Relaxed);
++        self.eof_wake_to_ready_poll_ns
++            .merge(totals.eof_wake_to_ready_poll_ns);
+@@ -350 +410 @@ impl H2ReceiveWakeReporter {
+-             \"wake_during_poll\":{},",
++             \"wake_during_poll\":{},\"eof_calls\":{},",
+@@ -356,0 +417 @@ impl H2ReceiveWakeReporter {
++            self.eof_calls.load(Ordering::Relaxed),
+@@ -362,0 +424,3 @@ impl H2ReceiveWakeReporter {
++        report.push(',');
++        self.eof_wake_to_ready_poll_ns
++            .append_json(report, "eof_wake_to_ready_poll_ns");
+@@ -992,0 +1057,13 @@ impl Receive {
++    pub(super) fn observe_h2_clean_retirement(&self) {
++        if let Self::H3Client(stream) = self {
++            stream.observe_h2_clean_retirement();
++        }
++    }
++
++    pub(super) fn h2_clean_retirement(&self) -> Option<(std::time::Instant, u32)> {
++        if let Self::H3Client(stream) = self {
++            return stream.h2_clean_retirement();
++        }
++        None
++    }
++
+diff --git a/crates/tunnel-transport/examples/mesh_bench/load.rs b/crates/tunnel-transport/examples/mesh_bench/load.rs
+index 78c31d9..8427774 100644
+--- a/crates/tunnel-transport/examples/mesh_bench/load.rs
++++ b/crates/tunnel-transport/examples/mesh_bench/load.rs
+@@ -581 +581 @@ impl Outcome {
+-                 \"wake_during_poll\":{},",
++                 \"wake_during_poll\":{},\"eof_calls\":{},",
+@@ -587,0 +588 @@ impl Outcome {
++                wake.eof_calls,
+@@ -592 +593,6 @@ impl Outcome {
+-                 \"first_wake_to_next_poll_ns\":{{\"count\":{},\"sum_ns\":{},\"max_ns\":{}}}}}",
++                 \"first_wake_to_next_poll_ns\":{{\"count\":{},\"sum_ns\":{},\"max_ns\":{}}},\
++                 \"eof_wake_to_ready_poll_ns\":{{\"count\":{},\"sum_ns\":{},\"max_ns\":{}}},\
++                 \"native_retirement_to_eof_observed_ns\":{{\"count\":{},\"sum_ns\":{},\"max_ns\":{}}},\
++                 \"retirement_seen_after_eof\":{},\
++                 \"native_retirement_recv_credit_sum_bytes\":{},\
++                 \"native_retirement_recv_credit_max_bytes\":{}}}",
+@@ -598,0 +605,9 @@ impl Outcome {
++                wake.eof_wake_to_ready_poll_ns.count,
++                wake.eof_wake_to_ready_poll_ns.sum_ns,
++                wake.eof_wake_to_ready_poll_ns.max_ns,
++                wake.native_retirement_to_eof_observed_ns.count,
++                wake.native_retirement_to_eof_observed_ns.sum_ns,
++                wake.native_retirement_to_eof_observed_ns.max_ns,
++                wake.retirement_seen_after_eof,
++                wake.native_retirement_recv_credit_sum_bytes,
++                wake.native_retirement_recv_credit_max_bytes,
+@@ -986,0 +1002,3 @@ async fn exchange_body<const VERIFY_PAYLOAD: bool>(
++    if receive_wake_probe.is_some() {
++        exchange.receive.observe_h2_clean_retirement();
++    }
+@@ -1016 +1034,7 @@ async fn exchange_body<const VERIFY_PAYLOAD: bool>(
+-            let (part, receive_sample) = probe.receive(&mut exchange.receive).await?;
++            let (part, mut receive_sample) = probe.receive(&mut exchange.receive).await?;
++            if part.is_none() {
++                let observed_eof = std::time::Instant::now();
++                if let Some((retired, credit)) = exchange.receive.h2_clean_retirement() {
++                    receive_sample.note_native_retirement(observed_eof, retired, credit);
++                }
++            }
+diff --git a/crates/tunnel-transport/src/peer/streams.rs b/crates/tunnel-transport/src/peer/streams.rs
+index dc23bfa..79bced3 100644
+--- a/crates/tunnel-transport/src/peer/streams.rs
++++ b/crates/tunnel-transport/src/peer/streams.rs
+@@ -576,0 +577,12 @@ impl PeerClientRecv {
++    /// Arm the experimental native H2 clean-retirement observation.
++    #[doc(hidden)]
++    pub fn observe_h2_clean_retirement(&self) {
++        self.inner.observe_h2_clean_retirement();
++    }
++
++    /// Read the driver timestamp and native receive credit at retirement.
++    #[doc(hidden)]
++    pub fn h2_clean_retirement(&self) -> Option<(std::time::Instant, u32)> {
++        self.inner.h2_clean_retirement()
++    }
++
+diff --git a/crates/tunnel-transport/src/peer/wire.rs b/crates/tunnel-transport/src/peer/wire.rs
+index 47aa695..68e94b2 100644
+--- a/crates/tunnel-transport/src/peer/wire.rs
++++ b/crates/tunnel-transport/src/peer/wire.rs
+@@ -249,0 +250,13 @@ impl ClientRx {
++    pub(super) fn observe_h2_clean_retirement(&self) {
++        if let Self::H2(Some(body)) = self {
++            body.observe_clean_retirement();
++        }
++    }
++
++    pub(super) fn h2_clean_retirement(&self) -> Option<(std::time::Instant, u32)> {
++        if let Self::H2(Some(body)) = self {
++            return body.clean_retirement();
++        }
++        None
++    }
++

@@ -1781,3 +1781,25 @@ that only fills uncovered slot time reaches a median estimate of
 94.45% for uploads and 94.28% for downloads with the observed service
 times. A clean-retirement path would have to shorten those service
 times as well.
+
+### Observe native H2 retirement before application EOF
+
+The [workspace patch](experiments/h2-native-retirement-workspace.patch)
+applies to `c2f1f4ad4e9a9c1798aeb485d8625c2b0031e327` and includes the
+terminal-wake measurements. The [dependency patch](experiments/h2-native-retirement-dependency.patch)
+applies to the unpacked `h2` 0.4.21 registry crate with SHA-256
+`b634322c4924093fe6a6e05ecbe5717cd3c6014934455f4ae8e5cf14ba3264a8`.
+Apply each patch at its respective root with `git apply --unidiff-zero`.
+For a local build, point the workspace's `[patch.crates-io]` entry for
+`h2` at that patched copy. The lockfile change removes only the registry
+source and checksum from the pinned `h2` entry.
+
+The probe arms on sampled client streams and records clean retirement at
+the native active-stream decrement. It compares that timestamp with the
+application's EOF observation and counts samples where retirement arrives
+later or is unavailable. It also records outstanding native receive
+credit at retirement, which can include data the application has already
+read. These observations do not establish wire delivery or remote
+application completion. The experiment leaves permit lifetimes and flow
+control unchanged. Patch applicability and the dependency digest were
+checked locally. Build and socket evidence are pending.
