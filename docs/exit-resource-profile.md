@@ -8293,3 +8293,37 @@ libraries appeared in the pinned relay's trace. This identifies a
 current difference in startup dependencies. It does not attribute a
 particular touched page to any framework or change hardware key
 policy. [Loader receipt](evidence/mesh/e3ebfcbde-early-stack/version-loader.json)
+
+#### Isolate framework loading in a minimal process
+
+Three socketless control executables used identical C source. Each
+blocked on its version output while the existing Darwin region reader
+sampled dirty stack pages. All nine invocations then printed the
+expected version and exited successfully. The only build difference was
+which frameworks the linker marked as required at process startup.
+
+| Direct framework dependencies | Dirty main-stack pages | Dirty secondary pages |
+|---|---:|---:|
+| None | 2 | 0 |
+| Foundation | 4 | 0 |
+| Foundation, Security, CryptoKit | 4 | 0 |
+
+Each row shows the same result across three invocations on arm64 macOS
+with 16 KiB pages. Loading Foundation was sufficient to reproduce a
+32 KiB increase in this control. The result does not assign the same
+difference to the exit executable or prove what stack it would touch
+after authenticating. The pinned product still uses its existing
+hardware-key adapter.
+
+To reproduce, build [version.c](evidence/mesh/framework-startup-stack/version.c)
+as `probe` in three folders with `xcrun clang -O2 -Wall -Wextra -Werror`.
+The Foundation arm adds `-Wl,-needed_framework,Foundation`. The third
+arm adds that flag and the equivalent flags for Security and CryptoKit.
+Check the imports with `otool -L`, compute each executable's SHA-256 and
+pass it to `docs/experiments/version-output-stack.py` with
+`docs/experiments/relay-preconfig-regions.py` as the region reader.
+
+[Base regions](evidence/mesh/framework-startup-stack/base-stacks.jsonl)
+[Foundation regions](evidence/mesh/framework-startup-stack/foundation-stacks.jsonl)
+[All three frameworks](evidence/mesh/framework-startup-stack/key_frameworks-stacks.jsonl)
+[Host and compiler](evidence/mesh/framework-startup-stack/host.txt)

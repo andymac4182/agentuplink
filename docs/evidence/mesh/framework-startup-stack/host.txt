@@ -1,0 +1,6 @@
+2027-01-02T09:46:45Z
+2027-01-02T09:46:47Z
+arm64
+27.0
+Apple clang version 21.0.0 (clang-2100.5.3.3)
+All nine version probes succeeded. The arm executables used the same source and compiler flags.
