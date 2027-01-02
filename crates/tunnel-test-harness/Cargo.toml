@@ -41,7 +41,7 @@ bytes = "1.12.2"
 http = "1.6.0"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter", "json"] }
 tracing = "0.1.45"
-chrono = { version = "0.4.46", features = ["clock", "serde"] }
+chrono = { workspace = true, features = ["serde"] }
 http-body-util = "0.1.5"
 # `http2` for the ACP consumer: `acp-http-v1` is an HTTP/2-only profile
 # (M8-01), so the M8-04 gate's consumer cannot use the HTTP/1.1 client the

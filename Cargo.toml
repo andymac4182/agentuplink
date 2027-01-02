@@ -185,6 +185,8 @@ publish = false
 
 [workspace.dependencies]
 serde = { version = "1.0.230", features = ["derive"] }
+# Keep UTC now() and Chrono’s WASM clock while omitting local timezone discovery.
+chrono = { version = "0.4.46", default-features = false, features = ["now", "wasmbind"] }
 toml = "1.2"
 tunnel-core = { path = "crates/tunnel-core" }
 # Only tunnel-http-bridge uses this. `no_asm` keeps the shipped C code the same

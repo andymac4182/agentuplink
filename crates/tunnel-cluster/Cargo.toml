@@ -13,7 +13,7 @@ rolling-update = []
 [dependencies]
 base64 = "0.23.1"
 bytes = "1.12.2"
-chrono = { version = "0.4.46", features = ["clock", "serde"] }
+chrono = { workspace = true, features = ["serde"] }
 event-listener = "5.4.2"
 aws-lc-rs.workspace = true
 serde.workspace = true
