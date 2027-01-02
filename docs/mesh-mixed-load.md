@@ -1564,5 +1564,19 @@ is `b0121f1bf` in the experiment checkout.
 Workspace formatting, strict focused Clippy and all eight authenticated
 socket tests passed. The checks cover multiplexing and backpressure,
 GOAWAY and refusal, independent TLS configs, deadline extension,
-partial-write cancellation and progress on sibling streams. The
-matched throughput comparison is pending.
+partial-write cancellation and progress on sibling streams.
+
+The [matched comparison](evidence/mesh-mixed/h2-send-capacity.json)
+verified 2,491,486 operations in 32 four-second windows and 256
+during drain. The largest cohort was 81,397 verified operations.
+All 64 process checks were clear. Each profile ran four shared and
+four isolated windows per binary with the same frozen policy.
+
+| Workload | Separate median isolated/shared | Fused median isolated/shared | Pairs at 95%, separate to fused | Paired isolated rate change | Paired shared rate change |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Upload | 92.97% | 93.37% | 0 to 0 of 4 | +0.08% | −0.34% |
+| Download | 92.74% | 92.62% | 0 to 0 of 4 | −0.46% | −0.33% |
+
+Both releases cleared zero of eight frozen throughput floors. The
+shipped carrier keeps its separate capacity polling and DATA queueing.
+The full isolation holdout remains open.
