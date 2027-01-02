@@ -8327,3 +8327,22 @@ pass it to `docs/experiments/version-output-stack.py` with
 [Foundation regions](evidence/mesh/framework-startup-stack/foundation-stacks.jsonl)
 [All three frameworks](evidence/mesh/framework-startup-stack/key_frameworks-stacks.jsonl)
 [Host and compiler](evidence/mesh/framework-startup-stack/host.txt)
+
+The single-import controls repeated the base command and added
+exactly one of CoreFoundation, Foundation, Security and CryptoKit at
+link time. Each import loaded all four frameworks before version
+output on the tested Mac. The five controls each ran three times.
+The base again touched two main-stack pages. Each framework arm
+touched four, with no dirty secondary pages. This rules out removing
+only the explicit Foundation link as a way to avoid this startup
+dependency set on the tested system. It does not identify which
+initializer dirtied either page.
+
+Reproduce with the same C source and version probe above. For each
+single-import arm, link with one
+`-Wl,-needed_framework,FRAMEWORK_NAME` flag and verify the direct
+imports using `otool -L`. Repeat the version command separately with
+`DYLD_PRINT_LIBRARIES=1` to observe the transitive loads.
+
+[Loaded frameworks](evidence/mesh/framework-startup-stack/single-import/loader.json)
+[Host and compiler](evidence/mesh/framework-startup-stack/single-import/host.txt)

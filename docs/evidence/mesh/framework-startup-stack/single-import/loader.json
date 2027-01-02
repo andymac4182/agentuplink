@@ -1,0 +1,42 @@
+[
+  {
+    "direct_framework": "base",
+    "loaded_frameworks": []
+  },
+  {
+    "direct_framework": "CoreFoundation",
+    "loaded_frameworks": [
+      "CoreFoundation",
+      "Foundation",
+      "Security",
+      "CryptoKit"
+    ]
+  },
+  {
+    "direct_framework": "Foundation",
+    "loaded_frameworks": [
+      "CoreFoundation",
+      "Foundation",
+      "Security",
+      "CryptoKit"
+    ]
+  },
+  {
+    "direct_framework": "Security",
+    "loaded_frameworks": [
+      "CoreFoundation",
+      "Foundation",
+      "Security",
+      "CryptoKit"
+    ]
+  },
+  {
+    "direct_framework": "CryptoKit",
+    "loaded_frameworks": [
+      "CoreFoundation",
+      "Foundation",
+      "Security",
+      "CryptoKit"
+    ]
+  }
+]
