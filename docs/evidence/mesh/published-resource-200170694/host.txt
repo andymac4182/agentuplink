@@ -1,0 +1,19 @@
+Sat Jan  2 01:55:18 UTC 2027
+1b1c6975bbc033f16440bd6552bf8f170c7e2607
+200170694af2e15afaebc4d3fbaad7107d8d44ae
+200170694af2e15afaebc4d3fbaad7107d8d44ae
+arm64
+27.0
+11:55  up 58 days, 20:47, 1 user, load averages: 3.89 3.49 4.90
+OpenSSL 3.6.4 25 Aug 2026 (Library: OpenSSL 3.6.4 25 Aug 2026)
+Redis server v=8.10.3 sha=00000000:1 malloc=libc bits=64 build=8322dd68b29d6d09
+MallocNanoZone=0
+/private/tmp/uplink-startup-clean-baseline.R5n9tg3c/base/tunnel-exit-node: OK
+/private/tmp/uplink-startup-clean-baseline.R5n9tg3c/base/tunnel-mcp-fixture: OK
+/private/tmp/uplink-startup-clean-baseline.R5n9tg3c/base/tunnel-relay: OK
+/private/tmp/uplink-main-resource-next.kVTs0d3I/current-main-profile.j4NUFun9/published-refresh.N9UadEIf/binaries/tunnel-relay: OK
+/private/tmp/uplink-main-resource-next.kVTs0d3I/current-main-profile.j4NUFun9/published-refresh.N9UadEIf/binaries/tunnel-exit-node: OK
+/private/tmp/uplink-main-resource-next.kVTs0d3I/current-main-profile.j4NUFun9/published-refresh.N9UadEIf/binaries/tunnel-mcp-fixture: OK
+{"instructions": 228011565, "mach_calls": 0, "switches": 1, "threads": 1, "unix_calls": 2}
+Sat Jan  2 01:59:34 UTC 2027
+11:59  up 58 days, 20:51, 1 user, load averages: 2.40 2.83 4.23

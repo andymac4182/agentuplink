@@ -1,0 +1,13 @@
+Published revision 200170694af2e15afaebc4d3fbaad7107d8d44ae
+
+tunnel-relay 0.1.0 commit=200170694af2e15afaebc4d3fbaad7107d8d44ae-local
+/System/Library/Frameworks/CryptoKit.framework/Versions/A/CryptoKit
+/System/Library/Frameworks/Security.framework/Versions/A/Security
+/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation
+/usr/lib/swift/libswiftCore.dylib
+
+tunnel-exit-node 0.1.0
+/System/Library/Frameworks/CryptoKit.framework/Versions/A/CryptoKit
+/System/Library/Frameworks/Security.framework/Versions/A/Security
+/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation
+/usr/lib/swift/libswiftCore.dylib

@@ -26,15 +26,15 @@ python3 -IB scripts/exit_resource_profile.py --probe capsule /path/to/old/capsul
 
 ## Current authenticated resource status
 
-The [latest scored release](#published-tcp-and-redis-release-versus-clean-baseline)
-compares ordinary `0e7cb2e70` against clean `1b1c6975b` on a physical Mac,
+The [latest scored release](#published-axum-and-c240-release-versus-clean-baseline)
+compares ordinary `200170694` against clean `1b1c6975b` on a physical Mac,
 with one worker per server. Each workload uses 512 verified exchanges per
 stream. The fivefold checker passes zero of eight criteria.
 
 | Workload | Instructions | Context switches | Live open heap | Touched stack |
 | --- | ---: | ---: | ---: | ---: |
-| 32 streams × 16 KiB | 1.22× | 2.84× | 2.87× | 2.27× |
-| 64 streams × 1 KiB | 1.18× | 1.05× | 2.34× | 2.27× |
+| 32 streams × 16 KiB | 1.20× | 2.12× | 2.86× | 2.27× |
+| 64 streams × 1 KiB | 1.19× | 1.12× | 2.33× | 2.27× |
 
 The separate [hybrid experiment score](#run-the-four-metric-checker-on-the-hybrid-release)
 measured 3.11× and 2.59× reductions in open heap and 2.62× in touched
@@ -7445,3 +7445,48 @@ mbx reserve --cpus 2 -- python3 -IB docs/experiments/relay-binary-effects.py   .
 
 [Within-block summary](evidence/mesh/relay-binary-effects/comparison.txt)
 [Host and executable pin verification](evidence/mesh/relay-binary-effects/host.txt)
+
+### Published Axum and C240 release versus clean baseline
+
+The [full resource comparison](evidence/mesh/published-resource-200170694/paired.csv)
+uses the physical arm64 Mac, `1b1c6975b` clean release and ordinary
+`200170694` release. The newer revision contains the published Axum
+feature ownership and C240 placeholder accounting changes. Both arms
+use the same MCP fixture executable, one worker per server, and the
+default TLS and Redis settings. All 16 arms verified 393,216 exchanges
+with zero warm-up rechecks and removed their Redis namespaces.
+
+| Workload | Instructions/exchange | Switches/exchange | Open heap bytes | Touched stack KiB | Exchanges/s | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 × 16 KiB | 770,062 → 643,877 | 1.649 → 0.780 | 6,026,656 → 2,110,304 | 544 → 240 | 2,262 → 17,217 | 81.177 → 1.783 |
+| 64 × 1 KiB | 211,316 → 178,265 | 1.068 → 0.949 | 6,139,512 → 2,632,944 | 544 → 240 | 25,879 → 28,925 | 2.165 → 2.113 |
+
+Every resource measure fell in all four pairs per workload. The
+[checker](evidence/mesh/published-resource-200170694/fivefold.txt) still
+passes zero of eight criteria. To reach the fivefold limits, the
+published release needs about 76% fewer instructions at each size,
+58% and 78% fewer context switches, 43% and 53% less live open heap,
+and 55% less touched stack at each size. Its median ready heap was
+1,355,280 bytes in both cases.
+
+```sh
+python3 -IB scripts/compare_auth_resources.py   docs/evidence/mesh/published-resource-200170694/paired.csv base candidate   --pairs 4 --workers 1 --case 32 16384 512 --case 64 1024 512 --require-ratio 5
+```
+
+[Host and executable pin verification](evidence/mesh/published-resource-200170694/host.txt)
+[Executable SHA-256 hashes](evidence/mesh/published-resource-200170694/binaries.sha256)
+
+Separate untimed version probes on these two executable files enabled
+`DYLD_PRINT_LIBRARIES=1` and `DYLD_PRINT_INITIALIZERS=1`. Both loaded
+CryptoKit, Security, Foundation, and the Swift runtime before any key
+was opened. The exit links the macOS hardware-key bridge directly.
+The relay loads these frameworks through linked dependencies. The
+[loader records](evidence/mesh/published-resource-200170694/version-loader-libraries.txt)
+do not assign dirty stack pages or retained bytes to a framework.
+
+The optional transient relay TLS helper still needs lifecycle
+qualification. Its worker is detached from relay shutdown in the
+measured candidate, and cancelling an outer handshake can return its
+admission permit before the worker drops the socket. The follow-up
+needs to keep the permit with the handshake and close and join the
+helper within the relay's shutdown boundary before production use.
