@@ -8425,3 +8425,42 @@ a separate invocation with `DYLD_PRINT_LIBRARIES=1`.
 [Joined worker load](evidence/mesh/framework-startup-stack/deferred-key-bridge/worker.jsonl)
 [Loader result](evidence/mesh/framework-startup-stack/deferred-key-bridge/loader.json)
 [Host and executable pins](evidence/mesh/framework-startup-stack/deferred-key-bridge/host.txt)
+
+#### Observe the bridge loader before and after worker join
+
+A [two-barrier control](evidence/mesh/framework-startup-stack/deferred-key-bridge/barriers/probe.c)
+samples stack regions after the worker resolves the existing bridge
+exports, and again after the main thread joins it. The empty-worker
+arm parks and joins at identical barriers. Both use the same
+executable and the previously pinned disposable bridge. All six
+processes exited successfully and supplied both snapshots.
+
+| Control and barrier | Main stack dirty pages | Worker stack dirty pages | Combined dirty stack KiB |
+|---|---:|---:|---:|
+| Empty worker parked | 2 | 1 | 48 |
+| Bridge worker parked | 2 | 4 | 96 |
+| Empty worker joined | 2 | 0 | 32 |
+| Bridge worker joined | 2 | 0 | 32 |
+
+All three repetitions agreed. The loading worker still has 64 KiB
+of dirty stack after resolving the exports. Joining the worker
+removes its mapping. These are observations after the load call
+returned and after join. Peak use during the call and subsequent
+hardware-key operations were outside the measurement.
+
+Use the same pinned dylib as the preceding section. Compile the
+two-barrier C source with the same Clang flags and absolute test
+path definition, then run its
+[barrier driver](evidence/mesh/framework-startup-stack/deferred-key-bridge/barriers/probe.py)
+with the region reader, pinned executable and SHA-256.
+
+A shipped sidecar would also change the release layout. The macOS
+signing loop covers the programs enumerated by
+`package_release.binaries_for`, and the archive verifier requires the
+declared binary set exactly. The tested dylib was an isolated
+artifact. A production change would need an explicit sidecar
+inventory, signature and portability coverage, and hardware-key
+lifecycle verification.
+
+[Barrier samples](evidence/mesh/framework-startup-stack/deferred-key-bridge/barriers/barriers.jsonl)
+[Host and binary pins](evidence/mesh/framework-startup-stack/deferred-key-bridge/barriers/host.txt)

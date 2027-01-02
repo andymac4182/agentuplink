@@ -1,0 +1,7 @@
+2027-01-02T09:55:06Z
+2027-01-02T09:55:07Z
+arm64
+27.0
+Apple clang version 21.0.0 (clang-2100.5.3.3)
+Six process exits succeeded, with two validated stack barriers per process.
+The bridge matched the previous receipt and passed strict ad hoc signature verification.
