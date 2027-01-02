@@ -4470,6 +4470,17 @@ observations and do not distinguish a brief earlier carrier interruption
 from an owner-side stream failure.
 [Failing fixture source](https://github.com/andymac4182/agentuplink/blob/b6967e341d4b8d9c5b70108b438c5e9636748235/crates/tunnel-test-harness/src/production_cluster/http_forward_rotation.rs#L1364-L1402)
 
+The archived owner stream had one response HEAD, ten body bytes and
+zero response END records. The harness had already received the head.
+At the failing pin the owner's response-head watchdog stops waiting
+once that head is recorded. The fixture returns a streaming body
+with neither a declared length nor an exact size hint. The owner
+arms its response FIN budget on a zero-length head, the last
+declared byte or END, so that budget had not started for the
+captured response. The exchange deadline, partial-record progress
+and other reset sources still require independent evidence.
+[Owner watchdog and response pump at the failing revision](https://github.com/andymac4182/agentuplink/blob/b6967e341d4b8d9c5b70108b438c5e9636748235/crates/tunnel-http-bridge/src/owner.rs#L540-L728)
+
 The [diagnostic patch](experiments/m3-original-reset-diagnostics.patch)
 applies to that revision and reconstructs the tested tree at `7ac5b51c7`.
 It adds operation-correlated actor reset and write-refusal events,

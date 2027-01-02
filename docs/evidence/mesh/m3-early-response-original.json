@@ -8,6 +8,7 @@
   },
   "fixture": {
     "remaining_chunks_wait_for_matching_rotation": true,
+    "response_declared_body_bytes": null,
     "upload_chunk_bytes": 50000,
     "upload_chunks": 4
   },
@@ -38,6 +39,7 @@
     "reset_reason": 4004,
     "reset_sequence": 5,
     "response_body_bytes": 10,
+    "response_end_records": 0,
     "response_head_records": 1,
     "window_and_buffer_counters_bytes": {
       "delivered_bytes": 130,
@@ -47,6 +49,10 @@
       "replay_bytes_high_water": 50181,
       "sent_bytes": 50181
     }
+  },
+  "owner_watchdog_source_audit": {
+    "fin_after_end_budget_armed": false,
+    "response_head_wait_satisfied": true
   },
   "revision": "b6967e341d4b8d9c5b70108b438c5e9636748235",
   "rotation_observation": {
