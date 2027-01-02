@@ -26,5 +26,18 @@
   },
   "runtime": "Process blocked on version output, no listeners or authentication",
   "stack_probe_end_utc": "2027-01-02T02:23:03Z",
-  "stack_probe_start_utc": "2027-01-02T02:23:01Z"
+  "stack_probe_start_utc": "2027-01-02T02:23:01Z",
+  "authenticated_phase_capture": {
+    "start_utc": "2027-01-02T03:02:00Z",
+    "end_utc": "2027-01-02T03:03:51Z",
+    "runner_revision_at_capture": "1aa464002575f53b3c28e33d2133a15537f1b335",
+    "pairs": 3,
+    "streams": 64,
+    "payload_bytes": 1024,
+    "verified_exchanges": 6144,
+    "common_fixture_sha256": {
+      "tunnel-exit-node": "7f571cf02cf9817cd9110767560d4f796282d00f10aec87f0d5361ee6933d400",
+      "tunnel-mcp-fixture": "fd4c3ee2704121ccb900972907389f2bf13e5680bec2f71733308e5a6421d81e"
+    }
+  }
 }

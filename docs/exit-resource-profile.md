@@ -7597,6 +7597,22 @@ version commands per binary used the same minimal environment. The
 [control](evidence/mesh/relay-chrono-utc-startup/control-version-stacks.jsonl)
 dirtied four 16 KiB main-stack pages each time. The
 [candidate](evidence/mesh/relay-chrono-utc-startup/candidate-version-stacks.jsonl)
-dirtied two each time. These are startup observations while version
-output was blocked. Listening, first TLS, authenticated steady state,
-and the fivefold resource criteria still need a matched comparison.
+dirtied two each time. The version command was blocked while emitting
+its output.
+
+The [preconfiguration control](evidence/mesh/relay-chrono-utc-startup/control-preconfig.jsonl)
+and [candidate](evidence/mesh/relay-chrono-utc-startup/candidate-preconfig.jsonl)
+each sampled three cold relay processes before config loading. Both
+pinned binaries touched 64 KiB of main stack in every repeat.
+
+The [authenticated phase capture](evidence/mesh/relay-chrono-utc-startup/authenticated-phases.jsonl)
+alternated the relay binaries across three pairs, with the same exit
+and fixture binaries, one runtime worker and 64 consumers. All
+6,144 echo exchanges verified. Both arms touched 144 KiB of relay stack
+while listening and 176 KiB after consumer TLS, when authenticated,
+with streams open and after they closed. The exit touched 64 KiB
+throughout authenticated operation. The first launch used a Python
+environment missing WebSocket support and yielded no complete pair.
+The completed run used the fixture’s WebSocket-enabled environment.
+The UTC-only build had the same observed live stack as the control.
+The four-metric resource gate remains open.
