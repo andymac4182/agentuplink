@@ -7676,9 +7676,26 @@ deadline. The change applies to `200170694`. The scratch revision is
 `87d177ed8`. Formatting, strict locked Clippy for default WebSocket
 and MASQUE, and the standalone optimized exit build passed. The earlier
 published control was built jointly with the relay, which selects
-additional features in shared dependencies. A standalone rebuild of
-the exact control source is staged before attributing any allocation
-difference. Candidate-abort runtime verification remains pending.
+additional features in shared dependencies. The matched standalone
+rebuild held package selection and the locked normal dependency graph
+equal. Both arm64 executables request 22,984 bytes for the boxed M2
+session future. The 23,024-byte request in the jointly built control
+came from a different feature graph. This patch did not reduce the
+matched session allocation. It stays experimental without a live
+performance claim.
+
+Rebuild both arms independently using the MBX Cargo shim, the exact
+control revision or the patch, and matching package selection.
+
+```sh
+cargo build --release --locked -p tunnel-exit-node --bin tunnel-exit-node
+python3 -IB docs/experiments/inspect-exit-actor-allocation.py PINNED_BINARY
+```
+
+[Control disassembly](evidence/mesh/exit-boxed-candidate-close/control-actor-allocation.json)
+[Candidate disassembly](evidence/mesh/exit-boxed-candidate-close/candidate-actor-allocation.json)
+[Matched normal graph](evidence/mesh/exit-boxed-candidate-close/standalone-release-graph.txt)
+[Executable hashes](evidence/mesh/exit-boxed-candidate-close/binaries.sha256)
 
 ### Attribute live allocations in the exact published resource release
 

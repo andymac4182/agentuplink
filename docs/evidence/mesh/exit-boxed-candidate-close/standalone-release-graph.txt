@@ -1,0 +1,265 @@
+agent-client-protocol v5.10.0|
+agent-client-protocol-derive v5.10.0 (proc-macro)|
+agent-client-protocol-schema v1.26.1|unstable_proxy_chains
+anyhow v1.0.105|default,std
+asn1-rs v0.7.2|datetime,default,std,time
+asn1-rs v0.7.2|datetime,default,std,time (*)
+asn1-rs-derive v0.6.0 (proc-macro)|
+asn1-rs-impl v0.2.0 (proc-macro)|
+atomic-waker v1.1.2|
+aws-lc-rs v1.20.0|alloc,aws-lc-sys,default,prebuilt-nasm,ring-io,ring-sig-verify
+aws-lc-rs v1.20.0|alloc,aws-lc-sys,default,prebuilt-nasm,ring-io,ring-sig-verify (*)
+aws-lc-sys v0.48.0|prebuilt-nasm
+base64 v0.23.1|alloc,default,simd-unsafe,std
+bitflags v2.13.3|std
+block-buffer v0.12.3|
+bytes v1.12.2|default,std
+cfg-if v1.0.5|
+chacha20 v0.10.2|rng
+const-oid v0.10.3|
+convert_case v0.10.0|
+cpufeatures v0.3.2|
+cpufeatures v0.3.2| (*)
+crypto-common v0.2.2|
+darling v0.24.1|default,suggestions
+darling_core v0.24.1|strsim,suggestions
+darling_core v0.24.1|strsim,suggestions (*)
+darling_macro v0.24.1 (proc-macro)|
+data-encoding v2.12.0|alloc,default,std
+der-parser v10.0.0|bigint,default,num-bigint,std
+deranged v0.5.9|default
+derive_more v2.1.1|default,display,from,std
+derive_more-impl v2.1.1 (proc-macro)|default,display,from
+digest v0.11.3|alloc,block-api,default,oid
+digest v0.11.3|alloc,block-api,default,oid (*)
+displaydoc v0.2.7 (proc-macro)|default,std
+displaydoc v0.2.7 (proc-macro)|default,std (*)
+equivalent v1.0.3|
+errno v0.3.15|default,std
+errno v0.3.15|default,std (*)
+fastrand v2.5.0|alloc,std
+fixedbitset v0.5.9|
+fnv v1.0.7|default,std
+foldhash v0.2.0|
+form_urlencoded v1.2.3|alloc,std
+futures v0.3.34|alloc,async-await,std
+futures-channel v0.3.34|alloc,default,futures-sink,sink,std
+futures-channel v0.3.34|alloc,default,futures-sink,sink,std (*)
+futures-concurrency v7.7.1|alloc,default,std
+futures-core v0.3.34|alloc,default,std
+futures-io v0.3.34|default,std
+futures-lite v2.7.0|alloc,fastrand,futures-io,parking,std
+futures-macro v0.3.34 (proc-macro)|
+futures-sink v0.3.34|alloc,default,std
+futures-task v0.3.34|alloc,std
+futures-util v0.3.34|alloc,async-await,async-await-macro,channel,default,futures-channel,futures-io,futures-macro,futures-sink,io,memchr,sink,slab,std
+futures-util v0.3.34|alloc,async-await,async-await-macro,channel,default,futures-channel,futures-io,futures-macro,futures-sink,io,memchr,sink,slab,std (*)
+getrandom v0.4.4|std,sys_rng
+getrandom v0.4.4|std,sys_rng (*)
+h2 v0.4.21|
+hashbrown v0.17.2|
+heck v0.5.0|
+http v1.6.0|default,std
+http v1.6.0|default,std (*)
+http-body v1.1.0|
+http-body v1.1.0| (*)
+http-body-util v0.1.5|default
+http-body-util v0.1.5|default (*)
+httparse v1.10.1|default,std
+httpdate v1.0.4|
+hybrid-array v0.4.16|
+hybrid-array v0.4.16| (*)
+hyper v1.13.1|client,default,http1,http2,server
+hyper v1.13.1|client,default,http1,http2,server (*)
+hyper-util v0.1.22|client,client-legacy,default,http1,tokio
+hyper-util v0.1.22|client,client-legacy,default,http1,tokio (*)
+icu_collections v2.4.0|
+icu_collections v2.4.0| (*)
+icu_locale_core v2.4.0|zerovec
+icu_locale_core v2.4.0|zerovec (*)
+icu_normalizer v2.4.0|compiled_data
+icu_normalizer_data v2.4.0|
+icu_properties v2.4.0|compiled_data
+icu_properties_data v2.4.0|
+icu_provider v2.4.0|baked
+icu_provider v2.4.0|baked (*)
+ident_case v1.0.1|
+idna v1.1.0|alloc,compiled_data,std
+idna_adapter v1.2.2|compiled_data
+indexmap v2.15.0|default,serde,std
+indexmap v2.15.0|default,serde,std (*)
+itoa v1.0.19|
+lazy_static v1.5.1|
+libc v0.2.192|default,std
+litemap v0.8.3|
+log v0.4.35|
+memchr v2.8.4|alloc,default,std
+meshmallow-cache v0.1.1 (WORKTREE/crates/mesh-cache)|
+meshmallow-http v0.2.0 (WORKTREE/crates/mesh-http)|
+minimal-lexical v0.2.1|std
+mio v1.2.6|net,os-ext,os-poll
+ninep-wire v0.1.0 (WORKTREE/crates/ninep-wire)|
+nom v7.1.3|alloc,default,std
+nom v7.1.3|alloc,default,std (*)
+num-bigint v0.4.8|default,std
+num-conv v0.2.2|
+num-integer v0.1.47|i128,std
+num-traits v0.2.19|default,i128,std
+oid-registry v0.8.1|crypto,default,kdf,nist_algs,pkcs1,pkcs12,pkcs7,pkcs9,registry,x509,x962
+once_cell v1.21.4|alloc,race,std
+parking v2.2.1|
+pem v4.0.1|default,std
+percent-encoding v2.3.2|alloc,std
+pin-project v1.2.0|
+pin-project-internal v1.2.0 (proc-macro)|
+pin-project-lite v0.2.19|
+potential_utf v0.1.6|zerovec
+powerfmt v0.2.1|
+proc-macro2 v1.0.113|default,proc-macro
+proc-macro2 v1.0.113|default,proc-macro (*)
+quote v1.0.47|default,proc-macro
+quote v1.0.47|default,proc-macro (*)
+rand v0.10.5|alloc,default,std,std_rng,sys_rng,thread_rng
+rand_core v0.10.1|
+rcgen v0.14.12|aws_lc_rs,crypto,pem,x509-parser,zeroize
+rcgen v0.14.12|aws_lc_rs,crypto,pem,x509-parser,zeroize (*)
+rustc-hash v2.1.5|default,std
+rusticata-macros v4.1.0|
+rusticata-macros v4.1.0| (*)
+rustix v1.1.7|alloc,fs,process,std,termios
+rustix v1.1.7|alloc,fs,process,std,termios (*)
+rustls v0.23.49 (WORKTREE/vendor/rustls)|aws-lc-rs,aws_lc_rs,prefer-post-quantum,std
+rustls v0.23.49 (WORKTREE/vendor/rustls)|aws-lc-rs,aws_lc_rs,prefer-post-quantum,std (*)
+rustls-pki-types v1.16.0|alloc,default,std
+rustls-pki-types v1.16.0|alloc,default,std (*)
+rustls-webpki v0.103.17|alloc,aws-lc-rs,std
+rustls-webpki v0.103.17|alloc,aws-lc-rs,std (*)
+serde v1.0.230|default,derive,rc,serde_derive,std
+serde v1.0.230|default,derive,rc,serde_derive,std (*)
+serde_core v1.0.230|alloc,rc,result,std
+serde_derive v1.0.230 (proc-macro)|default
+serde_json v1.0.157|alloc,default,indexmap,preserve_order,raw_value,std
+serde_json v1.0.157|alloc,default,indexmap,preserve_order,raw_value,std (*)
+serde_spanned v1.1.3|alloc,serde,std
+serde_with v3.25.0|alloc,default,json,macros,std
+serde_with_macros v3.25.0 (proc-macro)|
+sha1 v0.11.0|alloc,default,oid
+sha2 v0.11.3|alloc,default,oid
+sha2 v0.11.3|alloc,default,oid (*)
+signal-hook-registry v1.4.9|
+slab v0.4.12|default,std
+smallvec v1.16.7|const_generics,const_new
+socket2 v0.6.7|all
+socket2 v0.6.7|all (*)
+stable_deref_trait v1.2.1|
+strsim v0.11.1|
+strum v0.28.0|default,derive,std,strum_macros
+strum_macros v0.28.0 (proc-macro)|
+subtle v2.6.1|
+syn v2.0.119|clone-impls,default,derive,extra-traits,full,parsing,printing,proc-macro,visit
+syn v2.0.119|clone-impls,default,derive,extra-traits,full,parsing,printing,proc-macro,visit (*)
+syn v3.0.12|clone-impls,default,derive,extra-traits,fold,full,parsing,printing,proc-macro,visit,visit-mut
+syn v3.0.12|clone-impls,default,derive,extra-traits,fold,full,parsing,printing,proc-macro,visit,visit-mut (*)
+sync_wrapper v1.0.3|
+synstructure v0.13.2|default,proc-macro
+synstructure v0.14.0|default,proc-macro
+synstructure v0.14.0|default,proc-macro (*)
+thiserror v2.0.27|default,std
+thiserror v2.0.27|default,std (*)
+thiserror-impl v2.0.27 (proc-macro)|
+time v0.3.55|alloc,default,formatting,macros,parsing,std
+time v0.3.55|alloc,default,formatting,macros,parsing,std (*)
+time-core v0.1.9|
+time-macros v0.2.32 (proc-macro)|formatting,parsing
+tinystr v0.8.5|zerovec
+tokio v1.55.1|bytes,default,fs,io-std,io-util,libc,macros,mio,net,process,rt,rt-multi-thread,signal,signal-hook-registry,socket2,sync,time,tokio-macros
+tokio v1.55.1|bytes,default,fs,io-std,io-util,libc,macros,mio,net,process,rt,rt-multi-thread,signal,signal-hook-registry,socket2,sync,time,tokio-macros (*)
+tokio-macros v2.7.2 (proc-macro)|
+tokio-rustls v0.26.6|aws_lc_rs
+tokio-rustls v0.26.6|aws_lc_rs (*)
+tokio-tungstenite v0.30.0|__rustls-tls,connect,handshake,rustls,rustls-pki-types,stream,tokio-rustls
+tokio-tungstenite v0.30.0|__rustls-tls,connect,handshake,rustls,rustls-pki-types,stream,tokio-rustls (*)
+tokio-util v0.7.20|codec,default,futures-util,io,libc,rt
+tokio-util v0.7.20|codec,default,futures-util,io,libc,rt (*)
+toml v1.2.3+spec-1.1.0|default,display,parse,serde,std
+toml_datetime v1.1.3+spec-1.1.0|alloc,serde,std
+toml_parser v1.1.7+spec-1.1.0|alloc,std
+toml_writer v1.2.0+spec-1.1.0|alloc,std
+tower-service v0.3.3|
+tracing v0.1.45|attributes,default,std,tracing-attributes
+tracing v0.1.45|attributes,default,std,tracing-attributes (*)
+tracing-attributes v0.1.32 (proc-macro)|
+tracing-core v0.1.37|std
+try-lock v0.2.5|
+tungstenite v0.30.0|__rustls-tls,data-encoding,handshake,http,httparse,rustls,rustls-pki-types,sha1
+tunnel-acp v0.1.0 (WORKTREE/crates/tunnel-acp)|
+tunnel-acp-export v0.1.0 (WORKTREE/crates/tunnel-acp-export)|
+tunnel-child-process v0.1.0 (WORKTREE/crates/tunnel-child-process)|
+tunnel-child-process v0.1.0 (WORKTREE/crates/tunnel-child-process)| (*)
+tunnel-connector v0.1.0 (WORKTREE/crates/tunnel-connector)|
+tunnel-connector v0.1.0 (WORKTREE/crates/tunnel-connector)| (*)
+tunnel-core v0.1.0 (WORKTREE/crates/tunnel-core)|default
+tunnel-core v0.1.0 (WORKTREE/crates/tunnel-core)|default (*)
+tunnel-deadman v0.1.0 (WORKTREE/crates/tunnel-deadman)|
+tunnel-deadman v0.1.0 (WORKTREE/crates/tunnel-deadman)| (*)
+tunnel-device-key v0.1.0 (WORKTREE/crates/tunnel-device-key)|
+tunnel-exit-core v0.1.0 (WORKTREE/crates/tunnel-exit-core)|default
+tunnel-exit-node v0.1.0 (WORKTREE/crates/tunnel-exit-node)|default
+tunnel-fs-core v0.1.0 (WORKTREE/crates/tunnel-fs-core)|
+tunnel-fs-host v0.1.0 (WORKTREE/crates/tunnel-fs-host)|
+tunnel-fs-host v0.1.0 (WORKTREE/crates/tunnel-fs-host)| (*)
+tunnel-fs-ninep v0.1.0 (WORKTREE/crates/tunnel-fs-ninep)|
+tunnel-fs-ninep v0.1.0 (WORKTREE/crates/tunnel-fs-ninep)| (*)
+tunnel-fs-provider v0.1.0 (WORKTREE/crates/tunnel-fs-provider)|
+tunnel-http-bridge v0.1.0 (WORKTREE/crates/tunnel-http-bridge)|
+tunnel-http-bridge v0.1.0 (WORKTREE/crates/tunnel-http-bridge)| (*)
+tunnel-http-forward v0.1.0 (WORKTREE/crates/tunnel-http-forward)|serde
+tunnel-http-forward v0.1.0 (WORKTREE/crates/tunnel-http-forward)|serde (*)
+tunnel-identity v0.1.0 (WORKTREE/crates/tunnel-identity)|
+tunnel-identity v0.1.0 (WORKTREE/crates/tunnel-identity)| (*)
+tunnel-mcp v0.1.0 (WORKTREE/crates/tunnel-mcp)|
+tunnel-mcp-export v0.1.0 (WORKTREE/crates/tunnel-mcp-export)|
+tunnel-protocol v0.1.0 (WORKTREE/crates/tunnel-protocol)|default,network
+tunnel-protocol v0.1.0 (WORKTREE/crates/tunnel-protocol)|default,network (*)
+tunnel-sealed v0.1.0 (WORKTREE/crates/tunnel-sealed)|
+tunnel-tcp-start v0.1.0 (WORKTREE/crates/tunnel-tcp-start)|
+tunnel-tcp-start v0.1.0 (WORKTREE/crates/tunnel-tcp-start)| (*)
+typenum v1.20.1|const-generics
+unicode-ident v1.0.27|
+unicode-segmentation v1.14.0|
+unicode-xid v0.2.6|default
+untrusted v0.7.1|
+untrusted v0.9.0|
+url v2.5.9|default,std
+url v2.5.9|default,std (*)
+utf8_iter v1.1.0|
+utf8_iter v1.1.0| (*)
+utf_types v1.0.0|
+uuid v1.30.0|default,rng,serde,std,v4
+uuid v1.30.0|default,rng,serde,std,v4 (*)
+want v0.3.2|
+webpki-root-certs v1.0.12|
+webpki-roots v1.0.12|
+winnow v1.0.5|
+writeable v0.6.4|
+x509-parser v0.18.1|aws-lc-rs,default,verify-aws
+x509-parser v0.18.1|aws-lc-rs,default,verify-aws (*)
+xxhash-rust v0.8.21|xxh3
+yasna v0.6.0|default,std,time
+yoke v0.8.4|derive,zerofrom
+yoke v0.8.4|derive,zerofrom (*)
+yoke-derive v0.8.4 (proc-macro)|
+zerofrom v0.1.8|derive
+zerofrom v0.1.8|derive (*)
+zerofrom-derive v0.1.8 (proc-macro)|
+zeroize v1.9.2|alloc,default
+zerotrie v0.2.5|yoke,zerofrom
+zerotrie v0.2.5|yoke,zerofrom (*)
+zerovec v0.11.9|derive,yoke
+zerovec v0.11.9|derive,yoke (*)
+zerovec-derive v0.11.7 (proc-macro)|
+zmij v1.0.23|
+zstd v0.14.6|no_asm
+zstd v0.14.6|no_asm (*)
+zstd-safe v8.5.0|alloc,no_asm,std
+zstd-sys v2.2.1+zstd.1.6.0|no_asm,std
