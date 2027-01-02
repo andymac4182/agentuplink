@@ -8248,3 +8248,40 @@ under a two-CPU MBX reservation. Reproduce the recorded summary with
 
 [Checker output](evidence/mesh/redis-evalsha-parcel-fit/comparison.txt)
 [Host and process checks](evidence/mesh/redis-evalsha-parcel-fit/score-host.txt)
+
+#### Early stack on the exact published Redis scratch release
+
+The exact relay and exit binaries used in the fivefold score
+also ran the socketless version and configuration probes. All
+six blocked-output version commands printed the expected version
+and exited successfully. The nine configuration commands reached the
+private FIFO and rejected synthetic invalid TOML after sampling.
+Each row reports three observations of the same command on a
+physical arm64 Mac with 16 KiB pages.
+
+| Process and barrier | Dirty main-stack pages | Dirty secondary pages |
+|---|---:|---:|
+| Relay, version output | 3 | 0 |
+| Exit, version output | 4 | 0 |
+| Relay, first configuration read | 4 | 0 |
+| Exit, configuration check | 4 | 0 |
+| Exit, connect configuration read | 4 | 2 |
+
+The aggregate is 112 KiB at the separate version barriers and
+128 KiB across the main stacks at the configuration read barriers.
+Both exceed the 108.8 KiB combined open-stack target. These are
+socketless observations of the tested executables, alongside the
+ordinary authenticated score. They locate early page use and do
+not establish a lower bound for a different implementation.
+
+Use `docs/experiments/version-output-stack.py` and
+`docs/experiments/exit-preconfig.py` with the pinned binary and
+`docs/experiments/relay-preconfig-regions.py` as the region reader.
+Invoke the region reader directly for the relay configuration probe.
+Each accepts the expected executable SHA-256.
+
+[Relay version](evidence/mesh/e3ebfcbde-early-stack/tunnel-relay.jsonl)
+[Exit version](evidence/mesh/e3ebfcbde-early-stack/tunnel-exit-node.jsonl)
+[Relay configuration](evidence/mesh/e3ebfcbde-early-stack/relay-preconfig.jsonl)
+[Exit configuration](evidence/mesh/e3ebfcbde-early-stack/exit-preconfig.jsonl)
+[Host and binary hashes](evidence/mesh/e3ebfcbde-early-stack/host.txt)

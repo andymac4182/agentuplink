@@ -1,0 +1,10 @@
+Executable source e3ebfcbdeef5749f9d861c2e11fdbb42c946e919
+2027-01-02T09:42:47Z
+ab6b3ffd3ea3be0bc9e379778668dd41ff7e6be2
+arm64
+27.0
+2027-01-02T09:42:48Z
+2027-01-02T09:43:22Z
+78dbeb1de578139b94173f621236c0d3125919eb958d1960c863f08d7d72363b  tunnel-relay
+7f571cf02cf9817cd9110767560d4f796282d00f10aec87f0d5361ee6933d400  tunnel-exit-node
+Six successful version invocations. Nine configuration invocations rejected synthetic invalid TOML. No listeners opened.
