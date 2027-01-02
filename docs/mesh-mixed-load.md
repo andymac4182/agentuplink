@@ -1692,6 +1692,13 @@ body accounting and receive-side cancellation policy. Apply with
 `git apply --unidiff-zero` at `de7b392b2`. The candidate source is
 `249bc5cb0`.
 
+Workspace qualification on the integrated candidate
+`0499f3f49c587974130332551e6293b643437a15` completed at
+2027-01-02T21:04:40+10:00. Formatting and strict workspace Clippy passed.
+The locked workspace test command passed 7,320 tests with 480 ignored
+across 307 test result summaries. The registered live gates are pending
+for this candidate.
+
 The regression failed on the old client receive path. After an initial
 timeout, a second receive still reached the open H2 body. The fixed
 test holds the response pending and checks that a second receive
