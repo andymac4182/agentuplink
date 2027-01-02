@@ -932,3 +932,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod rotation_model;

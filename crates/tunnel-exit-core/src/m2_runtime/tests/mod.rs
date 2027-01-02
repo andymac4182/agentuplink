@@ -35,6 +35,7 @@ mod output_progress;
 mod replay_pressure;
 mod reserved_openings;
 mod retained_output_accounting;
+mod sleep_wake_recovery;
 mod writer_batches;
 mod writer_loss;
 use crate::test_hooks;
