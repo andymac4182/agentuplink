@@ -95,6 +95,13 @@ with the feature scope described below. To inspect the normal dependency
 tree, run `cargo tree --locked -e normal -p` with `tunnel-relay`,
 `tunnel-exit-node`, `relay-napi` or `client-napi`.
 
+WebSocket upgrades enable Axum’s WebSocket feature where the upgrade
+API is used. The locked normal graphs for `tunnel-transport` and
+`tunnel-exit-node` at `345a6c0fe` use Tungstenite 0.30.0, including
+with all their features enabled. The relay’s normal graph and the
+transport serving tests also use Tungstenite 0.29.0 through Axum’s
+upgrade API.
+
 | Shared crate | Agent Uplink use |
 | --- | --- |
 | Meshmallow Cache | Byte admission in `tunnel-caller` and the exit queue, and expiry hints in `tunnel-rush`. |
