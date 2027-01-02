@@ -1,0 +1,387 @@
+{
+  "binary_sha256": "3e5e9936e4b3cf8bf8ee9e4acb568a15edc10ceca236233694775ec9845d7c1d",
+  "completed_at": "2027-01-02T11:31:22Z",
+  "control_scope": "Same patched binary, retirement observation disabled in control windows",
+  "dependency_patch_sha256": "5babc0ccc01df6aba9ca8a3c0aa195503b5342fa93e6738869ac5560891db2c4",
+  "drain_verified": 255,
+  "existing_client_and_server_phase_instrumentation": "enabled in all windows",
+  "focused_example_tests_passed": 25,
+  "focused_strict_clippy_passed": true,
+  "frozen_policy_sha256": "77c66769c99bb97a83f8ccce9646ea39f0835c025c18251b4176d856aa4fc1e0",
+  "in_window_verified": 2479252,
+  "lead_scope": "Only samples observed to have retired by EOF contribute to observed lead; unavailable samples are reported separately",
+  "loopback_runner": {
+    "revision": "d6bfd9e10dd37eb11bfde10dd10f1e0192fcbae7",
+    "sha256": "b4db5ee389180e8866df1737ccf071d5bfdd8b8e0c409d1363190b074ee56061"
+  },
+  "matched_windows": 32,
+  "measurement_runner_sha256": "ba6d960cded67938a3c4a4e39f7fd731616d97b9f70f30f2f7bc958df4d02df6",
+  "raw_window_log_sha256": "b6f92d939935964d548fea6fd5f44e05153314ae083eafbe498349f7f2ecc94d",
+  "results": [
+    {
+      "floor": 0.95,
+      "native_retirement": {
+        "isolated": {
+          "max_observed_lead_ns": 91125,
+          "observed_lead_ns_per_sample": 13690.769628990509,
+          "retired_after_eof_read": 0,
+          "retired_by_eof": 1159,
+          "retired_by_eof_fraction": 1.0,
+          "retirement_not_observed": 0,
+          "samples": 1159,
+          "unreleased_receive_credit_max_bytes_when_observed": 0,
+          "unreleased_receive_credit_mean_bytes_when_observed": 0.0
+        },
+        "shared": {
+          "max_observed_lead_ns": 91375,
+          "observed_lead_ns_per_sample": 14641.485164394548,
+          "retired_after_eof_read": 0,
+          "retired_by_eof": 1247,
+          "retired_by_eof_fraction": 1.0,
+          "retirement_not_observed": 0,
+          "samples": 1247,
+          "unreleased_receive_credit_max_bytes_when_observed": 0,
+          "unreleased_receive_credit_mean_bytes_when_observed": 0.0
+        }
+      },
+      "profile": "bulk-up",
+      "rates": {
+        "wake_probe_off": {
+          "isolated": 610140160.0,
+          "shared": 653869056.0
+        },
+        "wake_probe_on": {
+          "isolated": 608018432.0,
+          "shared": 653910016.0
+        }
+      },
+      "ratios": {
+        "wake_probe_off": 0.9331228544939738,
+        "wake_probe_on": 0.9298197261440938
+      },
+      "repeat": 1
+    },
+    {
+      "floor": 0.95,
+      "native_retirement": {
+        "isolated": {
+          "max_observed_lead_ns": 121875,
+          "observed_lead_ns_per_sample": 32483.580562659845,
+          "retired_after_eof_read": 0,
+          "retired_by_eof": 1173,
+          "retired_by_eof_fraction": 1.0,
+          "retirement_not_observed": 0,
+          "samples": 1173,
+          "unreleased_receive_credit_max_bytes_when_observed": 32768,
+          "unreleased_receive_credit_mean_bytes_when_observed": 28130.755328218245
+        },
+        "shared": {
+          "max_observed_lead_ns": 158125,
+          "observed_lead_ns_per_sample": 34888.43636363636,
+          "retired_after_eof_read": 0,
+          "retired_by_eof": 1265,
+          "retired_by_eof_fraction": 1.0,
+          "retirement_not_observed": 0,
+          "samples": 1265,
+          "unreleased_receive_credit_max_bytes_when_observed": 32768,
+          "unreleased_receive_credit_mean_bytes_when_observed": 26913.79604743083
+        }
+      },
+      "profile": "bulk-down",
+      "rates": {
+        "wake_probe_off": {
+          "isolated": 614170624.0,
+          "shared": 654229504.0
+        },
+        "wake_probe_on": {
+          "isolated": 615194624.0,
+          "shared": 663519232.0
+        }
+      },
+      "ratios": {
+        "wake_probe_off": 0.9387693771756279,
+        "wake_probe_on": 0.9271692429255766
+      },
+      "repeat": 1
+    },
+    {
+      "floor": 0.95,
+      "native_retirement": {
+        "isolated": {
+          "max_observed_lead_ns": 173333,
+          "observed_lead_ns_per_sample": 33737.70212765958,
+          "retired_after_eof_read": 0,
+          "retired_by_eof": 1175,
+          "retired_by_eof_fraction": 1.0,
+          "retirement_not_observed": 0,
+          "samples": 1175,
+          "unreleased_receive_credit_max_bytes_when_observed": 32768,
+          "unreleased_receive_credit_mean_bytes_when_observed": 27999.210212765956
+        },
+        "shared": {
+          "max_observed_lead_ns": 167750,
+          "observed_lead_ns_per_sample": 34872.521808088815,
+          "retired_after_eof_read": 0,
+          "retired_by_eof": 1261,
+          "retired_by_eof_fraction": 1.0,
+          "retirement_not_observed": 0,
+          "samples": 1261,
+          "unreleased_receive_credit_max_bytes_when_observed": 32768,
+          "unreleased_receive_credit_mean_bytes_when_observed": 27025.154639175256
+        }
+      },
+      "profile": "bulk-down",
+      "rates": {
+        "wake_probe_off": {
+          "isolated": 617046016.0,
+          "shared": 659480576.0
+        },
+        "wake_probe_on": {
+          "isolated": 615989248.0,
+          "shared": 661356544.0
+        }
+      },
+      "ratios": {
+        "wake_probe_off": 0.9356545718793089,
+        "wake_probe_on": 0.9314026656096716
+      },
+      "repeat": 2
+    },
+    {
+      "floor": 0.95,
+      "native_retirement": {
+        "isolated": {
+          "max_observed_lead_ns": 84792,
+          "observed_lead_ns_per_sample": 12762.007738607052,
+          "retired_after_eof_read": 0,
+          "retired_by_eof": 1163,
+          "retired_by_eof_fraction": 1.0,
+          "retirement_not_observed": 0,
+          "samples": 1163,
+          "unreleased_receive_credit_max_bytes_when_observed": 0,
+          "unreleased_receive_credit_mean_bytes_when_observed": 0.0
+        },
+        "shared": {
+          "max_observed_lead_ns": 92000,
+          "observed_lead_ns_per_sample": 14830.679838709677,
+          "retired_after_eof_read": 0,
+          "retired_by_eof": 1240,
+          "retired_by_eof_fraction": 1.0,
+          "retirement_not_observed": 0,
+          "samples": 1240,
+          "unreleased_receive_credit_max_bytes_when_observed": 0,
+          "unreleased_receive_credit_mean_bytes_when_observed": 0.0
+        }
+      },
+      "profile": "bulk-up",
+      "rates": {
+        "wake_probe_off": {
+          "isolated": 612433920.0,
+          "shared": 646111232.0
+        },
+        "wake_probe_on": {
+          "isolated": 609796096.0,
+          "shared": 650117120.0
+        }
+      },
+      "ratios": {
+        "wake_probe_off": 0.947876912933778,
+        "wake_probe_on": 0.9379788306451613
+      },
+      "repeat": 2
+    },
+    {
+      "floor": 0.95,
+      "native_retirement": {
+        "isolated": {
+          "max_observed_lead_ns": 130834,
+          "observed_lead_ns_per_sample": 13503.071367153912,
+          "retired_after_eof_read": 0,
+          "retired_by_eof": 1163,
+          "retired_by_eof_fraction": 1.0,
+          "retirement_not_observed": 0,
+          "samples": 1163,
+          "unreleased_receive_credit_max_bytes_when_observed": 0,
+          "unreleased_receive_credit_mean_bytes_when_observed": 0.0
+        },
+        "shared": {
+          "max_observed_lead_ns": 97333,
+          "observed_lead_ns_per_sample": 15196.457898957498,
+          "retired_after_eof_read": 0,
+          "retired_by_eof": 1247,
+          "retired_by_eof_fraction": 1.0,
+          "retirement_not_observed": 0,
+          "samples": 1247,
+          "unreleased_receive_credit_max_bytes_when_observed": 0,
+          "unreleased_receive_credit_mean_bytes_when_observed": 0.0
+        }
+      },
+      "profile": "bulk-up",
+      "rates": {
+        "wake_probe_off": {
+          "isolated": 610861056.0,
+          "shared": 656457728.0
+        },
+        "wake_probe_on": {
+          "isolated": 610091008.0,
+          "shared": 653770752.0
+        }
+      },
+      "ratios": {
+        "wake_probe_off": 0.9305413432500561,
+        "wake_probe_on": 0.9331879808535699
+      },
+      "repeat": 3
+    },
+    {
+      "floor": 0.95,
+      "native_retirement": {
+        "isolated": {
+          "max_observed_lead_ns": 156292,
+          "observed_lead_ns_per_sample": 31856.39708404803,
+          "retired_after_eof_read": 0,
+          "retired_by_eof": 1166,
+          "retired_by_eof_fraction": 1.0,
+          "retirement_not_observed": 0,
+          "samples": 1166,
+          "unreleased_receive_credit_max_bytes_when_observed": 32768,
+          "unreleased_receive_credit_mean_bytes_when_observed": 27316.034305317324
+        },
+        "shared": {
+          "max_observed_lead_ns": 160709,
+          "observed_lead_ns_per_sample": 34116.66428571429,
+          "retired_after_eof_read": 0,
+          "retired_by_eof": 1260,
+          "retired_by_eof_fraction": 1.0,
+          "retirement_not_observed": 0,
+          "samples": 1260,
+          "unreleased_receive_credit_max_bytes_when_observed": 32768,
+          "unreleased_receive_credit_mean_bytes_when_observed": 26838.55238095238
+        }
+      },
+      "profile": "bulk-down",
+      "rates": {
+        "wake_probe_off": {
+          "isolated": 615489536.0,
+          "shared": 663642112.0
+        },
+        "wake_probe_on": {
+          "isolated": 611344384.0,
+          "shared": 660815872.0
+        }
+      },
+      "ratios": {
+        "wake_probe_off": 0.9274419523274617,
+        "wake_probe_on": 0.9251357449235118
+      },
+      "repeat": 3
+    },
+    {
+      "floor": 0.95,
+      "native_retirement": {
+        "isolated": {
+          "max_observed_lead_ns": 158333,
+          "observed_lead_ns_per_sample": 33316.99404255319,
+          "retired_after_eof_read": 0,
+          "retired_by_eof": 1175,
+          "retired_by_eof_fraction": 1.0,
+          "retirement_not_observed": 0,
+          "samples": 1175,
+          "unreleased_receive_credit_max_bytes_when_observed": 32768,
+          "unreleased_receive_credit_mean_bytes_when_observed": 28724.28936170213
+        },
+        "shared": {
+          "max_observed_lead_ns": 150750,
+          "observed_lead_ns_per_sample": 35480.586370839934,
+          "retired_after_eof_read": 0,
+          "retired_by_eof": 1262,
+          "retired_by_eof_fraction": 1.0,
+          "retirement_not_observed": 0,
+          "samples": 1262,
+          "unreleased_receive_credit_max_bytes_when_observed": 32768,
+          "unreleased_receive_credit_mean_bytes_when_observed": 27263.39144215531
+        }
+      },
+      "profile": "bulk-down",
+      "rates": {
+        "wake_probe_off": {
+          "isolated": 612024320.0,
+          "shared": 657645568.0
+        },
+        "wake_probe_on": {
+          "isolated": 616022016.0,
+          "shared": 662036480.0
+        }
+      },
+      "ratios": {
+        "wake_probe_off": 0.9306294298633515,
+        "wake_probe_on": 0.9304955763162779
+      },
+      "repeat": 4
+    },
+    {
+      "floor": 0.95,
+      "native_retirement": {
+        "isolated": {
+          "max_observed_lead_ns": 94167,
+          "observed_lead_ns_per_sample": 13004.577910958904,
+          "retired_after_eof_read": 0,
+          "retired_by_eof": 1168,
+          "retired_by_eof_fraction": 1.0,
+          "retirement_not_observed": 0,
+          "samples": 1168,
+          "unreleased_receive_credit_max_bytes_when_observed": 0,
+          "unreleased_receive_credit_mean_bytes_when_observed": 0.0
+        },
+        "shared": {
+          "max_observed_lead_ns": 121000,
+          "observed_lead_ns_per_sample": 14326.5612489992,
+          "retired_after_eof_read": 0,
+          "retired_by_eof": 1249,
+          "retired_by_eof_fraction": 1.0,
+          "retirement_not_observed": 0,
+          "samples": 1249,
+          "unreleased_receive_credit_max_bytes_when_observed": 0,
+          "unreleased_receive_credit_mean_bytes_when_observed": 0.0
+        }
+      },
+      "profile": "bulk-up",
+      "rates": {
+        "wake_probe_off": {
+          "isolated": 611426304.0,
+          "shared": 655310848.0
+        },
+        "wake_probe_on": {
+          "isolated": 612581376.0,
+          "shared": 655130624.0
+        }
+      },
+      "ratios": {
+        "wake_probe_off": 0.9330324774358076,
+        "wake_probe_on": 0.9350522682939029
+      },
+      "repeat": 4
+    }
+  ],
+  "scope": "H2 native retirement and clean EOF observation attribution",
+  "settings": {
+    "bulk_bytes": 32768,
+    "bulk_slots": 7,
+    "connection_receive_window": 8388608,
+    "connections": 1,
+    "duration_s": 4,
+    "minimum_samples": 100,
+    "offered_bulk_workers": 8,
+    "queue_slots": 64,
+    "rpc_slots": 1,
+    "runtime_workers_per_process": 2,
+    "seed": 741,
+    "streams": 8,
+    "toolchain": "rustc-1.100.1",
+    "transport": "authenticated native HTTP/2",
+    "warm_ms": 0
+  },
+  "source_revision": "d6bfd9e10dd37eb11bfde10dd10f1e0192fcbae7",
+  "started_at": "2027-01-02T11:29:08Z",
+  "workspace_patch_sha256": "55263a800991cb9d67db3df783d918a51d0dcd48c09e8a37b80ce846fcfcbfd9"
+}

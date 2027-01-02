@@ -1810,3 +1810,25 @@ read. These observations do not establish wire delivery or remote
 application completion. The experiment leaves permit lifetimes and flow
 control unchanged. Patch applicability and the dependency digest were
 checked locally. Build and socket evidence are pending.
+
+The [32-window run](evidence/mesh-mixed/h2-native-retirement.json)
+used the checksum-pinned diagnostic release `d6bfd9e10` in both arms.
+The observer was disabled for the control windows. Strict focused
+Clippy and 25 example tests passed. All windows used one authenticated
+H2 connection, verified 2,479,252 in-window operations and 255 in drain,
+and released every admission and byte charge.
+
+All 19,373 sampled operations reached native clean retirement by
+the application's EOF observation. In the isolated windows, the
+median of the mean lead per sampled operation was 13.25 µs across
+the four uploads and 32.90 µs across the four downloads. Upload
+samples had zero outstanding native receive credit at retirement.
+An isolated download still held up to 32 KiB. The native driver can
+therefore retire a stream before the application has consumed and
+released all receive credit.
+
+Both observer settings cleared zero of the eight original 95% floors.
+The measured lead supports testing a capacity transfer at retirement.
+The transfer must account for unread responses and leave native
+receive credit and application payload verification with their
+existing owners.

@@ -4562,7 +4562,7 @@ on both sides. The matched interrupted-response device record had
 zero request heads where the fixture required one. The same run
 observed 141 owner dispatches for the 140 subsequent cancellations
 and the initial interrupted response. The source records those
-witnesses separately. [Pinned evidence collection](https://github.com/andymac4182/agentuplink/blob/0499f3f49c587974130332551e6293b643437a15/crates/tunnel-test-harness/src/production_cluster/http_forward_real_path.rs#L1534-L1644).
+witnesses separately. [Pinned evidence collection](https://github.com/andymac4182/agentuplink/blob/b0379f8a915ad5a157173e815f229bcf36a03d97/crates/tunnel-test-harness/src/production_cluster/http_forward_real_path.rs#L1534-L1644).
 
 ## MCP through the real cluster (`verify-m3-mcp-cloud-client`)
 
