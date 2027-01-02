@@ -7616,3 +7616,31 @@ environment missing WebSocket support and yielded no complete pair.
 The completed run used the fixture’s WebSocket-enabled environment.
 The UTC-only build had the same observed live stack as the control.
 The four-metric resource gate remains open.
+
+#### Move the helper shutdown frame after the relay command
+
+Arm64 disassembly of the matched helper releases shows the relay's
+`main` stack reservation growing from 224 to 448 bytes after the
+ownership change. The separate main future constructor has the same
+reservation in both builds. The larger main frame is one candidate
+explanation for the additional touched page. The live phase samples
+are needed to locate when the page first becomes dirty.
+
+The [shutdown patch](experiments/transient-tls-helper-shutdown-stack.patch)
+puts the existing helper join and runtime teardown in a separate
+non-inlined call, entered after the relay command returns. It applies to
+`2fa17eb8b` and retains the shared five-second shutdown deadline.
+Formatting passed on scratch `3f4e0d358`. Focused Clippy was interrupted
+for concurrent builds. The release build, phase comparison and CLI
+shutdown check are pending.
+
+### Keep uninstalled carrier sockets in their existing allocation
+
+The exit already owns a candidate socket in a box before activation.
+Its failure and timeout paths move the socket value out of that box
+before awaiting close. The [candidate close patch](experiments/exit-boxed-candidate-close.patch)
+passes the box through the close helpers. That leaves only its pointer
+in the close futures while preserving the same socket owner and
+deadline. The change applies to `200170694`. The scratch revision is
+`87d177ed8`. It needs the locked WebSocket and MASQUE checks and
+the candidate-abort fixtures before comparing release allocation.

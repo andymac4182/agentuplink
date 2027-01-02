@@ -1,0 +1,105 @@
+diff --git a/crates/tunnel-exit-core/src/m2_runtime/data_io.rs b/crates/tunnel-exit-core/src/m2_runtime/data_io.rs
+index 9cb903c4f..7bb133e23 100644
+--- a/crates/tunnel-exit-core/src/m2_runtime/data_io.rs
++++ b/crates/tunnel-exit-core/src/m2_runtime/data_io.rs
+@@ -385,7 +385,7 @@ impl M2Actor {
+                     Err(refused) => {
+                         if let Some(socket) = refused.socket {
+                             let _ =
+-                                close_unattached_socket(*socket, attempt.new_connection_id).await;
++                                close_unattached_socket(socket, attempt.new_connection_id).await;
+                         }
+                     }
+                 }
+@@ -415,7 +415,7 @@ impl M2Actor {
+                     let _ = tokio::time::timeout(M2_CLOSE_TIMEOUT, dial).await;
+                     let had_socket = socket.is_some();
+                     let evidence = if let Some(socket) = socket {
+-                        close_unattached_socket(*socket, connection_id.clone()).await
++                        close_unattached_socket(socket, connection_id.clone()).await
+                     } else {
+                         ClosureEvidence {
+                             connection_id,
+diff --git a/crates/tunnel-exit-core/src/m2_runtime/rotation.rs b/crates/tunnel-exit-core/src/m2_runtime/rotation.rs
+index f982f599f..d71eea262 100644
+--- a/crates/tunnel-exit-core/src/m2_runtime/rotation.rs
++++ b/crates/tunnel-exit-core/src/m2_runtime/rotation.rs
+@@ -2571,7 +2571,7 @@ impl M2Actor {
+         let _ = tokio::time::timeout(M2_CLOSE_TIMEOUT, dial).await;
+         let connection_id = attempt.new_connection_id.clone();
+         let evidence = match socket {
+-            Some(socket) => close_unattached_socket(*socket, connection_id).await,
++            Some(socket) => close_unattached_socket(socket, connection_id).await,
+             None => ClosureEvidence {
+                 connection_id,
+                 local_closed: true,
+@@ -2644,7 +2644,7 @@ impl M2Actor {
+             });
+             if let Some(socket) = socket {
+                 evidence = Some(
+-                    close_unattached_socket_by(*socket, attempt.new_connection_id, deadline).await,
++                    close_unattached_socket_by(socket, attempt.new_connection_id, deadline).await,
+                 );
+             } else if evidence.is_none() {
+                 // Joining the dial task proves that any socket owned inside
+@@ -2716,7 +2716,7 @@ impl M2Actor {
+                 });
+             if let Some(socket) = socket {
+                 let closed =
+-                    close_unattached_socket_by(*socket, attempt.new_connection_id, deadline).await;
++                    close_unattached_socket_by(socket, attempt.new_connection_id, deadline).await;
+                 if !closed.is_complete() {
+                     return Err(ClientError::Transport {
+                         scope: "recovery pending carrier",
+@@ -2865,7 +2865,7 @@ impl M2Actor {
+             dial.abort();
+             let _ = dial.await;
+             if let Some(socket) = socket {
+-                let _ = close_unattached_socket(*socket, attempt.new_connection_id).await;
++                let _ = close_unattached_socket(socket, attempt.new_connection_id).await;
+             }
+         }
+         self.apply_admission(AdmissionEvent::Freeze);
+@@ -3022,7 +3022,7 @@ impl M2Actor {
+                 Err(error) => error.is_cancelled(),
+             });
+             if let Some(socket) = socket {
+-                let _ = close_unattached_socket(*socket, attempt.new_connection_id).await;
++                let _ = close_unattached_socket(socket, attempt.new_connection_id).await;
+             }
+         }
+     }
+diff --git a/crates/tunnel-exit-core/src/m2_runtime/session_loop.rs b/crates/tunnel-exit-core/src/m2_runtime/session_loop.rs
+index 30f01a827..8b2dbde02 100644
+--- a/crates/tunnel-exit-core/src/m2_runtime/session_loop.rs
++++ b/crates/tunnel-exit-core/src/m2_runtime/session_loop.rs
+@@ -1422,8 +1422,9 @@ impl M2Actor {
+
+ /// An uninstalled socket is owned by this future alone. Dropping a
+ /// stalled close at the deadline proves local closure, never peer closure.
++/// Keep the dialled socket in its existing allocation while closing it.
+ pub(super) async fn close_unattached_socket_by(
+-    socket: ClientWebSocket,
++    socket: Box<ClientWebSocket>,
+     connection_id: String,
+     deadline: tokio::time::Instant,
+ ) -> ClosureEvidence {
+@@ -1444,15 +1445,15 @@ pub(super) async fn close_unattached_socket_by(
+ }
+
+ pub(super) async fn close_unattached_socket(
+-    mut socket: ClientWebSocket,
++    mut socket: Box<ClientWebSocket>,
+     connection_id: String,
+ ) -> ClosureEvidence {
+     #[cfg(feature = "masque")]
+-    let close_completed = tokio::time::timeout(M2_CLOSE_TIMEOUT, socket.close())
++    let close_completed = tokio::time::timeout(M2_CLOSE_TIMEOUT, socket.as_mut().close())
+         .await
+         .is_ok();
+     #[cfg(not(feature = "masque"))]
+-    let close_completed = tokio::time::timeout(M2_CLOSE_TIMEOUT, socket.close(None))
++    let close_completed = tokio::time::timeout(M2_CLOSE_TIMEOUT, socket.as_mut().close(None))
+         .await
+         .is_ok();
+     // Dropping the owned socket after the bounded close attempt is the local
