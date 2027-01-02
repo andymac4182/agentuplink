@@ -1,4 +1,12 @@
 {
+  "deadline_source_audit": {
+    "early_response_case_start_ms_from_scenario": 32996,
+    "fixture_consumer_token_lifetime_seconds": 300,
+    "fixture_exchange_deadline_seconds": 180,
+    "fixture_peer_default_read_timeout_seconds": 10,
+    "forwarded_body_reads_use_absolute_deadline": true,
+    "negotiated_credit_test_command_elapsed_ms": 139530
+  },
   "device": {
     "cancel_received": false,
     "error": "StreamInterrupted",
@@ -28,6 +36,10 @@
     "request_outcome": "aborted",
     "response_outcome": "aborted"
   },
+  "ingress_watchdog_source_audit": {
+    "fin_after_end_budget_armed": false,
+    "response_head_wait_satisfied": true
+  },
   "owner": {
     "cancel_sent": false,
     "matching_terminal_exchange_in_snapshot": false,
@@ -49,10 +61,6 @@
       "replay_bytes_high_water": 50181,
       "sent_bytes": 50181
     }
-  },
-  "owner_watchdog_source_audit": {
-    "fin_after_end_budget_armed": false,
-    "response_head_wait_satisfied": true
   },
   "revision": "b6967e341d4b8d9c5b70108b438c5e9636748235",
   "rotation_observation": {
