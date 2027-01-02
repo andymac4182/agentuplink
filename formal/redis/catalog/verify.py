@@ -15,7 +15,7 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 BATCH = ROOT / "crates/tunnel-catalog/src/redis/batch.rs"
-CARRIER_DIGEST = "81b32c72085ca6d5ae6f5ba36d21930406950dba985135134122f549f6e4696b"
+CARRIER_DIGEST = "076f9f82a1a81a2dca26a66d7a8b9f854da178c4138ae988f1ba89b447a643c8"
 ORIGINAL_REV = "d7223d51e97c7a339e48133238dc8ccabb2412cc"
 DIGEST = "4e5f3abb58c4c52562589e178a386e9237fd45a513acff3892f76434fd30b699"
 COUNT_REV = "356dab1429b0587a0c7efb08dc681a870ade3ca8"

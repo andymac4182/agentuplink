@@ -1,7 +1,7 @@
 # Catalog adapter and historical batcher proofs
 
 Every run pins the checked-out [catalog adapter](../../../crates/tunnel-catalog/src/redis/batch.rs)
-to SHA-256 `81b32c72085ca6d5ae6f5ba36d21930406950dba985135134122f549f6e4696b`.
+to SHA-256 `076f9f82a1a81a2dca26a66d7a8b9f854da178c4138ae988f1ba89b447a643c8`.
 The runner includes its complete implementation in a private module with
 a deterministic stand-in for `redis_transport::Shared`. The Rust test
 exercises all byte deadlines. Kani chooses independent bytes for the
