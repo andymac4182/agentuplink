@@ -7773,8 +7773,7 @@ Switches fell in all eight matched pairs. Open heap fell in seven
 pairs, with median reductions of 31,952 and 41,936 bytes. Combined
 ready heap measured 1,355,280 bytes in both arms at each workload
 size. Small-message instructions rose in three of four pairs.
-Small-message median p99 rose 1.6%. Repeated-admission measurement
-and production acceptance remain open.
+Small-message median p99 rose 1.6%. Production acceptance remains open.
 
 Rebuild the pinned source pair with the lockfile, selecting both
 `tunnel-relay` and `tunnel-exit-node` release packages. Keep the exact
@@ -7788,9 +7787,36 @@ as the other resource screens.
 
 The source port onto `d17bd9d44` passed formatting, all 217 locked
 Redis library tests and strict locked workspace all-target Clippy at
-`31c356c90a01b4ffaa1d2c5c661ef488b85291ce`. Workspace tests, repeated
-admission and live acceptance are pending.
+`31c356c90a01b4ffaa1d2c5c661ef488b85291ce`. Workspace tests and live
+acceptance are pending.
 [Integration receipt](evidence/mesh/redis-busy-scratch/integration-static.txt)
+
+The same pinned binaries also completed a matched repeated-admission
+comparison on the physical Mac. Each arm opened 64 authenticated streams
+and verified a 1 KiB first echo on each for three bursts. Between bursts
+it closed every stream and confirmed the queues and replay were empty.
+All four alternating pairs verified 1,536 exchanges with eight namespace
+cleanups.
+
+| Burst | Median time per 64 admissions | Combined instructions per exchange | Combined switches per exchange |
+|---|---:|---:|---:|
+| First | 90.129 → 84.202 ms | 3,560,997 → 3,456,136 | 14.227 → 14.320 |
+| Repeated | 95.118 → 93.281 ms | 3,491,394 → 3,526,322 | 14.875 → 14.664 |
+
+The first burst used fewer instructions in all pairs. Repeated bursts used
+more instructions in three pairs, with a 1.0% rise in the median. For each
+repeated arm the comparison uses the median of bursts two and three before
+summarizing the four pairs.
+
+Use the [admission sampler](experiments/compare-authenticated-admission.py)
+from the checkout root with the same pinned binary directories under
+`mbx reserve --cpus 2`. The run used Python with `-IB` and a launcher
+that added the checkout's `scripts` directory to `sys.path` and invoked
+the sampler via `runpy.run_path(..., run_name="__main__")`.
+
+[All 24 bursts](evidence/mesh/redis-busy-scratch/admission-paired.csv)
+[Paired summary](evidence/mesh/redis-busy-scratch/admission-comparison.txt)
+[Host and preflight](evidence/mesh/redis-busy-scratch/admission-host.txt)
 
 ### Prepare a separate header for the relay's DATA frame writer
 

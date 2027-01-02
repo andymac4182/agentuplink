@@ -1,0 +1,16 @@
+start: Sat Jan  2 05:57:15 UTC 2027
+control source: 200170694af2e15afaebc4d3fbaad7107d8d44ae
+candidate source: a6e38b1e2afcdfa63e60a0dc7c7b51d70e5894eb
+runner source: bf2cb8ef9c02da44f5e8872551c5f48799ea08a1
+architecture: arm64
+macOS: 27.0
+load at start: 15:57  up 59 days, 49 mins, 1 user, load averages: 2.67 4.89 11.41
+counter preflight: {"instructions": 224004119, "mach_calls": 0, "switches": 1, "threads": 1, "unix_calls": 2}
+exit: Sat Jan  2 05:57:38 UTC 2027
+load at exit: 15:57  up 59 days, 49 mins, 1 user, load averages: 2.40 4.69 11.18
+All six binary hashes and both shared-binary comparisons passed.
+No Cargo, rustc, Clippy, peer benchmark or owned transport fixture at preflight.
+Three bursts per arm, four alternating pairs, 1,536 verified echoes.
+All eight fixtures exited and deleted their disposable Redis namespaces.
+Two preceding launcher attempts failed before fixture creation. The successful
+launcher inserted the repository scripts directory explicitly under Python -I.
