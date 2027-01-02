@@ -1,0 +1,55 @@
+Control
+tunnel-relay
+1014aba98: a9ba6ffc    	stp	x28, x27, [sp, #-0x60]!
+1014aba9c: a90167fa    	stp	x26, x25, [sp, #0x10]
+1014abaa0: a9025ff8    	stp	x24, x23, [sp, #0x20]
+1014abaa4: a90357f6    	stp	x22, x21, [sp, #0x30]
+1014abaa8: a9044ff4    	stp	x20, x19, [sp, #0x40]
+1014abaac: a9057bfd    	stp	x29, x30, [sp, #0x50]
+1014abab0: 910143fd    	add	x29, sp, #0x50
+1014abab4: d14007ff    	sub	sp, sp, #0x1, lsl #12   ; =0x1000
+1014abab8: f94003ff    	ldr	xzr, [sp]
+1014ababc: d14007ff    	sub	sp, sp, #0x1, lsl #12   ; =0x1000
+1014abac0: f94003ff    	ldr	xzr, [sp]
+1014abac4: d14007ff    	sub	sp, sp, #0x1, lsl #12   ; =0x1000
+1014abac8: f94003ff    	ldr	xzr, [sp]
+1014abacc: d14007ff    	sub	sp, sp, #0x1, lsl #12   ; =0x1000
+1014abad0: f94003ff    	ldr	xzr, [sp]
+1014abad4: d13b43ff    	sub	sp, sp, #0xed0
+1014abad8: f94003ff    	ldr	xzr, [sp]
+1014abadc: aa0303f6    	mov	x22, x3
+1014abae0: aa0203f7    	mov	x23, x2
+1014abae4: aa0103f8    	mov	x24, x1
+1014abae8: aa0003f3    	mov	x19, x0
+1014abaec: aa0803fc    	mov	x28, x8
+1014abaf0: a90c0be1    	stp	x1, x2, [sp, #0xc0]
+1014abaf4: f9006fe3    	str	x3, [sp, #0xd8]
+1014abaf8: f9405008    	ldr	x8, [x0, #0xa0]
+
+Candidate
+tunnel-relay
+1015ee398: a9ba6ffc    	stp	x28, x27, [sp, #-0x60]!
+1015ee39c: a90167fa    	stp	x26, x25, [sp, #0x10]
+1015ee3a0: a9025ff8    	stp	x24, x23, [sp, #0x20]
+1015ee3a4: a90357f6    	stp	x22, x21, [sp, #0x30]
+1015ee3a8: a9044ff4    	stp	x20, x19, [sp, #0x40]
+1015ee3ac: a9057bfd    	stp	x29, x30, [sp, #0x50]
+1015ee3b0: 910143fd    	add	x29, sp, #0x50
+1015ee3b4: d14007ff    	sub	sp, sp, #0x1, lsl #12   ; =0x1000
+1015ee3b8: f94003ff    	ldr	xzr, [sp]
+1015ee3bc: d14007ff    	sub	sp, sp, #0x1, lsl #12   ; =0x1000
+1015ee3c0: f94003ff    	ldr	xzr, [sp]
+1015ee3c4: d10503ff    	sub	sp, sp, #0x140
+1015ee3c8: aa0303f6    	mov	x22, x3
+1015ee3cc: aa0203f7    	mov	x23, x2
+1015ee3d0: aa0103f8    	mov	x24, x1
+1015ee3d4: aa0803f4    	mov	x20, x8
+1015ee3d8: a9030be1    	stp	x1, x2, [sp, #0x30]
+1015ee3dc: f90027e3    	str	x3, [sp, #0x48]
+1015ee3e0: f90007e0    	str	x0, [sp, #0x8]
+1015ee3e4: f9405008    	ldr	x8, [x0, #0xa0]
+1015ee3e8: 52800409    	mov	w9, #0x20               ; =32
+1015ee3ec: f100811f    	cmp	x8, #0x20
+1015ee3f0: 9a898115    	csel	x21, x8, x9, hi
+1015ee3f4: 910e03e8    	add	x8, sp, #0x380
+1015ee3f8: aa1503e0    	mov	x0, x21

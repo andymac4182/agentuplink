@@ -1,0 +1,14 @@
+Control e3ebfcbdeef5749f9d861c2e11fdbb42c946e919
+Candidate 44317532bf706d8930db2f6348410b8cfee54713
+2027-01-02T09:18:50Z
+arm64
+27.0
+2027-01-02T09:19:19Z
+Workspace formatting, strict relay-engine library Clippy and optimized locked relay build passed.
+Six verified fixtures, 6,144 exchanges and six namespace deletions. No timed counters collected.
+78dbeb1de578139b94173f621236c0d3125919eb958d1960c863f08d7d72363b  base/tunnel-relay
+7f571cf02cf9817cd9110767560d4f796282d00f10aec87f0d5361ee6933d400  base/tunnel-exit-node
+fd4c3ee2704121ccb900972907389f2bf13e5680bec2f71733308e5a6421d81e  base/tunnel-mcp-fixture
+7f571cf02cf9817cd9110767560d4f796282d00f10aec87f0d5361ee6933d400  candidate/tunnel-exit-node
+fd4c3ee2704121ccb900972907389f2bf13e5680bec2f71733308e5a6421d81e  candidate/tunnel-mcp-fixture
+206d836aad0558fa404dea7f1496926cd99eadb840b3f56785a411a589cc32e6  candidate/tunnel-relay

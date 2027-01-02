@@ -8187,3 +8187,34 @@ python3 -IB docs/experiments/summarize-redis-evalsha-parcels.py \
 
 [Parcel results](evidence/mesh/redis-evalsha-parcel-fit/parcel-summary.jsonl)
 [Host and binaries](evidence/mesh/redis-evalsha-parcel-fit/host.txt)
+
+### Construct the relay actor future in its pinned heap allocation
+
+The [isolated patch](experiments/relay-actor-future-in-place.patch)
+constructs the relay actor's existing future with `Box::write` before
+pinning it for the existing supervisor. The actor and shutdown order
+are the same. Workspace formatting, strict relay-engine library
+Clippy and the locked optimized relay build passed at `44317532b`.
+
+The [exact release prologues](evidence/mesh/relay-actor-in-place/prologues.txt)
+show the local reservation in `spawn_with_node_fence` falling from
+20,272 to 8,608 bytes, including saved registers. The exact control is
+`e3ebfcbde`. The exit and fixture were byte-identical.
+
+Six untimed phase fixtures verified 6,144 exchanges and cleaned up all
+six Redis namespaces. They covered ordinary startup, the public TLS
+listener first, and the device mTLS listener first. On both arms, the
+relay touched 144 KiB at listening and 176 KiB at authenticated readiness,
+with streams open and after close. A first handshake on either listener
+already reached 176 KiB. The exit touched 64 KiB at readiness, open and
+closed. The smaller constructor did not move any observed stack total.
+The patch remains experimental.
+
+Apply the patch to `e3ebfcbde` and build the locked relay via MBX.
+Compare the pinned executables with
+`python3 -IB docs/experiments/relay-actor-prologue.py CONTROL_RELAY CANDIDATE_RELAY`.
+Use `docs/experiments/startup-future-region-phases.py` with the repository
+root and the same pinned binary directories under a two-CPU MBX reservation.
+
+[Phase samples](evidence/mesh/relay-actor-in-place/phases.jsonl)
+[Host and binary pins](evidence/mesh/relay-actor-in-place/host.txt)

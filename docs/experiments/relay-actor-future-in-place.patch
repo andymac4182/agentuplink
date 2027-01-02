@@ -1,0 +1,13 @@
+diff --git a/crates/tunnel-relay-engine/src/actor/handle.rs b/crates/tunnel-relay-engine/src/actor/handle.rs
+index 02c5ab4df..639bf7c29 100644
+--- a/crates/tunnel-relay-engine/src/actor/handle.rs
++++ b/crates/tunnel-relay-engine/src/actor/handle.rs
+@@ -527,7 +527,7 @@ impl RelayHandle {
+         // cancellation token.  A panic in the actor must not leave listener
+         // tasks serving with no owner for their state.
+         let supervisor = ActorSupervisor {
+-            run: Box::pin(actor.run()),
++            run: Box::into_pin(Box::write(Box::new_uninit(), actor.run())),
+             stranded_claims,
+             completion: actor_completion_on_drop,
+         };
