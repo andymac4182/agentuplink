@@ -7915,9 +7915,26 @@ The locked optimized release `61ab1222b4995f386635f7b4a91871898b85c3da` verified
 authenticated echoes at 1 KiB, 16 KiB and 64 KiB, including a maximum
 record that spans two tunnel frames. The fixture checked settled queues
 and replay, two device sockets and Redis namespace cleanup. Reproduce
-with `python3 -IB docs/experiments/verify-segmented-echo.py PINNED_CANDIDATE`
-under one Tokio worker. The matched resource comparison and full relay
+with `TOKIO_WORKER_THREADS=1 python3 -IB docs/experiments/verify-segmented-echo.py PINNED_CANDIDATE`. The matched resource comparison and full relay
 acceptance remain pending.
 [Relay-focused receipt](evidence/mesh/websocket-binary-parts/relay-focused.txt)
 [Authenticated smoke](evidence/mesh/websocket-binary-parts/authenticated-smoke.txt)
 [Release hashes](evidence/mesh/websocket-binary-parts/release-binaries.sha256)
+
+### Borrow static Redis script bodies in prepared descriptors
+
+The ready allocation trace of `200170694` attributes 18,320 bytes across
+18 allocations to prepared scripts at each workload size. That total
+combines source and identifier allocations, including dynamic scripts.
+
+The [source-borrowing patch](experiments/borrow-prepared-script-source.patch)
+lets the catalog's static standalone descriptors borrow their immutable
+Lua body. Dynamic descriptors, including fenced cluster scripts, own
+their source. The existing owned identifier keeps the same lookup and
+validation path. The test checks that the static and owned constructors
+produce equal prepared descriptors and a valid source-identifier pair.
+
+Workspace formatting, the two focused script tests and strict locked
+Redis and catalog library Clippy passed on `a5df80c3208c5cc8561ac99f64313ba65547a782`.
+Authenticated memory measurement remains pending.
+[Focused receipt](evidence/mesh/redis-prepared-script/focused.txt)

@@ -1,0 +1,7 @@
+source a5df80c3208c5cc8561ac99f64313ba65547a782
+base 97b651a55
+arm64 macOS 27.0, Rust 1.100.1, MBX, one Cargo job, nice +15
+cargo fmt --all -- --check: passed
+cargo test --locked -p redis-transport --lib script::tests: 2 passed
+cargo clippy --locked -p redis-transport -p tunnel-catalog --lib -- -D warnings: passed
+Wrapper exited 0 at 2027-01-02T07:00:24Z. Socket tests and measurement are pending.

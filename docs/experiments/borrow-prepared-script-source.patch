@@ -1,0 +1,101 @@
+diff --git a/crates/redis-transport/src/script.rs b/crates/redis-transport/src/script.rs
+index 2a4916f36..9cf4afaa1 100644
+--- a/crates/redis-transport/src/script.rs
++++ b/crates/redis-transport/src/script.rs
+@@ -4,6 +4,8 @@
+ //! A script that produced that error after writing could otherwise run twice
+ //! if the client treated the reply as a cache miss.
+
++use std::borrow::Cow;
++
+ /// A script and its SHA-1 in hexadecimal, as Redis names it.
+ ///
+ /// [`Shared::script`](crate::Shared::script) sends `EVALSHA` first. Only a
+@@ -49,30 +51,39 @@ impl<'a> Script<'a> {
+     }
+ }
+
+-/// An owned prepared script for callers that keep the pair together.
++/// A prepared script, keeping its source paired with the Redis identifier.
+ #[derive(Clone, Debug, Eq, PartialEq)]
+ pub struct PreparedScript {
+-    source: String,
++    source: Cow<'static, str>,
+     hash: String,
+ }
+
+ impl PreparedScript {
+-    /// Compute and retain the Redis SHA-1 of `source`.
++    /// Compute and retain the Redis SHA-1 of an owned source.
+     #[must_use]
+     pub fn new(source: impl Into<String>) -> Self {
+-        let source = source.into();
++        Self::with_source(Cow::Owned(source.into()))
++    }
++
++    /// Borrow a script body with static lifetime and compute its Redis SHA-1.
++    #[must_use]
++    pub fn from_static(source: &'static str) -> Self {
++        Self::with_source(Cow::Borrowed(source))
++    }
++
++    fn with_source(source: Cow<'static, str>) -> Self {
+         let hash = sha1_hex(source.as_bytes());
+         Self {
++            source,
+             hash: std::str::from_utf8(&hash)
+                 .expect("SHA-1 hex is ASCII")
+                 .to_owned(),
+-            source,
+         }
+     }
+
+     #[must_use]
+     pub fn source(&self) -> &str {
+-        &self.source
++        self.source.as_ref()
+     }
+
+     #[must_use]
+@@ -83,8 +94,8 @@ impl PreparedScript {
+     #[must_use]
+     pub fn as_script(&self) -> Script<'_> {
+         Script {
+-            source: &self.source,
+-            hash: &self.hash,
++            source: self.source(),
++            hash: self.hash(),
+         }
+     }
+ }
+@@ -333,4 +344,17 @@ mod tests {
+             .paired()
+         );
+     }
++
++    #[test]
++    fn static_prepared_script_borrows_source_and_matches_owned_pair() {
++        static SOURCE: &str = "return redis.call('INCR', KEYS[1])";
++        let borrowed = PreparedScript::from_static(SOURCE);
++        let owned = PreparedScript::new(SOURCE);
++
++        assert!(matches!(&borrowed.source, Cow::Borrowed(_)));
++        assert!(matches!(&owned.source, Cow::Owned(_)));
++        assert_eq!(borrowed, owned);
++        assert!(borrowed.as_script().paired());
++        assert_eq!(format!("{borrowed:?}"), format!("{owned:?}"));
++    }
+ }
+diff --git a/crates/tunnel-catalog/src/redis/scripts.rs b/crates/tunnel-catalog/src/redis/scripts.rs
+index 97c61cf18..fd846ce2b 100644
+--- a/crates/tunnel-catalog/src/redis/scripts.rs
++++ b/crates/tunnel-catalog/src/redis/scripts.rs
+@@ -35,7 +35,7 @@ impl CachedReadOnlyScript {
+     pub(super) fn new(source: &'static str) -> Self {
+         Self {
+             source,
+-            standalone: PreparedScript::new(source),
++            standalone: PreparedScript::from_static(source),
+             cluster: OnceLock::new(),
+         }
+     }
