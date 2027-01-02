@@ -7268,3 +7268,34 @@ mbx reserve --cpus 2 -- python3 -IB docs/evidence/mesh/relay-only-current-resour
 [Metric summary](evidence/mesh/relay-only-current-resource/comparison.txt)
 [Host and executable pin verification](evidence/mesh/relay-only-current-resource/host.txt)
 [Executable SHA-256 hashes](evidence/mesh/relay-only-current-resource/binaries.sha256)
+
+### Exit stack before parsing configuration
+
+A private FIFO held each exit at its configuration read. Three
+runs per command and binary sampled Darwin stack-tagged regions on
+the physical arm64 Mac. Each child then rejected malformed synthetic
+TOML with the typed `CONFIG_ERROR` result and exited with status 2.
+The fixture stops before opening a network connection.
+
+| Exit command | Clean main dirtied pages | Published main dirtied pages | Clean secondary dirtied pages | Published secondary dirtied pages |
+| --- | ---: | ---: | ---: | ---: |
+| `config check` | 5–7 | 4 | 1 | 0 |
+| `connect` | 6 | 4 | 1 | 2 |
+
+The 16 KiB pages in the large main-thread mapping were dirty before
+either command received the first configuration byte. The published
+`connect` command also had two dirty pages in its bootstrap mapping.
+The matched published release measures 64 KiB of exit stack after
+authentication, when the bootstrap thread has exited. To reduce the
+exit's steady contribution, investigate the common early CLI path
+and subsequent polling on the main thread. These untimed region
+snapshots supplement the standard authenticated stack score.
+
+```sh
+mbx reserve --cpus 1 -- python3 -IB docs/experiments/exit-preconfig.py \
+  docs/experiments/relay-preconfig-regions.py PINNED_EXIT --sha256 EXPECTED_SHA256
+```
+
+[Clean snapshots](evidence/mesh/exit-preconfig-stack/clean.jsonl)
+[Published snapshots](evidence/mesh/exit-preconfig-stack/published.jsonl)
+[Host and executable pins](evidence/mesh/exit-preconfig-stack/host.txt)
