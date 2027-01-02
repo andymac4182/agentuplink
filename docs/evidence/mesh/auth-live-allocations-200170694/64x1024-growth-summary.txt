@@ -1,0 +1,47 @@
+relay allocated bytes 893296 ready, 1992944 open
+  ready bytes  open bytes   change    ready / open calls  site
+            0      196608   196608        0 /   64     tokio::runtime::task::core::Cell<::on_upgrade::{closure#0}, alloc::sync::Arc>>::new
+            0      163840   163840        0 /   64     tunnel_protocol::sequence::DirectionState>::record_received
+         3584      120064   116480        2 /   66     rustls::DeframerVecBuffer (server)
+         3072      101376    98304        2 /   66     hyper::server::conn::http1::UpgradeableConnection<hyper_util::server::conn::auto::rewind::Rewind<hyper_util::rt::tokio::TokioIo<tunnel_transport::quiet_tls::Tls
+       178720      260640    81920       43 /  171     aws_lc_0_48_0_OPENSSL_malloc
+            0       74240    74240        0 /  129     tunnel_relay_engine::actor::RelayActor>::admit_consumer_stream
+         2672       59568    56896        2 /    7     redis_transport::recycle::take_read_scratch
+         1536       50688    49152        2 /   66     rustls::conn::ConnectionCore>::for_server
+            0       38400    38400        0 /   15     redis_transport::request::Request>::args::
+         8192       40960    32768       16 /   80     tokio::runtime::io::registration_set::RegistrationSet>::allocate
+            0       27584    27584        0 /   16     tokio::sync::mpsc::list::Tx>::push
+         1600       22080    20480       10 /  138     tokio_util::sync::cancellation_token::CancellationToken>::new
+          512       16896    16384        2 /   66     rustls::server::tls13::ExpectFinished as rustls::common_state::State>::handle
+         1600       12800    11200        4 /   32     redis_transport::recycle::Home>::new
+         1680       12400    10720       21 /  155     tokio::sync::notify::NotifiedProject>::poll_notified
+          320       10560    10240        4 /  132     tokio_tungstenite::handshake::SkippedHandshakeFuture<<tokio_tungstenite::WebSocketStream<hyper_util::rt::tokio::TokioIo>>::from_raw_socket::{closure#0}::{closur
+          512        9568     9056        5 /   69     tunnel_transport::room::Room>::placed
+        19712       26880     7168       11 /   11     rustls::DeframerVecBuffer (client)
+            0        7168     7168        0 /   64     tunnel_relay_engine::http::consumer::echo_stream as axum::handler::Handler<(axum_core::extract::private::ViaRequest, axum::extract::state::State, core::option::
+          224        7392     7168        2 /   66     rustls::server::tls13::ExpectTraffic as rustls::common_state::State>::handle
+         1456        8624     7168       13 /   77     rustls::common_state::CommonState>::send_msg
+            0        6144     6144        0 /   64     tunnel_protocol::sequence::DirectionState>::accept_contiguous
+            0        6144     6144        0 /   64     tunnel_protocol::sequence::DirectionState>::commit_emit
+          560        5680     5120        7 /   71     tokio_util::sync::cancellation_token::CancellationToken>::is_cancelled
+exit allocated bytes 476768 ready, 836144 open
+  ready bytes  open bytes   change    ready / open calls  site
+            0      163840   163840        0 /   64     tunnel_protocol::sequence::DirectionState>::record_received
+          224       67872    67648        1 /   74     tunnel_exit_core::m2_runtime::live_streams::LiveStreams>::insert
+            0       24576    24576        0 /   64     tunnel_protocol::control::encode_control_with_roster_limit
+         2048       25728    23680        2 /  146     tunnel_exit_core::m2_runtime::M2Actor>::handle_open
+            0       20480    20480        0 /    2     bytes::bytes_mut::BytesMut>::reserve_inner
+         2560       20480    17920        1 /    1     tungstenite::protocol::frame::FrameCodec>::buffer_frame::<tokio_tungstenite::compat::AllowStd<tokio_tungstenite::stream::MaybeTlsStream>>
+            0       14848    14848        0 /    7     tokio::sync::mpsc::chan::Tx>::send
+          640        8832     8192       14 /  206     &mut serde_json::de::Deserializer as serde_core::de::Deserializer>::deserialize_string::
+            0        7168     7168        0 /  128     tunnel_exit_core::m2_runtime::M2Actor>::try_admit_open
+            0        6144     6144        0 /   64     tunnel_protocol::sequence::DirectionState>::commit_emit
+            0        6144     6144        0 /   64     tunnel_protocol::sequence::DirectionState>::accept_contiguous
+         3584        7168     3584        2 /    2     rustls::DeframerVecBuffer (client)
+            0        3072     3072        0 /   64     uuid::Uuid as core::fmt::Display>::fmt
+            0        2048     2048        0 /   64     bytes::bytes::shallow_clone_vec
+            0        1280     1280        0 /    1     tunnel_exit_core::m2_runtime::M2Actor>::defer_pending_output_with
+          224         560      336        2 /    2     rustls::common_state::CommonState>::take_received_plaintext
+            0         128      128        0 /    1     tunnel_exit_core::device_liveness::Watched<futures_util::stream::stream::split::SplitStream<tokio_tungstenite::WebSocketStream<tokio_tungstenite::stream::MaybeT
+           48          80       32        1 /    1     tunnel_exit_node::supervisor::status::ConnectStatusEmitter>::remember
+           48          80       32        1 /    1     tokio::sync::watch::Sender>::send_if_modified::<<tokio::sync::watch::Sender>::send_modify<::publish_status::{closure#0}>::{closure#0}>

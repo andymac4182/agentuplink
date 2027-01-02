@@ -1,0 +1,48 @@
+{
+  "binary_sha256": {
+    "tunnel-exit-node": "7f571cf02cf9817cd9110767560d4f796282d00f10aec87f0d5361ee6933d400",
+    "tunnel-mcp-fixture": "fd4c3ee2704121ccb900972907389f2bf13e5680bec2f71733308e5a6421d81e",
+    "tunnel-relay": "ce41aa51ac8b90cf0e5d5ca7cfd07533106551828feb52459be36469c483b982"
+  },
+  "cargo_processes_at_launch": 3,
+  "cases": [
+    {
+      "payload_bytes": 16384,
+      "streams": 32,
+      "tracked_live_bytes": {
+        "exit": {
+          "open": 715104,
+          "ready": 476768
+        },
+        "relay": {
+          "open": 1522400,
+          "ready": 893296
+        }
+      },
+      "verified_exchanges": 16384
+    },
+    {
+      "payload_bytes": 1024,
+      "streams": 64,
+      "tracked_live_bytes": {
+        "exit": {
+          "open": 836144,
+          "ready": 476768
+        },
+        "relay": {
+          "open": 1992944,
+          "ready": 893296
+        }
+      },
+      "verified_exchanges": 32768
+    }
+  ],
+  "end_utc": "2027-01-02T03:37:47Z",
+  "host": "physical arm64 macOS Mac",
+  "method": "MallocStackLogging and malloc_history, ready and open fixture barriers, no resource scoring",
+  "revision": "200170694af2e15afaebc4d3fbaad7107d8d44ae",
+  "rounds": 512,
+  "runner_revision": "a4525084d8058f0b49f3a7d686fc5f8dd064f39a",
+  "start_utc": "2027-01-02T03:37:12Z",
+  "workers": 1
+}

@@ -7644,3 +7644,32 @@ in the close futures while preserving the same socket owner and
 deadline. The change applies to `200170694`. The scratch revision is
 `87d177ed8`. It needs the locked WebSocket and MASQUE checks and
 the candidate-abort fixtures before comparing release allocation.
+
+### Attribute live allocations in the exact published resource release
+
+The [allocation capture](evidence/mesh/auth-live-allocations-200170694/capture.json)
+used the exact `200170694` relay, exit and fixture binaries from the
+[paired resource score](#published-axum-and-c240-release-versus-clean-baseline).
+It used one worker and 512 rounds per stream and verified 49,152
+exchanges. This untimed capture ran during ordinary workspace checks.
+The values count instrumented live allocations at the ready and open
+barriers. The uninstrumented comparison remains the resource score.
+
+| Workload | Relay ready bytes | Relay open bytes | Exit ready bytes | Exit open bytes |
+| --- | ---: | ---: | ---: | ---: |
+| 32 × 16 KiB | 893,296 | 1,522,400 | 476,768 | 715,104 |
+| 64 × 1 KiB | 893,296 | 1,992,944 | 476,768 | 836,144 |
+
+At 64 streams the largest individual growth sites were 196,608 bytes
+for relay upgrade tasks and 163,840 bytes in each process for receive
+sequence history. The relay also retained 116,480 additional bytes
+in TLS receive buffers and 98,304 in HTTP/1 upgrade connections.
+The Redis recycle read scratch added 56,896 relay bytes at that
+barrier. At 32 streams it added 59,456 bytes. These two snapshots do
+not establish Redis scratch growth per stream.
+
+[32-stream ready allocations](evidence/mesh/auth-live-allocations-200170694/32x16384-ready-summary.txt)
+and [open growth](evidence/mesh/auth-live-allocations-200170694/32x16384-growth-summary.txt)
+
+[64-stream ready allocations](evidence/mesh/auth-live-allocations-200170694/64x1024-ready-summary.txt)
+and [open growth](evidence/mesh/auth-live-allocations-200170694/64x1024-growth-summary.txt)
