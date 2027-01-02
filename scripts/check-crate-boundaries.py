@@ -471,11 +471,10 @@ FIXTURES = (
                 "tunnel-exit-node",
             ),
         },
-        # `tunnel-cluster-runtime` itself must not depend on `axum`; `axum` and
-        # `WEBSOCKET_PATCH` enter transitively only because `tunnel-transport`
-        # still bundles its public listener alongside the HTTP/3 peer driver.
+        # The generic HTTP listener in `tunnel-transport` uses Axum without
+        # the WebSocket feature. The relay's upgrade path owns that patch.
         forbidden_direct={"tunnel-cluster-runtime": names("axum")},
-        patches=RELAY_PATCHES,
+        patches=PATCHES | TLS_PATCH,
         features={"tunnel-cluster-runtime": ("http3",)},
     ),
     Fixture(
