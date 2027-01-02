@@ -1397,3 +1397,27 @@ No Git history is needed. A successful run reproduces the native validation,
 summaries and threshold failures in the runner log. Check
 `holdout.log_verdict` and `holdout.threshold_misses_by_kind` for the
 performance result.
+
+### Return H2 receive credit in the DATA poll
+
+Both binaries used the same private `h2 0.4.21` source and locked graph.
+The [dependency patch](experiments/h2-wave4-receive-credit-dependency.patch)
+adds a receive operation that returns the frame's credit under the same lock
+that dequeues it. The [Meshmallow patch](experiments/h2-wave4-receive-credit-mesh.patch)
+uses it in the body reader. The control returns the same frame credit in a
+separate call. Apply the patches with `git apply --unidiff-zero` to their
+respective source trees. The base Agent Uplink revision is `d8c454321`.
+
+Strict focused Clippy and nine authenticated socket tests passed. The matched
+physical Mac run verified 2,377,219 operations in 32 four-second windows and
+256 during drain. Each profile had four matched windows for each binary and
+each topology. The largest cohort was 80,194 verified operations, below the
+guard. Positive throughput changes below mean the candidate was faster.
+
+| Direction | Control median isolated/shared | Candidate median isolated/shared | Pairs at 95%, control to candidate | Paired isolated change | Paired shared change |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Upload | 93.92% | 91.28% | 1 to 0 of 4 | +0.52% | +4.32% |
+| Download | 99.29% | 93.00% | 3 to 1 of 4 | −4.26% | +1.00% |
+
+The candidate remains experimental. The original 95% floor and full holdout
+remain open. [Pinned binaries and paired results](evidence/mesh-mixed/h2-wave4-receive-credit.json)

@@ -1,0 +1,34 @@
+--- a/src/share.rs
++++ b/src/share.rs
+@@ -415,0 +416,8 @@
++    /// Receive a data frame and return its flow-control capacity.
++    ///
++    /// Use this when received bytes can be credited immediately. Do not
++    /// release capacity again for the bytes returned by this method.
++    pub async fn data_and_release_capacity(&mut self) -> Option<Result<Bytes, crate::Error>> {
++        crate::poll_fn(move |cx| self.inner.inner.poll_data::<true>(cx)).await
++    }
++
+@@ -423 +431 @@
+-        self.inner.inner.poll_data(cx).map_err(Into::into)
++        self.inner.inner.poll_data::<false>(cx)
+--- a/src/proto/streams/streams.rs
++++ b/src/proto/streams/streams.rs
+@@ -1532 +1532,4 @@
+-    pub fn poll_data(&mut self, cx: &Context) -> Poll<Option<Result<Bytes, proto::Error>>> {
++    pub fn poll_data<const RELEASE_CAPACITY: bool>(
++        &mut self,
++        cx: &Context,
++    ) -> Poll<Option<Result<Bytes, crate::Error>>> {
+@@ -1545,0 +1549,8 @@
++                    if RELEASE_CAPACITY {
++                        let released = me.actions.recv.release_capacity(
++                            data.payload.len() as WindowSize,
++                            &mut stream,
++                            &mut me.actions.task,
++                        );
++                        return Some(released.map(|()| data.payload).map_err(Into::into));
++                    }
+@@ -1548 +1559 @@
+-                Some(Err(err)) => Some(Err(err)),
++                Some(Err(err)) => Some(Err(err.into())),

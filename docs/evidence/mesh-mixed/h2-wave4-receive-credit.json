@@ -1,0 +1,495 @@
+{
+  "binary_pins": {
+    "release_separate": {
+      "revision": "7bd8f07027ca64abc6ccbc732fa28c01e5cdd9f6",
+      "sha256": "b5879e3ab08f72c85351d1145730e09550189b6f756e7ee31f741f572055cd9b"
+    },
+    "release_with_data": {
+      "revision": "448eecc58f6de4bfbce559c6b4ecef7e2764f19b",
+      "sha256": "eff3ca52555f5ce7b35a406e7c5d9531299375807591e1469ffdcee0cf3484d4"
+    }
+  },
+  "completed_at": "2027-01-02T02:53:03Z",
+  "drain_verified": 256,
+  "focused_checks": {
+    "authenticated_http2_socket_tests_passed": 9,
+    "strict_clippy": true
+  },
+  "frozen_policy_sha256": "77c66769c99bb97a83f8ccce9646ea39f0835c025c18251b4176d856aa4fc1e0",
+  "in_window_verified": 2377219,
+  "loopback_runner": {
+    "revision": "95fcc633043806b2af346adacc05495745f2e71b",
+    "sha256": "75774ee782397fe3fae7ee87927c62ad4880e710479decfc43c78b122daa3fff"
+  },
+  "maximum_verified_cohort": 80194,
+  "measurement_runner_sha256": "fb1ce3c4e55a3d666b7af47518dec9eabba56c3456dba61a12fbbb1c769362f2",
+  "patch_sha256": {
+    "h2-wave4-receive-credit-dependency.patch": "c78081ba520fa77b880d6e759274374b1669ad64c3ed7df0f567fffe4a04fdc6",
+    "h2-wave4-receive-credit-mesh.patch": "0e52603c1ffefc1d424547f3ea745c5eee1b0d7170469d2e2a53bcb75a6a5345"
+  },
+  "results": [
+    {
+      "floor": 0.95,
+      "profile": "bulk-up",
+      "rates": {
+        "release_separate": {
+          "isolated": 586326016.0,
+          "shared": 621035520.0
+        },
+        "release_with_data": {
+          "isolated": 586858496.0,
+          "shared": 656883712.0
+        }
+      },
+      "ratios": {
+        "release_separate": 0.944110275689223,
+        "release_with_data": 0.8933978499987529
+      },
+      "repeat": 1
+    },
+    {
+      "floor": 0.95,
+      "profile": "bulk-down",
+      "rates": {
+        "release_separate": {
+          "isolated": 628318208.0,
+          "shared": 647086080.0
+        },
+        "release_with_data": {
+          "isolated": 604282880.0,
+          "shared": 652075008.0
+        }
+      },
+      "ratios": {
+        "release_separate": 0.970996328649196,
+        "release_with_data": 0.9267076219550496
+      },
+      "repeat": 1
+    },
+    {
+      "floor": 0.95,
+      "profile": "bulk-down",
+      "rates": {
+        "release_separate": {
+          "isolated": 617889792.0,
+          "shared": 599638016.0
+        },
+        "release_with_data": {
+          "isolated": 588840960.0,
+          "shared": 606969856.0
+        }
+      },
+      "ratios": {
+        "release_separate": 1.0304379901090193,
+        "release_with_data": 0.970132131240468
+      },
+      "repeat": 2
+    },
+    {
+      "floor": 0.95,
+      "profile": "bulk-up",
+      "rates": {
+        "release_separate": {
+          "isolated": 579559424.0,
+          "shared": 627097600.0
+        },
+        "release_with_data": {
+          "isolated": 585080832.0,
+          "shared": 643022848.0
+        }
+      },
+      "ratios": {
+        "release_separate": 0.9241933376877858,
+        "release_with_data": 0.9098912018753026
+      },
+      "repeat": 2
+    },
+    {
+      "floor": 0.95,
+      "profile": "bulk-up",
+      "rates": {
+        "release_separate": {
+          "isolated": 589012992.0,
+          "shared": 607428608.0
+        },
+        "release_with_data": {
+          "isolated": 588619776.0,
+          "shared": 642777088.0
+        }
+      },
+      "ratios": {
+        "release_separate": 0.9696826659833578,
+        "release_with_data": 0.9157448001631321
+      },
+      "repeat": 3
+    },
+    {
+      "floor": 0.95,
+      "profile": "bulk-down",
+      "rates": {
+        "release_separate": {
+          "isolated": 595755008.0,
+          "shared": 637386752.0
+        },
+        "release_with_data": {
+          "isolated": 566108160.0,
+          "shared": 606625792.0
+        }
+      },
+      "ratios": {
+        "release_separate": 0.9346837004858237,
+        "release_with_data": 0.9332081943525408
+      },
+      "repeat": 3
+    },
+    {
+      "floor": 0.95,
+      "profile": "bulk-down",
+      "rates": {
+        "release_separate": {
+          "isolated": 601071616.0,
+          "shared": 592273408.0
+        },
+        "release_with_data": {
+          "isolated": 580206592.0,
+          "shared": 640516096.0
+        }
+      },
+      "ratios": {
+        "release_separate": 1.0148549772472648,
+        "release_with_data": 0.9058423287460992
+      },
+      "repeat": 4
+    },
+    {
+      "floor": 0.95,
+      "profile": "bulk-up",
+      "rates": {
+        "release_separate": {
+          "isolated": 570138624.0,
+          "shared": 610246656.0
+        },
+        "release_with_data": {
+          "isolated": 587358208.0,
+          "shared": 627687424.0
+        }
+      },
+      "ratios": {
+        "release_separate": 0.9342757037574,
+        "release_with_data": 0.9357495236355093
+      },
+      "repeat": 4
+    }
+  ],
+  "scope": "Native H2 DATA receive and immediate credit return under one lock",
+  "settings": {
+    "bulk_bytes": 32768,
+    "bulk_slots": 7,
+    "connection_receive_window": 8388608,
+    "connections": 1,
+    "duration_s": 4,
+    "minimum_samples": 100,
+    "offered_bulk_workers": 8,
+    "phase_probes": false,
+    "prefetch": false,
+    "queue_slots": 64,
+    "rpc_slots": 1,
+    "runtime_workers_per_process": 2,
+    "seed": 741,
+    "streams": 8,
+    "toolchain": "rustc-1.100.1",
+    "transport": "authenticated native HTTP/2",
+    "warm_ms": 0
+  },
+  "started_at": "2027-01-02T02:50:46Z",
+  "trials": [
+    {
+      "binary": "release_separate",
+      "drain_verified": 8,
+      "in_window_verified": 75810,
+      "isolated": false,
+      "profile": "bulk-up",
+      "repeat": 1,
+      "verified_operations": 75818
+    },
+    {
+      "binary": "release_with_data",
+      "drain_verified": 8,
+      "in_window_verified": 71638,
+      "isolated": true,
+      "profile": "bulk-up",
+      "repeat": 1,
+      "verified_operations": 71646
+    },
+    {
+      "binary": "release_separate",
+      "drain_verified": 8,
+      "in_window_verified": 71573,
+      "isolated": true,
+      "profile": "bulk-up",
+      "repeat": 1,
+      "verified_operations": 71581
+    },
+    {
+      "binary": "release_with_data",
+      "drain_verified": 8,
+      "in_window_verified": 80186,
+      "isolated": false,
+      "profile": "bulk-up",
+      "repeat": 1,
+      "verified_operations": 80194
+    },
+    {
+      "binary": "release_separate",
+      "drain_verified": 8,
+      "in_window_verified": 78990,
+      "isolated": false,
+      "profile": "bulk-down",
+      "repeat": 1,
+      "verified_operations": 78998
+    },
+    {
+      "binary": "release_with_data",
+      "drain_verified": 8,
+      "in_window_verified": 73765,
+      "isolated": true,
+      "profile": "bulk-down",
+      "repeat": 1,
+      "verified_operations": 73773
+    },
+    {
+      "binary": "release_separate",
+      "drain_verified": 8,
+      "in_window_verified": 76699,
+      "isolated": true,
+      "profile": "bulk-down",
+      "repeat": 1,
+      "verified_operations": 76707
+    },
+    {
+      "binary": "release_with_data",
+      "drain_verified": 8,
+      "in_window_verified": 79599,
+      "isolated": false,
+      "profile": "bulk-down",
+      "repeat": 1,
+      "verified_operations": 79607
+    },
+    {
+      "binary": "release_with_data",
+      "drain_verified": 8,
+      "in_window_verified": 71880,
+      "isolated": true,
+      "profile": "bulk-down",
+      "repeat": 2,
+      "verified_operations": 71888
+    },
+    {
+      "binary": "release_with_data",
+      "drain_verified": 8,
+      "in_window_verified": 74093,
+      "isolated": false,
+      "profile": "bulk-down",
+      "repeat": 2,
+      "verified_operations": 74101
+    },
+    {
+      "binary": "release_separate",
+      "drain_verified": 8,
+      "in_window_verified": 73198,
+      "isolated": false,
+      "profile": "bulk-down",
+      "repeat": 2,
+      "verified_operations": 73206
+    },
+    {
+      "binary": "release_separate",
+      "drain_verified": 8,
+      "in_window_verified": 75426,
+      "isolated": true,
+      "profile": "bulk-down",
+      "repeat": 2,
+      "verified_operations": 75434
+    },
+    {
+      "binary": "release_with_data",
+      "drain_verified": 8,
+      "in_window_verified": 71421,
+      "isolated": true,
+      "profile": "bulk-up",
+      "repeat": 2,
+      "verified_operations": 71429
+    },
+    {
+      "binary": "release_with_data",
+      "drain_verified": 8,
+      "in_window_verified": 78494,
+      "isolated": false,
+      "profile": "bulk-up",
+      "repeat": 2,
+      "verified_operations": 78502
+    },
+    {
+      "binary": "release_separate",
+      "drain_verified": 8,
+      "in_window_verified": 76550,
+      "isolated": false,
+      "profile": "bulk-up",
+      "repeat": 2,
+      "verified_operations": 76558
+    },
+    {
+      "binary": "release_separate",
+      "drain_verified": 8,
+      "in_window_verified": 70747,
+      "isolated": true,
+      "profile": "bulk-up",
+      "repeat": 2,
+      "verified_operations": 70755
+    },
+    {
+      "binary": "release_separate",
+      "drain_verified": 8,
+      "in_window_verified": 71901,
+      "isolated": true,
+      "profile": "bulk-up",
+      "repeat": 3,
+      "verified_operations": 71909
+    },
+    {
+      "binary": "release_separate",
+      "drain_verified": 8,
+      "in_window_verified": 74149,
+      "isolated": false,
+      "profile": "bulk-up",
+      "repeat": 3,
+      "verified_operations": 74157
+    },
+    {
+      "binary": "release_with_data",
+      "drain_verified": 8,
+      "in_window_verified": 78464,
+      "isolated": false,
+      "profile": "bulk-up",
+      "repeat": 3,
+      "verified_operations": 78472
+    },
+    {
+      "binary": "release_with_data",
+      "drain_verified": 8,
+      "in_window_verified": 71853,
+      "isolated": true,
+      "profile": "bulk-up",
+      "repeat": 3,
+      "verified_operations": 71861
+    },
+    {
+      "binary": "release_separate",
+      "drain_verified": 8,
+      "in_window_verified": 72724,
+      "isolated": true,
+      "profile": "bulk-down",
+      "repeat": 3,
+      "verified_operations": 72732
+    },
+    {
+      "binary": "release_separate",
+      "drain_verified": 8,
+      "in_window_verified": 77806,
+      "isolated": false,
+      "profile": "bulk-down",
+      "repeat": 3,
+      "verified_operations": 77814
+    },
+    {
+      "binary": "release_with_data",
+      "drain_verified": 8,
+      "in_window_verified": 74051,
+      "isolated": false,
+      "profile": "bulk-down",
+      "repeat": 3,
+      "verified_operations": 74059
+    },
+    {
+      "binary": "release_with_data",
+      "drain_verified": 8,
+      "in_window_verified": 69105,
+      "isolated": true,
+      "profile": "bulk-down",
+      "repeat": 3,
+      "verified_operations": 69113
+    },
+    {
+      "binary": "release_with_data",
+      "drain_verified": 8,
+      "in_window_verified": 78188,
+      "isolated": false,
+      "profile": "bulk-down",
+      "repeat": 4,
+      "verified_operations": 78196
+    },
+    {
+      "binary": "release_separate",
+      "drain_verified": 8,
+      "in_window_verified": 73373,
+      "isolated": true,
+      "profile": "bulk-down",
+      "repeat": 4,
+      "verified_operations": 73381
+    },
+    {
+      "binary": "release_with_data",
+      "drain_verified": 8,
+      "in_window_verified": 70826,
+      "isolated": true,
+      "profile": "bulk-down",
+      "repeat": 4,
+      "verified_operations": 70834
+    },
+    {
+      "binary": "release_separate",
+      "drain_verified": 8,
+      "in_window_verified": 72299,
+      "isolated": false,
+      "profile": "bulk-down",
+      "repeat": 4,
+      "verified_operations": 72307
+    },
+    {
+      "binary": "release_with_data",
+      "drain_verified": 8,
+      "in_window_verified": 76622,
+      "isolated": false,
+      "profile": "bulk-up",
+      "repeat": 4,
+      "verified_operations": 76630
+    },
+    {
+      "binary": "release_separate",
+      "drain_verified": 8,
+      "in_window_verified": 69597,
+      "isolated": true,
+      "profile": "bulk-up",
+      "repeat": 4,
+      "verified_operations": 69605
+    },
+    {
+      "binary": "release_with_data",
+      "drain_verified": 8,
+      "in_window_verified": 71699,
+      "isolated": true,
+      "profile": "bulk-up",
+      "repeat": 4,
+      "verified_operations": 71707
+    },
+    {
+      "binary": "release_separate",
+      "drain_verified": 8,
+      "in_window_verified": 74493,
+      "isolated": false,
+      "profile": "bulk-up",
+      "repeat": 4,
+      "verified_operations": 74501
+    }
+  ]
+}

@@ -1,0 +1,12 @@
+diff --git a/crates/mesh-transport/src/http2.rs b/crates/mesh-transport/src/http2.rs
+index 2c334af79..4cdf19989 100644
+--- a/crates/mesh-transport/src/http2.rs
++++ b/crates/mesh-transport/src/http2.rs
+@@ -1039 +1039 @@ impl ReceiveBody {
+-                let next = timeout_at(deadline, self.stream.data())
++                let next = timeout_at(deadline, self.stream.data_and_release_capacity())
+@@ -1046,4 +1045,0 @@ impl ReceiveBody {
+-                self.stream
+-                    .flow_control()
+-                    .release_capacity(bytes.len())
+-                    .map_err(|error| classify_h2_error(&error))?;
