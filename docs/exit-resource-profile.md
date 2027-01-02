@@ -7299,3 +7299,21 @@ mbx reserve --cpus 1 -- python3 -IB docs/experiments/exit-preconfig.py \
 [Clean snapshots](evidence/mesh/exit-preconfig-stack/clean.jsonl)
 [Published snapshots](evidence/mesh/exit-preconfig-stack/published.jsonl)
 [Host and executable pins](evidence/mesh/exit-preconfig-stack/host.txt)
+
+A follow-up held each binary's `--version` output on a full pipe
+and drained the pipe after sampling. All six commands printed the
+expected version and exited successfully. The published binary
+again had four dirty main-stack pages in all three observations.
+The clean binary had five or six dirty main-stack pages and one
+dirty secondary page. The published Rust `main` prologue reserves
+2,304 bytes, including the saved registers. The region totals
+include the rest of process startup and do not attribute the four
+pages to that frame.
+
+```sh
+mbx reserve --cpus 1 -- python3 -IB docs/experiments/exit-early-output.py \
+  docs/experiments/relay-preconfig-regions.py PINNED_EXIT --sha256 EXPECTED_SHA256
+```
+
+[Clean version snapshots](evidence/mesh/exit-preconfig-stack/clean-version.jsonl)
+[Published version snapshots](evidence/mesh/exit-preconfig-stack/published-version.jsonl)
