@@ -52,6 +52,8 @@ mod authority_fault_proxy;
 mod canary_diagnostics;
 #[path = "common/m7_deployment.rs"]
 mod common;
+#[path = "common/listener_reservation.rs"]
+mod listener_reservation;
 #[path = "m6_online_authority/mixed.rs"]
 mod mixed;
 #[path = "common/authority_publication_observer.rs"]
@@ -64,6 +66,7 @@ use common::{
     parse_plaintext_upstream, relay_binary_path, toml_path, toml_string, wait_for_exit,
     wait_for_ready,
 };
+use listener_reservation::reserve_listener;
 use publication_observer::{AdoptionTarget, Observation as PublicationObservation};
 
 type GateResult<T = ()> = Result<T, &'static str>;
@@ -120,58 +123,14 @@ async fn command(binary: &Path, args: &[String]) -> GateResult {
     )
 }
 
-// The CLI binds after exec. A port from bind(0) can become the source of
-// an outgoing Redis or readiness connection during that handoff. Keep the
-// listener reservations, but also exclude the kernel's automatic port pool.
-fn automatic_ports() -> GateResult<std::ops::RangeInclusive<u16>> {
-    #[cfg(target_os = "linux")]
-    {
-        let bounds = fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
-            .map_err(|_| "read Linux automatic port range")?;
-        let mut ports = bounds.split_whitespace().map(str::parse::<u16>);
-        match (ports.next(), ports.next(), ports.next()) {
-            (Some(Ok(first)), Some(Ok(last)), None) if first <= last => Ok(first..=last),
-            _ => Err("invalid Linux automatic port range"),
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        Ok(49152..=65535)
-    }
-}
-
-fn listener_candidates(
-    start: u16,
-    automatic: std::ops::RangeInclusive<u16>,
-) -> impl Iterator<Item = u16> {
-    (0..16384)
-        .map(move |offset| 16384 + start.wrapping_add(offset) % 16384)
-        .filter(move |port| !automatic.contains(port))
-        .take(256)
-}
-
-fn reserve_listener<T>(
-    bind: impl Fn(SocketAddr) -> std::io::Result<T>,
-) -> GateResult<(SocketAddr, T)> {
-    // Try occupied alternatives only before publishing the new address.
-    let start = Uuid::new_v4().as_fields().1;
-    for port in listener_candidates(start, automatic_ports()?) {
-        let address = SocketAddr::from(([127, 0, 0, 1], port));
-        match bind(address) {
-            Ok(socket) => return Ok((address, socket)),
-            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => continue,
-            Err(_) => return Err("bind fixture listener"),
-        }
-    }
-    Err("no available fixture listener outside automatic port range")
-}
-
 fn reserve_tcp() -> GateResult<(SocketAddr, TcpListener)> {
     reserve_listener(TcpListener::bind)
 }
 
 #[test]
 fn cli_listeners_exclude_automatic_source_ports() {
+    use listener_reservation::{automatic_ports, listener_candidates};
+
     // Even a non-default Linux range covering the first 4,096 candidates
     // must leave the full allocation budget outside the automatic pool.
     let candidates = listener_candidates(0, 16384..=20479).collect::<Vec<_>>();
