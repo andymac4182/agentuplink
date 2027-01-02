@@ -8589,3 +8589,47 @@ checker for the four-metric score.
 
 [Phase samples](evidence/mesh/exit-deferred-device-key/pre-tls/rows.jsonl)
 [Host and run window](evidence/mesh/exit-deferred-device-key/pre-tls/host.txt)
+
+#### Locate the exit stack increase across the bootstrap handoff
+
+The [handoff probe](evidence/mesh/exit-deferred-device-key/handoff/exit-auth-handoff.py)
+holds the exact exit's synthetic ready output in a full pipe after
+the relay reports one authenticated device session and both expected
+device sockets, with zero consumer streams. The main and bootstrap
+stack mappings are both present at the held-output sample. Draining
+the pipe validates the complete first ready JSON record. The same
+exit then reaches readiness and serves the original authenticated
+echo fixture. The CLI sets the ready flag inside the callback before
+printing the JSON, while the bootstrap checks that flag after the
+poll returns.
+
+| Exit stack observation | Published | Deferred bridge |
+|---|---:|---:|
+| Authenticated ready output held, main stack | 64 KiB | 32 KiB |
+| Authenticated ready output held, bootstrap stack | 192 KiB | 192 KiB |
+| Authenticated ready output drained, at ready | 64 KiB | 64 KiB |
+| Streams open and after close | 64 KiB | 64 KiB |
+
+The same results appeared in all three pairs. Six untimed fixtures
+verified 6,144 exchanges at 64 streams, 1 KiB and 16 exchanges per
+stream, then deleted six disposable namespaces. The candidate's
+main-stack increase occurs after the held authenticated callback
+and by the ready sample on the main runtime. The measurements
+do not attribute the additional pages to a particular function.
+
+The [four exit function prologues](evidence/mesh/exit-deferred-device-key/handoff/prologues.txt)
+also match in reserved stack size across the two builds. The
+connect dispatch reserves 480 bytes, the connect profile poll
+reserves 1,184, the supervisor poll reserves 2,672 and its future
+constructor reserves 6,512. These are local function reservations
+including saved registers. They do not measure cumulative runtime
+call depth. The constructor runs during bootstrap already.
+
+To reproduce, invoke the handoff probe with the repository root
+and the same pinned control and candidate binary directories under
+a two-CPU MBX reservation. The
+[prologue extractor](evidence/mesh/exit-deferred-device-key/handoff/extract.py)
+takes the two pinned exit executable paths.
+
+[Phase samples](evidence/mesh/exit-deferred-device-key/handoff/rows.jsonl)
+[Host and run window](evidence/mesh/exit-deferred-device-key/handoff/host.txt)
