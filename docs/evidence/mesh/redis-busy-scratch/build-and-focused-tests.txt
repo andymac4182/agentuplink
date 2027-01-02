@@ -1,0 +1,7 @@
+Control revision 200170694af2e15afaebc4d3fbaad7107d8d44ae
+Candidate revision a6e38b1e2afcdfa63e60a0dc7c7b51d70e5894eb
+Candidate pin recorded 2027-01-02T15:04:43+10:00
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 216 filtered out; finished in 0.00s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 214 filtered out; finished in 0.00s
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 30.95s
+    Finished `release` profile [optimized] target(s) in 20m 33s

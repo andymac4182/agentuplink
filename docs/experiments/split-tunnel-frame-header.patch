@@ -1,0 +1,113 @@
+diff --git a/crates/tunnel-protocol/src/frame.rs b/crates/tunnel-protocol/src/frame.rs
+index 739930d53..1bb24df0d 100644
+--- a/crates/tunnel-protocol/src/frame.rs
++++ b/crates/tunnel-protocol/src/frame.rs
+@@ -396,35 +396,50 @@ impl Frame {
+         self.encode_with_payload(epoch, generation, &self.payload)
+     }
+
+-    fn encode_with_payload(
++    /// Encode only the fixed-width tunnel header for a payload the caller
++    /// keeps separately. Validation uses that borrowed payload, and `epoch`
++    /// and `generation` bind the header to the selected carrier.
++    pub fn encode_header_with_payload(
+         &self,
+         epoch: u64,
+         generation: u64,
+         payload: &[u8],
+-    ) -> Result<Vec<u8>, FrameError> {
++    ) -> Result<[u8; HEADER_LEN], FrameError> {
+         self.validate_with_payload(payload)?;
+         let payload_len =
+             u32::try_from(payload.len()).map_err(|_| FrameError::PayloadTooLarge {
+                 length: payload.len(),
+                 maximum: MAX_PAYLOAD_LEN,
+             })?;
+-        // Initialize only the fixed header. The payload is written exactly
+-        // once when appended, without zeroing a full DATA frame first.
+-        let mut encoded = Vec::with_capacity(HEADER_LEN + payload.len());
+-        encoded.resize(HEADER_LEN, 0);
+-        encoded[0..4].copy_from_slice(&MAGIC);
+-        encoded[4] = self.version;
+-        encoded[5] = self.kind.code();
+-        encoded[6..8].copy_from_slice(&self.flags.to_be_bytes());
+-        encoded[8..10].copy_from_slice(&(HEADER_LEN as u16).to_be_bytes());
++
++        let mut header = [0; HEADER_LEN];
++        header[0..4].copy_from_slice(&MAGIC);
++        header[4] = self.version;
++        header[5] = self.kind.code();
++        header[6..8].copy_from_slice(&self.flags.to_be_bytes());
++        header[8..10].copy_from_slice(&(HEADER_LEN as u16).to_be_bytes());
+         // Bytes 10..12 are reserved and remain zero.
+-        encoded[12..20].copy_from_slice(&epoch.to_be_bytes());
+-        encoded[20..28].copy_from_slice(&generation.to_be_bytes());
+-        encoded[28..36].copy_from_slice(&self.stream_id.to_be_bytes());
+-        encoded[36..44].copy_from_slice(&self.sequence.to_be_bytes());
+-        encoded[44..52].copy_from_slice(&self.ack.to_be_bytes());
+-        encoded[52..60].copy_from_slice(&self.window.to_be_bytes());
+-        encoded[60..64].copy_from_slice(&payload_len.to_be_bytes());
++        header[12..20].copy_from_slice(&epoch.to_be_bytes());
++        header[20..28].copy_from_slice(&generation.to_be_bytes());
++        header[28..36].copy_from_slice(&self.stream_id.to_be_bytes());
++        header[36..44].copy_from_slice(&self.sequence.to_be_bytes());
++        header[44..52].copy_from_slice(&self.ack.to_be_bytes());
++        header[52..60].copy_from_slice(&self.window.to_be_bytes());
++        header[60..64].copy_from_slice(&payload_len.to_be_bytes());
++        Ok(header)
++    }
++
++    fn encode_with_payload(
++        &self,
++        epoch: u64,
++        generation: u64,
++        payload: &[u8],
++    ) -> Result<Vec<u8>, FrameError> {
++        let header = self.encode_header_with_payload(epoch, generation, payload)?;
++        // Keep the established contiguous encoding API while sharing its
++        // validation and canonical header generation with split writers.
++        let mut encoded = Vec::with_capacity(HEADER_LEN + payload.len());
++        encoded.extend_from_slice(&header);
+         encoded.extend_from_slice(payload);
+         Ok(encoded)
+     }
+@@ -695,6 +710,39 @@ mod tests {
+         }
+     }
+
++    #[test]
++    fn borrowed_header_and_payload_match_carrier_encoding() {
++        let payload = [0xaa, 0xbb];
++        let frame = Frame::data(7, 11, 19, 3, 2, Vec::new());
++        let header = frame
++            .encode_header_with_payload(13, 17, &payload)
++            .expect("valid borrowed payload");
++        let mut split = header.to_vec();
++        split.extend_from_slice(&payload);
++
++        let contiguous = Frame::data(7, 11, 19, 3, 2, payload.to_vec())
++            .encode_for_carrier(13, 17)
++            .expect("valid carrier encoding");
++        assert_eq!(split, contiguous);
++        assert_eq!(
++            Frame::decode(&split).expect("split encoding round trips"),
++            Frame::data(13, 17, 19, 3, 2, payload.to_vec()),
++        );
++
++        let mut invalid = Frame::fin(7, 11, 19, 3, 2);
++        assert_eq!(
++            invalid.encode_header_with_payload(13, 17, &payload),
++            Err(FrameError::UnexpectedPayload {
++                kind: FrameKind::Fin,
++            }),
++        );
++        invalid.version = 0;
++        assert_eq!(
++            invalid.encode_header_with_payload(13, 17, &payload),
++            Err(FrameError::UnsupportedVersion(0)),
++        );
++    }
++
+     #[test]
+     fn golden_data_header_is_network_order_and_fixed_width() {
+         let frame = sample_data(vec![0xaa, 0xbb]);

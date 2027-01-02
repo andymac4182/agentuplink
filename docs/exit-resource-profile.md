@@ -7751,5 +7751,39 @@ initial scratch pool keeps its four-buffer limit. Drivers still hold
 promoted scratch while they have pending work. The patch applies to
 `200170694`, at scratch revision
 `a6e38b1e2afcdfa63e60a0dc7c7b51d70e5894eb`. Source patch application
-was checked. Locked tests, the open-heap pair and repeated admission
-checks are pending.
+was checked. Workspace formatting, strict locked Redis Clippy, and
+four focused tests passed. The pipeline test kept the promoted
+scratch across a fragmented reply and another owed reply, then
+observed its release at drain. The identical locked joint release
+build and executable checksum verification passed. The paired
+resource comparison and repeated admission checks are pending.
+[Build and test receipt](evidence/mesh/redis-busy-scratch/build-and-focused-tests.txt)
+[Binary hashes](evidence/mesh/redis-busy-scratch/binaries.sha256)
+
+### Prepare a separate header for the relay's DATA frame writer
+
+The complete local WebSocket record path transfers the existing
+`[length prefix | body]` buffer through the consumer assembler. The
+pointer-preservation test in
+[consumer_framing.rs](../crates/tunnel-relay-engine/src/http/consumer_framing.rs)
+covers this path. The relay then encodes the fixed tunnel header and
+the full body into a fresh contiguous allocation before enqueueing
+the DATA frame. That full encode copy also remains when replay and
+the writer share a contiguous encoded allocation after encoding.
+
+The [header patch](experiments/split-tunnel-frame-header.patch) at
+`03e9d5ae28297005702aa9cd1573307f9d2c2236` factors the canonical
+64-byte tunnel header into a separate value. Contiguous encoding
+continues through the same validation and header generation. A
+focused test covers the carrier substitution, borrowed payload and
+validation error order. The patch applies to `200170694`. Rust
+validation is pending.
+
+The relay-side writer still needs a path to enqueue the header and
+the original immutable record with the existing charge and sequence
+preflight. A two-frame maximum-record split must commit both replay
+entries atomically. The unmasked WebSocket writer then needs to
+consume both slices in order under its current output bound, while
+fallback transports can use the contiguous encoding. Queue charge,
+carrier replacement, partial writes and close barriers need coverage
+before a live paired comparison.
