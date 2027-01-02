@@ -1,0 +1,17 @@
+Sat Jan  2 08:12:52 UTC 2027
+200170694af2e15afaebc4d3fbaad7107d8d44ae
+a5df80c3208c5cc8561ac99f64313ba65547a782
+e3ebfcbdeef5749f9d861c2e11fdbb42c946e919
+arm64
+27.0
+18:12  up 59 days,  3:04, 1 user, load averages: 3.35 4.03 4.67
+Redis server v=8.10.3 sha=00000000:1 malloc=libc bits=64 build=8322dd68b29d6d09
+OpenSSL 3.6.4 25 Aug 2026 (Library: OpenSSL 3.6.4 25 Aug 2026)
+MallocNanoZone=0
+{"instructions": 224040077, "mach_calls": 0, "switches": 1, "threads": 1, "unix_calls": 2}
+Sat Jan  2 08:16:37 UTC 2027
+18:16  up 59 days,  3:08, 1 user, load averages: 1.75 3.06 4.11
+All binary checksum checks, shared exit and fixture comparisons passed.
+All 16 namespaces deleted and all 32 boundary checks clear. Two warm-up queue rechecks.
+The candidate inherits unrelated workspace feature changes absent in the control.
+This comparison cannot isolate the prepared-script change.

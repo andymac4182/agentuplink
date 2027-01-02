@@ -1,0 +1,16 @@
+Sat Jan  2 08:16:44 UTC 2027
+1b1c6975bbc033f16440bd6552bf8f170c7e2607
+e3ebfcbdeef5749f9d861c2e11fdbb42c946e919
+e3ebfcbdeef5749f9d861c2e11fdbb42c946e919
+arm64
+27.0
+18:16  up 59 days,  3:08, 1 user, load averages: 1.71 3.01 4.08
+OpenSSL 3.6.4 25 Aug 2026 (Library: OpenSSL 3.6.4 25 Aug 2026)
+Redis server v=8.10.3 sha=00000000:1 malloc=libc bits=64 build=8322dd68b29d6d09
+MallocNanoZone=0
+{"instructions": 228006542, "mach_calls": 0, "switches": 1, "threads": 1, "unix_calls": 2}
+Sat Jan  2 08:20:51 UTC 2027
+18:20  up 59 days,  3:12, 1 user, load averages: 1.95 2.36 3.51
+All six binary checksum checks and the shared fixture comparison passed.
+One Tokio worker per server, default TLS and Redis, four alternating pairs per workload.
+All 16 namespaces deleted and all 32 boundary checks clear. No warm-up queue rechecks.

@@ -7969,3 +7969,51 @@ were deleted, including the rejected arm.
 [First-run completed arms](evidence/mesh/websocket-binary-parts/first-run-completed.csv)
 [Matched checker output](evidence/mesh/websocket-binary-parts/comparison.txt)
 [Host, checks and repeat](evidence/mesh/websocket-binary-parts/pair-host.txt)
+
+The [initial paired screen](evidence/mesh/redis-prepared-script/initial-paired.csv)
+verified 393,216 exchanges on both sizes. The control was `200170694`
+and the candidate was `a5df80c32`, with a shared exit and MCP fixture.
+Ready heap measured 1,355,248 → 1,277,520 bytes. Open heap fell
+80,224 bytes for the large workload and 72,752 bytes for the small
+workload. Large instructions rose 0.76%.
+
+The candidate and control also differ in workspace feature selections
+and unrelated source. The observed heap difference cannot be attributed
+to borrowing Lua bodies. The follow-up applies only the two script-source
+files to the exact published release for an isolated comparison.
+[Initial checker output](evidence/mesh/redis-prepared-script/initial-comparison.txt)
+[Host and checks](evidence/mesh/redis-prepared-script/initial-host.txt)
+
+### Published Redis scratch release versus clean baseline
+
+The ordinary physical Mac release at `e3ebfcbde` was compared with the
+pinned clean `1b1c6975b` release. Four alternating pairs for each size
+verified 393,216 exchanges at one worker and 512 exchanges per stream.
+Both arms used the same MCP fixture and default TLS and Redis settings.
+All 16 disposable Redis namespaces were deleted, all 32 process boundary
+checks were clear, and there were zero warm-up queue rechecks.
+
+| Workload | Instructions/exchange | Switches/exchange | Live open heap bytes | Touched stack KiB | Exchanges/s | p99 ms |
+|---|---:|---:|---:|---:|---:|---:|
+| 32 × 16 KiB | 765,454 → 641,775 | 1.543 → 0.755 | 6,027,232 → 2,013,536 | 544 → 240 | 2,262 → 17,558 | 80.190 → 1.649 |
+| 64 × 1 KiB | 210,948 → 178,030 | 1.055 → 0.957 | 6,136,864 → 2,545,824 | 544 → 240 | 26,821 → 29,199 | 2.102 → 2.124 |
+
+All four resource measures fell in every pair. The checker cleared zero
+of eight fivefold criteria. The remaining cuts from the tested release
+are 76.15% and 76.30% for instructions, 59.11% and 77.96% for switches,
+40.13% and 51.79% for open heap, and 54.67% for touched stack on both.
+Ready heap was 1,295,424 bytes at each size.
+
+Build the exact revisions as locked releases under MBX and pair their
+pinned binary folders with `scripts/auth_resource_pair.py --pairs 4`
+under a two-CPU MBX reservation. The unchanged checker reproduces the
+recorded verdict.
+
+```sh
+python3 -IB scripts/compare_auth_resources.py   docs/evidence/mesh/published-resource-e3ebfcbde/paired.csv base candidate   --pairs 4 --workers 1 --case 32 16384 512 --case 64 1024 512 --require-ratio 5
+```
+
+[All 16 samples](evidence/mesh/published-resource-e3ebfcbde/paired.csv)
+[Fivefold checker](evidence/mesh/published-resource-e3ebfcbde/fivefold.txt)
+[Host and process checks](evidence/mesh/published-resource-e3ebfcbde/host.txt)
+[Binary hashes](evidence/mesh/published-resource-e3ebfcbde/binaries.sha256)
