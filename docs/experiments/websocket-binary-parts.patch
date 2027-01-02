@@ -1,5 +1,5 @@
 diff --git a/vendor/tungstenite/src/protocol/frame/mod.rs b/vendor/tungstenite/src/protocol/frame/mod.rs
-index 783513d67..cd3f2c31f 100644
+index 783513d67..70acaa380 100644
 --- a/vendor/tungstenite/src/protocol/frame/mod.rs
 +++ b/vendor/tungstenite/src/protocol/frame/mod.rs
 @@ -14,7 +14,7 @@ pub use self::{
@@ -11,7 +11,7 @@ index 783513d67..cd3f2c31f 100644
      Message,
  };
  use bytes::BytesMut;
-@@ -398,6 +398,64 @@ impl FrameCodec {
+@@ -398,6 +398,88 @@ impl FrameCodec {
          }
      }
 
@@ -37,29 +37,53 @@ index 783513d67..cd3f2c31f 100644
 +            return Err(BinaryPartsWriteError::UnsupportedRole);
 +        }
 +
-+        let payload_len = tunnel_header
-+            .len()
-+            .checked_add(body.len())
-+            .ok_or(BinaryPartsWriteError::WebSocket(Error::Capacity(
-+                CapacityError::MessageTooLong {
-+                    size: usize::MAX,
-+                    max_size: self.max_out_buffer_len,
-+                },
-+            )))?;
++        let payload_len =
++            tunnel_header
++                .len()
++                .checked_add(body.len())
++                .ok_or(BinaryPartsWriteError::WebSocket(Error::Capacity(
++                    CapacityError::MessageTooLong {
++                        size: usize::MAX,
++                        max_size: self.max_out_buffer_len,
++                    },
++                )))?;
 +        let mut header = FrameHeader::default();
 +        header.opcode = coding::OpCode::Data(coding::Data::Binary);
 +        let header_len = header.len(payload_len as u64);
-+        let frame_len = header_len
-+            .checked_add(payload_len)
-+            .ok_or(BinaryPartsWriteError::WebSocket(Error::Capacity(
-+                CapacityError::MessageTooLong {
-+                    size: usize::MAX,
-+                    max_size: self.max_out_buffer_len,
-+                },
-+            )))?;
-+        let remaining = self.max_out_buffer_len.saturating_sub(self.out_buffer.len());
++        let frame_len =
++            header_len
++                .checked_add(payload_len)
++                .ok_or(BinaryPartsWriteError::WebSocket(Error::Capacity(
++                    CapacityError::MessageTooLong {
++                        size: usize::MAX,
++                        max_size: self.max_out_buffer_len,
++                    },
++                )))?;
++        let remaining = self
++            .max_out_buffer_len
++            .saturating_sub(self.out_buffer.len());
 +        if frame_len > remaining {
 +            return Err(BinaryPartsWriteError::WriteBufferFull);
++        }
++
++        if self.out_buffer.is_empty()
++            && frame_len > self.out_buffer_write_len
++            && frame_len <= self.in_buf_max_read
++        {
++            let mut scratch = FRAME_SCRATCH.take();
++            if scratch.len() >= frame_len {
++                let wire = &mut scratch[..frame_len];
++                let (wire_header, wire_payload) = wire.split_at_mut(header_len);
++                let (wire_tunnel_header, wire_body) =
++                    wire_payload.split_at_mut(tunnel_header.len());
++                let result = header.format(payload_len as u64, &mut &mut *wire_header);
++                wire_tunnel_header.copy_from_slice(tunnel_header);
++                wire_body.copy_from_slice(body);
++                let result = result.and_then(|()| self.write_immediate_bytes(stream, wire));
++                FRAME_SCRATCH.set(scratch);
++                return result.map_err(Into::into);
++            }
++            FRAME_SCRATCH.set(scratch);
 +        }
 +
 +        self.out_buffer.reserve(frame_len);
@@ -76,7 +100,20 @@ index 783513d67..cd3f2c31f 100644
      fn write_immediate(
          &mut self,
          stream: &mut impl Write,
-@@ -452,8 +510,11 @@ mod tests {
+@@ -407,7 +489,11 @@ impl FrameCodec {
+         let mut target = &mut wire[..];
+         frame.format(&mut target)?;
+         assert!(target.is_empty(), "frame size and encoding must agree");
+-        let mut pending = &wire[..];
++        self.write_immediate_bytes(stream, wire)
++    }
++
++    fn write_immediate_bytes(&mut self, stream: &mut impl Write, wire: &[u8]) -> Result<()> {
++        let mut pending = wire;
+         let result = Self::write_bytes(stream, &mut pending);
+         // On WouldBlock only the unsent suffix belongs to this socket.
+         self.out_buffer.extend_from_slice(pending);
+@@ -452,8 +538,11 @@ mod tests {
 
      use crate::error::{CapacityError, Error};
 
@@ -89,7 +126,7 @@ index 783513d67..cd3f2c31f 100644
      use std::io::Cursor;
 
      #[test]
-@@ -502,6 +563,183 @@ mod tests {
+@@ -502,6 +591,193 @@ mod tests {
          assert_eq!(buf, vec![0x89, 0x02, 0x04, 0x05, 0x8a, 0x01, 0x01]);
      }
 
@@ -230,51 +267,61 @@ index 783513d67..cd3f2c31f 100644
 +        .format(&mut wire)
 +        .unwrap();
 +
-+        for limit in [0, 1, 3, 4, 5, 21, wire.len() - 1, wire.len()] {
-+            for zero in [false, true] {
-+                let mut stream = Short {
-+                    written: Vec::new(),
-+                    limit,
-+                    zero,
-+                };
-+                let mut codec = FrameCodec::new(2048);
-+                codec.set_out_buffer_write_len(0);
-+                let result = codec.buffer_unmasked_binary_parts(
-+                    &mut stream,
-+                    Role::Server,
-+                    &tunnel_header,
-+                    &body,
-+                );
-+                if limit == wire.len() {
-+                    assert!(matches!(result, Ok(())));
-+                    assert_eq!(codec.out_buffer.capacity(), 0);
-+                } else {
-+                    let kind = if zero {
-+                        ErrorKind::ConnectionReset
-+                    } else {
-+                        ErrorKind::WouldBlock
-+                    };
-+                    assert!(matches!(
-+                        result,
-+                        Err(BinaryPartsWriteError::WebSocket(Error::Io(error))) if error.kind() == kind
-+                    ));
-+                }
-+                assert_eq!(stream.written, wire[..limit]);
-+                assert_eq!(codec.out_buffer, wire[limit..]);
-+
-+                stream.limit = usize::MAX;
-+                codec.write_out_buffer(&mut stream).unwrap();
-+                assert_eq!(stream.written, wire);
++        for (limit, zero, scratch) in [0, 1, 3, 4, 5, 21, wire.len() - 1, wire.len()]
++            .into_iter()
++            .flat_map(|limit| {
++                [
++                    (limit, false, false),
++                    (limit, true, false),
++                    (limit, false, true),
++                    (limit, true, true),
++                ]
++            })
++        {
++            super::FRAME_SCRATCH.set(if scratch { vec![0; 2048] } else { Vec::new() });
++            let mut stream = Short {
++                written: Vec::new(),
++                limit,
++                zero,
++            };
++            let mut codec = FrameCodec::new(2048);
++            codec.set_out_buffer_write_len(0);
++            let result = codec.buffer_unmasked_binary_parts(
++                &mut stream,
++                Role::Server,
++                &tunnel_header,
++                &body,
++            );
++            if limit == wire.len() {
++                assert!(matches!(result, Ok(())));
 +                assert_eq!(codec.out_buffer.capacity(), 0);
++            } else {
++                let kind = if zero {
++                    ErrorKind::ConnectionReset
++                } else {
++                    ErrorKind::WouldBlock
++                };
++                assert!(matches!(
++                    result,
++                    Err(BinaryPartsWriteError::WebSocket(Error::Io(error))) if error.kind() == kind
++                ));
 +            }
++            assert_eq!(stream.written, wire[..limit]);
++            assert_eq!(codec.out_buffer, wire[limit..]);
++
++            stream.limit = usize::MAX;
++            codec.write_out_buffer(&mut stream).unwrap();
++            assert_eq!(stream.written, wire);
++            assert_eq!(codec.out_buffer.capacity(), 0);
 +        }
++        super::FRAME_SCRATCH.set(Vec::new());
 +    }
 +
      #[test]
      fn immediate_writes_retain_only_the_unsent_suffix_after_a_short_write() {
          use std::io::{self, ErrorKind, Write};
 diff --git a/vendor/tungstenite/src/protocol/mod.rs b/vendor/tungstenite/src/protocol/mod.rs
-index 54cc1e8a0..577d4d727 100644
+index 54cc1e8a0..c9379c2c8 100644
 --- a/vendor/tungstenite/src/protocol/mod.rs
 +++ b/vendor/tungstenite/src/protocol/mod.rs
 @@ -32,6 +32,23 @@ pub enum Role {
@@ -301,7 +348,7 @@ index 54cc1e8a0..577d4d727 100644
  /// The configuration for WebSocket connection.
  ///
  /// # Example
-@@ -305,6 +322,19 @@ impl<Stream: Read + Write> WebSocket<Stream> {
+@@ -305,6 +322,20 @@ impl<Stream: Read + Write> WebSocket<Stream> {
          self.context.write(&mut self.socket, message)
      }
 
@@ -315,13 +362,14 @@ index 54cc1e8a0..577d4d727 100644
 +        header: &[u8],
 +        body: &[u8],
 +    ) -> std::result::Result<(), BinaryPartsWriteError> {
-+        self.context.write_unmasked_binary_parts(&mut self.socket, header, body)
++        self.context
++            .write_unmasked_binary_parts(&mut self.socket, header, body)
 +    }
 +
      /// Flush writes.
      ///
      /// Ensures all messages previously passed to [`write`](Self::write) and automatic
-@@ -526,6 +556,30 @@ impl WebSocketContext {
+@@ -526,6 +557,31 @@ impl WebSocketContext {
          Ok(())
      }
 
@@ -342,7 +390,8 @@ index 54cc1e8a0..577d4d727 100644
 +        if !self.state.is_active() {
 +            return Err(Error::Protocol(ProtocolError::SendAfterClosing).into());
 +        }
-+        self.frame.buffer_unmasked_binary_parts(stream, self.role, header, body)?;
++        self.frame
++            .buffer_unmasked_binary_parts(stream, self.role, header, body)?;
 +        if self._write(stream, None)? {
 +            self.flush(stream)?;
 +        }
@@ -352,7 +401,7 @@ index 54cc1e8a0..577d4d727 100644
      /// Flush writes.
      ///
      /// Ensures all messages previously passed to [`write`](Self::write) and automatically
-@@ -866,8 +920,8 @@ impl<T> CheckConnectionReset for Result<T> {
+@@ -866,8 +922,8 @@ impl<T> CheckConnectionReset for Result<T> {
 
  #[cfg(test)]
  mod tests {
@@ -363,7 +412,7 @@ index 54cc1e8a0..577d4d727 100644
 
      use std::{io, io::Cursor};
 
-@@ -888,6 +942,20 @@ mod tests {
+@@ -888,6 +944,28 @@ mod tests {
          }
      }
 
@@ -371,13 +420,21 @@ index 54cc1e8a0..577d4d727 100644
 +    fn binary_parts_preserve_automatic_pong_and_reject_after_close() {
 +        let ping = vec![0x89, 0x81, 0x01, 0x02, 0x03, 0x04, b'p' ^ 0x01];
 +        let mut socket = WebSocket::from_raw_socket(Cursor::new(ping.clone()), Role::Server, None);
-+        assert_eq!(socket.read().unwrap(), Message::Ping(b"p".as_slice().into()));
++        assert_eq!(
++            socket.read().unwrap(),
++            Message::Ping(b"p".as_slice().into())
++        );
 +        socket.write_unmasked_binary_parts(b"h", b"body").unwrap();
-+        assert_eq!(&socket.get_ref().get_ref()[ping.len()..], b"\x82\x05hbody\x8a\x01p");
++        assert_eq!(
++            &socket.get_ref().get_ref()[ping.len()..],
++            b"\x82\x05hbody\x8a\x01p"
++        );
 +        socket.close(None).unwrap();
 +        assert!(matches!(
 +            socket.write_unmasked_binary_parts(b"h", b"body"),
-+            Err(BinaryPartsWriteError::WebSocket(Error::Protocol(ProtocolError::SendAfterClosing)))
++            Err(BinaryPartsWriteError::WebSocket(Error::Protocol(
++                ProtocolError::SendAfterClosing
++            )))
 +        ));
 +    }
 +

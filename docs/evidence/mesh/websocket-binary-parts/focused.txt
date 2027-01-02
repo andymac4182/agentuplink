@@ -1,0 +1,11 @@
+source d7b44fafce2d89ab54935745eef95a94cf13a38f
+arm64 macOS 27.0, Rust 1.100.1, MBX, one Cargo job, nice +15
+cargo fmt --all -- --check: passed
+cargo clippy -p tunnel-protocol --all-targets --locked -- -D warnings: passed
+cargo test -p tunnel-protocol --lib --locked: 266 passed
+cargo test -p tungstenite@0.29.0 --lib --locked: 59 passed
+Vendor unit tests temporarily added vendor/tungstenite to workspace members
+and the already locked url package to its optional dependency graph. Both
+workspace files were restored by the runner and the worktree verified clean.
+Focused test binaries did not run socket fixtures.
+Wrapper exit 0 at 2027-01-02T06:05:30Z.

@@ -1,5 +1,5 @@
 diff --git a/crates/tunnel-protocol/src/sequence.rs b/crates/tunnel-protocol/src/sequence.rs
-index daa2ad870..9e28c6a8a 100644
+index daa2ad870..2b64af580 100644
 --- a/crates/tunnel-protocol/src/sequence.rs
 +++ b/crates/tunnel-protocol/src/sequence.rs
 @@ -16,7 +16,7 @@ use std::{
@@ -192,7 +192,15 @@ index daa2ad870..9e28c6a8a 100644
 
      const EPOCH: u64 = 1;
      const GENERATION: u64 = 2;
-@@ -2835,6 +2890,86 @@ mod tests {
+@@ -2788,6 +2843,7 @@ mod tests {
+                         .replay
+                         .back()
+                         .expect("owned DATA is retained")
++                        .as_frame()
+                         .payload
+                         .as_ptr(),
+                     allocation
+@@ -2835,6 +2891,90 @@ mod tests {
          }
      }
 
@@ -227,7 +235,9 @@ index daa2ad870..9e28c6a8a 100644
 +        assert_eq!(Arc::strong_count(&first), 2);
 +        assert_eq!(Arc::strong_count(&second), 2);
 +        assert_eq!(
-+            state.retained_replay(direction, 1, 2).expect("legacy replay view"),
++            state
++                .retained_replay(direction, 1, 2)
++                .expect("legacy replay view"),
 +            [(*first).clone(), (*second).clone()]
 +        );
 +
@@ -246,7 +256,9 @@ index daa2ad870..9e28c6a8a 100644
 +            EPOCH
 +        );
 +
-+        state.apply_ack(direction, 2).expect("ACK releases replay refs");
++        state
++            .apply_ack(direction, 2)
++            .expect("ACK releases replay refs");
 +        assert_eq!(Arc::strong_count(&first), 1);
 +        assert_eq!(Arc::strong_count(&second), 1);
 +    }
@@ -279,3 +291,23 @@ index daa2ad870..9e28c6a8a 100644
      #[test]
      fn owned_data_batch_matches_two_sends_and_preserves_payload_allocations() {
          for direction in [Direction::RelayToConnector, Direction::ConnectorToRelay] {
+@@ -4042,7 +4182,7 @@ mod tests {
+             .remove(1)
+             .expect("history entry");
+         local.directions[Direction::RelayToConnector.index()].replay_bytes -=
+-            removed.payload.len() as u32;
++            removed.as_frame().payload.len() as u32;
+         let mut peer = local.snapshot();
+         peer.directions[Direction::RelayToConnector.index()].recv_contiguous = 0;
+         peer.directions[Direction::RelayToConnector.index()].delivered_contiguous = 0;
+@@ -4070,8 +4210,8 @@ mod tests {
+                 .replay
+                 .remove(1)
+                 .expect("history entry");
+-            assert_eq!(removed.sequence, sequence);
+-            local.directions[direction].replay_bytes -= removed.payload.len() as u32;
++            assert_eq!(removed.as_frame().sequence, sequence);
++            local.directions[direction].replay_bytes -= removed.as_frame().payload.len() as u32;
+         }
+
+         assert_eq!(

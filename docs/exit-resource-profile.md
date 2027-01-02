@@ -7845,9 +7845,11 @@ materializes owned frames at the existing copy boundary. The patch
 uses the existing projection and byte budgets and adds focused
 shared ownership, ACK release and invalid-second-frame checks.
 The extra reference-counted allocation and larger replay entry
-need measurement in the complete relay path. Patch application
-passed on the header candidate, producing
-`2f086aedd033d943457fd60c08f69b6a78b0b0e3`. Rust validation is pending.
+need measurement in the complete relay path. The patch applies to the
+header candidate. In the combined scratch revision `d7b44fafce2d89ab54935745eef95a94cf13a38f`,
+all 266 locked protocol library tests and strict protocol Clippy passed.
+The rerun formatted the new assertions and updated four existing test
+field reads to use the borrowed frame view.
 
 The relay writer still needs to accept the original immutable
 record and its header under the same queue charge. The unmasked
@@ -7858,13 +7860,18 @@ coverage before a paired resource comparison.
 
 The [borrowed WebSocket write patch](experiments/websocket-binary-parts.patch)
 on the shared replay candidate implements the next boundary in vendored
-Tungstenite at `adbd8fce707fb6193d1f2e511c30967f74ca93a3`.
+Tungstenite at `d7b44fafce2d89ab54935745eef95a94cf13a38f`.
 It checks the queued prefix and complete frame size before appending the
 WebSocket header and both slices. It uses the existing write threshold and
 pending control-frame handling. Once appended, an I/O error can leave an
 unsent suffix in the codec. A capacity rejection leaves the slices eligible
 for retry. Client writes continue to use the masking path.
 
-The draft adds tests for canonical wire bytes, queue capacity, partial
-writes, automatic Pong and rejection after Close. Patch application was
-checked. The Rust tests and the Tokio and Axum integration are pending.
+The immediate-write path uses available thread scratch when the same
+conditions as the ordinary unmasked writer hold. Partial writes retain
+only the unsent suffix, including after the scratch has been returned.
+All 59 locked vendored library tests passed, including canonical output,
+queue bounds, short and zero writes, automatic Pong and write rejection
+after Close. Workspace formatting passed. The Tokio and Axum integration
+and authenticated relay tests remain pending.
+[Focused test receipt](evidence/mesh/websocket-binary-parts/focused.txt)
