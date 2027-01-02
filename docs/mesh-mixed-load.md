@@ -1512,3 +1512,35 @@ build process.
 
 The unconditional candidate remains experimental. The eight targeted
 floors and the full 14-profile holdout remain open.
+
+### Poll H2 requests from the connection owner
+
+The [connection-owned request patch](experiments/h2-wave4-connection-owned-requests.patch)
+replaces the native H2 server’s per-request Tokio tasks with a bounded
+set of request futures polled beside the connection. Stream admission,
+queue charges, body budgets and per-stream cancellation stay on their
+existing paths. The prototype contains handler poll and destructor
+panics to the connection and preserves the task error on the normal
+panic path. Apply with `git apply --unidiff-zero` at `d8c454321`.
+Both binaries use the same private h2 source from the
+[receive-credit screen](#return-h2-receive-credit-in-the-data-poll).
+
+Formatting, strict focused Clippy, three library tests for panic
+containment and six authenticated peer tests passed. The peer tests
+cover listener survival after a handler panic, planned drain, refusal
+on a full connection, GOAWAY, loss of the connection and credit return.
+The [matched comparison](evidence/mesh-mixed/h2-wave4-connection-owned-requests.json)
+verified 2,419,285 operations in 32 windows and 256 during drain.
+The largest verified cohort was 83,154. All 64 process checks were
+clear.
+
+| Workload | Spawned median isolated/shared | Inline median isolated/shared | Pairs at 95%, spawned to inline | Paired isolated rate change | Paired shared rate change |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Upload | 93.32% | 94.11% | 1 to 0 of 4 | −4.05% | −3.24% |
+| Download | 92.70% | 92.78% | 0 to 0 of 4 | +2.48% | +2.27% |
+
+The prototype cleared zero of eight frozen floors. Inline polling
+also puts synchronous handler work on the H2 driver’s task, so a
+blocking handler can delay other requests on its connection in this
+design. The shipped implementation retains separately scheduled
+request tasks.

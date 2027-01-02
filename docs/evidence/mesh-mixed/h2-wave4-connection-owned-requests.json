@@ -1,0 +1,752 @@
+{
+  "binary_pins": {
+    "release_inline": {
+      "revision": "be614eaa59493b972255198319cb9e756c602117",
+      "sha256": "cc34dcd99acedd9218cf0fd3c7c3d6b1ae4363b8fbe83280bacfdb40bdf1747c"
+    },
+    "release_spawned": {
+      "revision": "7bd8f07027ca64abc6ccbc732fa28c01e5cdd9f6",
+      "sha256": "b5879e3ab08f72c85351d1145730e09550189b6f756e7ee31f741f572055cd9b"
+    }
+  },
+  "completed_at": "2027-01-02T05:56:35Z",
+  "drain_verified": 256,
+  "focused_checks": {
+    "authenticated_peer_tests": 6,
+    "format": true,
+    "panic_unit_tests": 3,
+    "strict_clippy": true
+  },
+  "frozen_policy_sha256": "77c66769c99bb97a83f8ccce9646ea39f0835c025c18251b4176d856aa4fc1e0",
+  "in_window_verified": 2419285,
+  "loopback_runner": {
+    "revision": "d17bd9d44b120e7dca439059a74c2e297abb9c42",
+    "sha256": "75774ee782397fe3fae7ee87927c62ad4880e710479decfc43c78b122daa3fff"
+  },
+  "maximum_verified_cohort": 83154,
+  "measurement_runner_sha256": "fb1ce3c4e55a3d666b7af47518dec9eabba56c3456dba61a12fbbb1c769362f2",
+  "patch_sha256": "7e6b0ed6732b6b00df4cbf329bee0f0a7532c53c78d11355e53822f0e8102314",
+  "quiet_process_checks": [
+    {
+      "checked_at": "2027-01-02T05:54:20.301015+00:00",
+      "writers": []
+    },
+    {
+      "checked_at": "2027-01-02T05:54:24.940534+00:00",
+      "writers": []
+    },
+    {
+      "checked_at": "2027-01-02T05:54:24.974518+00:00",
+      "writers": []
+    },
+    {
+      "checked_at": "2027-01-02T05:54:29.528990+00:00",
+      "writers": []
+    },
+    {
+      "checked_at": "2027-01-02T05:54:29.562576+00:00",
+      "writers": []
+    },
+    {
+      "checked_at": "2027-01-02T05:54:33.714017+00:00",
+      "writers": []
+    },
+    {
+      "checked_at": "2027-01-02T05:54:33.748196+00:00",
+      "writers": []
+    },
+    {
+      "checked_at": "2027-01-02T05:54:37.903143+00:00",
+      "writers": []
+    },
+    {
+      "checked_at": "2027-01-02T05:54:37.940849+00:00",
+      "writers": []
+    },
+    {
+      "checked_at": "2027-01-02T05:54:42.087441+00:00",
+      "writers": []
+    },
+    {
+      "checked_at": "2027-01-02T05:54:42.121271+00:00",
+      "writers": []
+    },
+    {
+      "checked_at": "2027-01-02T05:54:46.279981+00:00",
+      "writers": []
+    },
+    {
+      "checked_at": "2027-01-02T05:54:46.314053+00:00",
+      "writers": []
+    },
+    {
+      "checked_at": "2027-01-02T05:54:50.462005+00:00",
+      "writers": []
+    },
+    {
+      "checked_at": "2027-01-02T05:54:50.496170+00:00",
+      "writers": []
+    },
+    {
+      "checked_at": "2027-01-02T05:54:54.652365+00:00",
+      "writers": []
+    },
+    {
+      "checked_at": "2027-01-02T05:54:54.692045+00:00",
+      "writers": []
+    },
+    {
+      "checked_at": "2027-01-02T05:54:58.846154+00:00",
+      "writers": []
+    },
+    {
+      "checked_at": "2027-01-02T05:54:58.880217+00:00",
+      "writers": []
+    },
+    {
+      "checked_at": "2027-01-02T05:55:03.030745+00:00",
+      "writers": []
+    },
+    {
+      "checked_at": "2027-01-02T05:55:03.065315+00:00",
+      "writers": []
+    },
+    {
+      "checked_at": "2027-01-02T05:55:07.220606+00:00",
+      "writers": []
+    },
+    {
+      "checked_at": "2027-01-02T05:55:07.254539+00:00",
+      "writers": []
+    },
+    {
+      "checked_at": "2027-01-02T05:55:11.419432+00:00",
+      "writers": []
+    },
+    {
+      "checked_at": "2027-01-02T05:55:11.457974+00:00",
+      "writers": []
+    },
+    {
+      "checked_at": "2027-01-02T05:55:15.608178+00:00",
+      "writers": []
+    },
+    {
+      "checked_at": "2027-01-02T05:55:15.643170+00:00",
+      "writers": []
+    },
+    {
+      "checked_at": "2027-01-02T05:55:19.788526+00:00",
+      "writers": []
+    },
+    {
+      "checked_at": "2027-01-02T05:55:19.823305+00:00",
+      "writers": []
+    },
+    {
+      "checked_at": "2027-01-02T05:55:23.978239+00:00",
+      "writers": []
+    },
+    {
+      "checked_at": "2027-01-02T05:55:24.012471+00:00",
+      "writers": []
+    },
+    {
+      "checked_at": "2027-01-02T05:55:28.154802+00:00",
+      "writers": []
+    },
+    {
+      "checked_at": "2027-01-02T05:55:28.193182+00:00",
+      "writers": []
+    },
+    {
+      "checked_at": "2027-01-02T05:55:32.339541+00:00",
+      "writers": []
+    },
+    {
+      "checked_at": "2027-01-02T05:55:32.374143+00:00",
+      "writers": []
+    },
+    {
+      "checked_at": "2027-01-02T05:55:36.524189+00:00",
+      "writers": []
+    },
+    {
+      "checked_at": "2027-01-02T05:55:36.558072+00:00",
+      "writers": []
+    },
+    {
+      "checked_at": "2027-01-02T05:55:40.703782+00:00",
+      "writers": []
+    },
+    {
+      "checked_at": "2027-01-02T05:55:40.737630+00:00",
+      "writers": []
+    },
+    {
+      "checked_at": "2027-01-02T05:55:44.895164+00:00",
+      "writers": []
+    },
+    {
+      "checked_at": "2027-01-02T05:55:44.932679+00:00",
+      "writers": []
+    },
+    {
+      "checked_at": "2027-01-02T05:55:49.080233+00:00",
+      "writers": []
+    },
+    {
+      "checked_at": "2027-01-02T05:55:49.115628+00:00",
+      "writers": []
+    },
+    {
+      "checked_at": "2027-01-02T05:55:53.261504+00:00",
+      "writers": []
+    },
+    {
+      "checked_at": "2027-01-02T05:55:53.296149+00:00",
+      "writers": []
+    },
+    {
+      "checked_at": "2027-01-02T05:55:57.453009+00:00",
+      "writers": []
+    },
+    {
+      "checked_at": "2027-01-02T05:55:57.487612+00:00",
+      "writers": []
+    },
+    {
+      "checked_at": "2027-01-02T05:56:01.643425+00:00",
+      "writers": []
+    },
+    {
+      "checked_at": "2027-01-02T05:56:01.685398+00:00",
+      "writers": []
+    },
+    {
+      "checked_at": "2027-01-02T05:56:05.832835+00:00",
+      "writers": []
+    },
+    {
+      "checked_at": "2027-01-02T05:56:05.868197+00:00",
+      "writers": []
+    },
+    {
+      "checked_at": "2027-01-02T05:56:10.020390+00:00",
+      "writers": []
+    },
+    {
+      "checked_at": "2027-01-02T05:56:10.054543+00:00",
+      "writers": []
+    },
+    {
+      "checked_at": "2027-01-02T05:56:14.202162+00:00",
+      "writers": []
+    },
+    {
+      "checked_at": "2027-01-02T05:56:14.236405+00:00",
+      "writers": []
+    },
+    {
+      "checked_at": "2027-01-02T05:56:18.392600+00:00",
+      "writers": []
+    },
+    {
+      "checked_at": "2027-01-02T05:56:18.431366+00:00",
+      "writers": []
+    },
+    {
+      "checked_at": "2027-01-02T05:56:22.577953+00:00",
+      "writers": []
+    },
+    {
+      "checked_at": "2027-01-02T05:56:22.613650+00:00",
+      "writers": []
+    },
+    {
+      "checked_at": "2027-01-02T05:56:26.759692+00:00",
+      "writers": []
+    },
+    {
+      "checked_at": "2027-01-02T05:56:26.794334+00:00",
+      "writers": []
+    },
+    {
+      "checked_at": "2027-01-02T05:56:30.945868+00:00",
+      "writers": []
+    },
+    {
+      "checked_at": "2027-01-02T05:56:30.979809+00:00",
+      "writers": []
+    },
+    {
+      "checked_at": "2027-01-02T05:56:35.136843+00:00",
+      "writers": []
+    }
+  ],
+  "results": [
+    {
+      "floor": 0.95,
+      "profile": "bulk-up",
+      "rates": {
+        "release_inline": {
+          "isolated": 539344896.0,
+          "shared": 602136576.0
+        },
+        "release_spawned": {
+          "isolated": 574791680.0,
+          "shared": 620412928.0
+        }
+      },
+      "ratios": {
+        "release_inline": 0.8957185421003224,
+        "release_spawned": 0.9264663163176381
+      },
+      "repeat": 1
+    },
+    {
+      "floor": 0.95,
+      "profile": "bulk-down",
+      "rates": {
+        "release_inline": {
+          "isolated": 631259136.0,
+          "shared": 678445056.0
+        },
+        "release_spawned": {
+          "isolated": 617316352.0,
+          "shared": 664797184.0
+        }
+      },
+      "ratios": {
+        "release_inline": 0.930449902195175,
+        "release_spawned": 0.9285784700315457
+      },
+      "repeat": 1
+    },
+    {
+      "floor": 0.95,
+      "profile": "bulk-down",
+      "rates": {
+        "release_inline": {
+          "isolated": 630669312.0,
+          "shared": 679444480.0
+        },
+        "release_spawned": {
+          "isolated": 611704832.0,
+          "shared": 662806528.0
+        }
+      },
+      "ratios": {
+        "release_inline": 0.9282131661442006,
+        "release_spawned": 0.9229010369674573
+      },
+      "repeat": 2
+    },
+    {
+      "floor": 0.95,
+      "profile": "bulk-up",
+      "rates": {
+        "release_inline": {
+          "isolated": 566689792.0,
+          "shared": 600834048.0
+        },
+        "release_spawned": {
+          "isolated": 578772992.0,
+          "shared": 622854144.0
+        }
+      },
+      "ratios": {
+        "release_inline": 0.9431719022687609,
+        "release_spawned": 0.9292271675084175
+      },
+      "repeat": 2
+    },
+    {
+      "floor": 0.95,
+      "profile": "bulk-up",
+      "rates": {
+        "release_inline": {
+          "isolated": 570138624.0,
+          "shared": 606232576.0
+        },
+        "release_spawned": {
+          "isolated": 594362368.0,
+          "shared": 603889664.0
+        }
+      },
+      "ratios": {
+        "release_inline": 0.940461873167304,
+        "release_spawned": 0.9842234491365628
+      },
+      "repeat": 3
+    },
+    {
+      "floor": 0.95,
+      "profile": "bulk-down",
+      "rates": {
+        "release_inline": {
+          "isolated": 610099200.0,
+          "shared": 670425088.0
+        },
+        "release_spawned": {
+          "isolated": 619151360.0,
+          "shared": 657866752.0
+        }
+      },
+      "ratios": {
+        "release_inline": 0.9100184508608365,
+        "release_spawned": 0.9411501008641945
+      },
+      "repeat": 3
+    },
+    {
+      "floor": 0.95,
+      "profile": "bulk-down",
+      "rates": {
+        "release_inline": {
+          "isolated": 631668736.0,
+          "shared": 681132032.0
+        },
+        "release_spawned": {
+          "isolated": 615047168.0,
+          "shared": 664625152.0
+        }
+      },
+      "ratios": {
+        "release_inline": 0.9273807519303394,
+        "release_spawned": 0.9254045925725062
+      },
+      "repeat": 4
+    },
+    {
+      "floor": 0.95,
+      "profile": "bulk-up",
+      "rates": {
+        "release_inline": {
+          "isolated": 572129280.0,
+          "shared": 607469568.0
+        },
+        "release_spawned": {
+          "isolated": 596148224.0,
+          "shared": 636116992.0
+        }
+      },
+      "ratios": {
+        "release_inline": 0.9418237721498504,
+        "release_spawned": 0.9371675831605517
+      },
+      "repeat": 4
+    }
+  ],
+  "scope": "Drive native H2 request futures from the connection-owned executor",
+  "settings": {
+    "bulk_bytes": 32768,
+    "bulk_slots": 7,
+    "connection_receive_window": 8388608,
+    "connections": 1,
+    "duration_s": 4,
+    "minimum_samples": 100,
+    "offered_bulk_workers": 8,
+    "phase_probes": false,
+    "prefetch": false,
+    "queue_slots": 64,
+    "rpc_slots": 1,
+    "runtime_workers_per_process": 2,
+    "seed": 741,
+    "streams": 8,
+    "toolchain": "rustc-1.100.1",
+    "transport": "authenticated native HTTP/2",
+    "warm_ms": 0
+  },
+  "started_at": "2027-01-02T05:54:20Z",
+  "trials": [
+    {
+      "binary": "release_spawned",
+      "drain_verified": 8,
+      "in_window_verified": 75734,
+      "isolated": false,
+      "profile": "bulk-up",
+      "repeat": 1,
+      "verified_operations": 75742
+    },
+    {
+      "binary": "release_inline",
+      "drain_verified": 8,
+      "in_window_verified": 65838,
+      "isolated": true,
+      "profile": "bulk-up",
+      "repeat": 1,
+      "verified_operations": 65846
+    },
+    {
+      "binary": "release_spawned",
+      "drain_verified": 8,
+      "in_window_verified": 70165,
+      "isolated": true,
+      "profile": "bulk-up",
+      "repeat": 1,
+      "verified_operations": 70173
+    },
+    {
+      "binary": "release_inline",
+      "drain_verified": 8,
+      "in_window_verified": 73503,
+      "isolated": false,
+      "profile": "bulk-up",
+      "repeat": 1,
+      "verified_operations": 73511
+    },
+    {
+      "binary": "release_spawned",
+      "drain_verified": 8,
+      "in_window_verified": 81152,
+      "isolated": false,
+      "profile": "bulk-down",
+      "repeat": 1,
+      "verified_operations": 81160
+    },
+    {
+      "binary": "release_inline",
+      "drain_verified": 8,
+      "in_window_verified": 77058,
+      "isolated": true,
+      "profile": "bulk-down",
+      "repeat": 1,
+      "verified_operations": 77066
+    },
+    {
+      "binary": "release_spawned",
+      "drain_verified": 8,
+      "in_window_verified": 75356,
+      "isolated": true,
+      "profile": "bulk-down",
+      "repeat": 1,
+      "verified_operations": 75364
+    },
+    {
+      "binary": "release_inline",
+      "drain_verified": 8,
+      "in_window_verified": 82818,
+      "isolated": false,
+      "profile": "bulk-down",
+      "repeat": 1,
+      "verified_operations": 82826
+    },
+    {
+      "binary": "release_inline",
+      "drain_verified": 8,
+      "in_window_verified": 76986,
+      "isolated": true,
+      "profile": "bulk-down",
+      "repeat": 2,
+      "verified_operations": 76994
+    },
+    {
+      "binary": "release_inline",
+      "drain_verified": 8,
+      "in_window_verified": 82940,
+      "isolated": false,
+      "profile": "bulk-down",
+      "repeat": 2,
+      "verified_operations": 82948
+    },
+    {
+      "binary": "release_spawned",
+      "drain_verified": 8,
+      "in_window_verified": 80909,
+      "isolated": false,
+      "profile": "bulk-down",
+      "repeat": 2,
+      "verified_operations": 80917
+    },
+    {
+      "binary": "release_spawned",
+      "drain_verified": 8,
+      "in_window_verified": 74671,
+      "isolated": true,
+      "profile": "bulk-down",
+      "repeat": 2,
+      "verified_operations": 74679
+    },
+    {
+      "binary": "release_inline",
+      "drain_verified": 8,
+      "in_window_verified": 69176,
+      "isolated": true,
+      "profile": "bulk-up",
+      "repeat": 2,
+      "verified_operations": 69184
+    },
+    {
+      "binary": "release_inline",
+      "drain_verified": 8,
+      "in_window_verified": 73344,
+      "isolated": false,
+      "profile": "bulk-up",
+      "repeat": 2,
+      "verified_operations": 73352
+    },
+    {
+      "binary": "release_spawned",
+      "drain_verified": 8,
+      "in_window_verified": 76032,
+      "isolated": false,
+      "profile": "bulk-up",
+      "repeat": 2,
+      "verified_operations": 76040
+    },
+    {
+      "binary": "release_spawned",
+      "drain_verified": 8,
+      "in_window_verified": 70651,
+      "isolated": true,
+      "profile": "bulk-up",
+      "repeat": 2,
+      "verified_operations": 70659
+    },
+    {
+      "binary": "release_spawned",
+      "drain_verified": 8,
+      "in_window_verified": 72554,
+      "isolated": true,
+      "profile": "bulk-up",
+      "repeat": 3,
+      "verified_operations": 72562
+    },
+    {
+      "binary": "release_spawned",
+      "drain_verified": 8,
+      "in_window_verified": 73717,
+      "isolated": false,
+      "profile": "bulk-up",
+      "repeat": 3,
+      "verified_operations": 73725
+    },
+    {
+      "binary": "release_inline",
+      "drain_verified": 8,
+      "in_window_verified": 74003,
+      "isolated": false,
+      "profile": "bulk-up",
+      "repeat": 3,
+      "verified_operations": 74011
+    },
+    {
+      "binary": "release_inline",
+      "drain_verified": 8,
+      "in_window_verified": 69597,
+      "isolated": true,
+      "profile": "bulk-up",
+      "repeat": 3,
+      "verified_operations": 69605
+    },
+    {
+      "binary": "release_spawned",
+      "drain_verified": 8,
+      "in_window_verified": 75580,
+      "isolated": true,
+      "profile": "bulk-down",
+      "repeat": 3,
+      "verified_operations": 75588
+    },
+    {
+      "binary": "release_spawned",
+      "drain_verified": 8,
+      "in_window_verified": 80306,
+      "isolated": false,
+      "profile": "bulk-down",
+      "repeat": 3,
+      "verified_operations": 80314
+    },
+    {
+      "binary": "release_inline",
+      "drain_verified": 8,
+      "in_window_verified": 81839,
+      "isolated": false,
+      "profile": "bulk-down",
+      "repeat": 3,
+      "verified_operations": 81847
+    },
+    {
+      "binary": "release_inline",
+      "drain_verified": 8,
+      "in_window_verified": 74475,
+      "isolated": true,
+      "profile": "bulk-down",
+      "repeat": 3,
+      "verified_operations": 74483
+    },
+    {
+      "binary": "release_inline",
+      "drain_verified": 8,
+      "in_window_verified": 83146,
+      "isolated": false,
+      "profile": "bulk-down",
+      "repeat": 4,
+      "verified_operations": 83154
+    },
+    {
+      "binary": "release_spawned",
+      "drain_verified": 8,
+      "in_window_verified": 75079,
+      "isolated": true,
+      "profile": "bulk-down",
+      "repeat": 4,
+      "verified_operations": 75087
+    },
+    {
+      "binary": "release_inline",
+      "drain_verified": 8,
+      "in_window_verified": 77108,
+      "isolated": true,
+      "profile": "bulk-down",
+      "repeat": 4,
+      "verified_operations": 77116
+    },
+    {
+      "binary": "release_spawned",
+      "drain_verified": 8,
+      "in_window_verified": 81131,
+      "isolated": false,
+      "profile": "bulk-down",
+      "repeat": 4,
+      "verified_operations": 81139
+    },
+    {
+      "binary": "release_inline",
+      "drain_verified": 8,
+      "in_window_verified": 74154,
+      "isolated": false,
+      "profile": "bulk-up",
+      "repeat": 4,
+      "verified_operations": 74162
+    },
+    {
+      "binary": "release_spawned",
+      "drain_verified": 8,
+      "in_window_verified": 72772,
+      "isolated": true,
+      "profile": "bulk-up",
+      "repeat": 4,
+      "verified_operations": 72780
+    },
+    {
+      "binary": "release_inline",
+      "drain_verified": 8,
+      "in_window_verified": 69840,
+      "isolated": true,
+      "profile": "bulk-up",
+      "repeat": 4,
+      "verified_operations": 69848
+    },
+    {
+      "binary": "release_spawned",
+      "drain_verified": 8,
+      "in_window_verified": 77651,
+      "isolated": false,
+      "profile": "bulk-up",
+      "repeat": 4,
+      "verified_operations": 77659
+    }
+  ]
+}

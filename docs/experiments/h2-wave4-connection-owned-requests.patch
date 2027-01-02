@@ -1,0 +1,325 @@
+diff --git a/crates/tunnel-transport/src/peer/tcp.rs b/crates/tunnel-transport/src/peer/tcp.rs
+index c0da099fb..e0d88f828 100644
+--- a/crates/tunnel-transport/src/peer/tcp.rs
++++ b/crates/tunnel-transport/src/peer/tcp.rs
+@@ -22,0 +23 @@ use std::{
++    any::Any,
+@@ -24,0 +26 @@ use std::{
++    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
+@@ -36 +38 @@ use bytes::{Buf, Bytes};
+-use futures_util::{Sink, Stream};
++use futures_util::{Sink, Stream, StreamExt, stream::FuturesUnordered};
+@@ -47 +48,0 @@ use tokio::{
+-    task::JoinSet,
+@@ -58,7 +59,6 @@ use super::{
+-    ConnectionDrain, DiagnosticsSlot, DrainEvent, FORCED_JOIN_GRACE, PeerAdmissionDirectory,
+-    PeerConnectionDrain, PeerDestination, PeerRequestHandler, PeerRequestPolicy,
+-    PeerServerConnectionDiagnostics, PeerServerStream, PeerShutdownMode, PeerTransportError,
+-    PeerTransportLimits, PeerTunnelStream, Places, PlannedDrainSignal, PlannedDrainStep,
+-    SharedPeerPins, VerifyPinSnapshot, drain_peer_tasks_without_recording_task_errors,
+-    join_handle_until, join_handle_until_bounded, map_probe_error, request_outcome,
+-    spawn_pin_watcher, stream_budgets,
++    ConnectionDrain, DiagnosticsSlot, DrainEvent, DrainOutcome, FORCED_JOIN_GRACE,
++    PeerAdmissionDirectory, PeerConnectionDrain, PeerDestination, PeerRequestHandler,
++    PeerRequestPolicy, PeerServerConnectionDiagnostics, PeerServerStream, PeerShutdownMode,
++    PeerTransportError, PeerTransportLimits, PeerTunnelStream, Places, PlannedDrainSignal,
++    PlannedDrainStep, SharedPeerPins, VerifyPinSnapshot, join_handle_until,
++    join_handle_until_bounded, map_probe_error, request_outcome, spawn_pin_watcher, stream_budgets,
+@@ -1463 +1463 @@ where
+-    let mut streams = JoinSet::new();
++    let mut streams = FuturesUnordered::new();
+@@ -1464,0 +1465 @@ where
++    let mut request_panic = None;
+@@ -1479,3 +1480,3 @@ where
+-            // Before the next one: it holds its memory until then, and there may
+-            // always be a next one.
+-            Some(result) = streams.join_next() => match result {
++            // Poll admitted requests before accepting more work. A request
++            // that is waiting for H2 wakes this same connection driver.
++            Some(result) = streams.next() => match result {
+@@ -1484,2 +1485,2 @@ where
+-                Err(error) => {
+-                    failure = Some(PeerTransportError::Task(error));
++                Err(payload) => {
++                    request_panic = Some(payload);
+@@ -1585 +1586 @@ where
+-                streams.spawn(serve);
++                streams.push(InlinePeerRequest::new(serve));
+@@ -1622,0 +1624,5 @@ where
++                Some(result) = streams.next() => {
++                    if let Err(payload) = result && failure.is_none() {
++                        failure = Some(inline_request_panic(payload, Some(deadline)).await);
++                    }
++                }
+@@ -1639,5 +1644,0 @@ where
+-                Some(result) = streams.join_next() => {
+-                    if let Err(error) = result {
+-                        failure.get_or_insert(PeerTransportError::Task(error));
+-                    }
+-                }
+@@ -1653,4 +1654,3 @@ where
+-                result = streams.join_next() => match result {
+-                    Some(Ok(_)) => {}
+-                    Some(Err(error)) => {
+-                        failure.get_or_insert(PeerTransportError::Task(error));
++                result = streams.next() => match result {
++                    Some(Err(payload)) if failure.is_none() => {
++                        failure = Some(inline_request_panic(payload, Some(deadline)).await);
+@@ -1657,0 +1658 @@ where
++                    Some(_) => {}
+@@ -1665 +1666 @@ where
+-    if failure.is_none() && planned_deadline.is_none() {
++    if failure.is_none() && request_panic.is_none() && planned_deadline.is_none() {
+@@ -1668,0 +1670 @@ where
++        let mut request_panic = None;
+@@ -1671,2 +1673,13 @@ where
+-            while let Ok(Some(pending)) = connection.accept().await {
+-                pending.cancel();
++            loop {
++                tokio::select! {
++                    biased;
++                    Some(result) = streams.next() => {
++                        if let Err(payload) = result && request_panic.is_none() {
++                            request_panic = Some(payload);
++                        }
++                    }
++                    request = connection.accept() => match request {
++                        Ok(Some(pending)) => pending.cancel(),
++                        _ => break,
++                    }
++                }
+@@ -1675,0 +1689,3 @@ where
++        if let Some(payload) = request_panic {
++            failure = Some(inline_request_panic(payload, Some(deadline)).await);
++        }
+@@ -1679,8 +1695 @@ where
+-    let joined = drain_peer_tasks_without_recording_task_errors(
+-        &mut streams,
+-        deadline,
+-        emergency,
+-        &mut failure,
+-        "peer-streams",
+-    )
+-    .await;
++    let joined = drain_inline_peer_requests(&mut streams, deadline, emergency, &mut failure).await;
+@@ -1704,0 +1714,3 @@ where
++    if let Some(payload) = request_panic {
++        return Err(inline_request_panic(payload, None).await);
++    }
+@@ -1707,0 +1720,105 @@ where
++struct InlinePeerRequest<F> {
++    future: Option<Pin<Box<F>>>,
++}
++
++impl<F> InlinePeerRequest<F> {
++    fn new(future: F) -> Self {
++        Self {
++            future: Some(Box::pin(future)),
++        }
++    }
++
++    fn drop_future(&mut self) -> std::thread::Result<()> {
++        catch_unwind(AssertUnwindSafe(|| drop(self.future.take())))
++    }
++}
++
++impl<F> Future for InlinePeerRequest<F>
++where
++    F: Future<Output = Result<(), PeerTransportError>>,
++{
++    type Output = std::thread::Result<Result<(), PeerTransportError>>;
++
++    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
++        let future = self
++            .future
++            .as_mut()
++            .expect("completed peer request polled again");
++        match catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(context))) {
++            Ok(Poll::Pending) => Poll::Pending,
++            Ok(Poll::Ready(result)) => Poll::Ready(self.drop_future().map(|()| result)),
++            Err(payload) => {
++                let _ = self.drop_future();
++                Poll::Ready(Err(payload))
++            }
++        }
++    }
++}
++
++impl<F> Drop for InlinePeerRequest<F> {
++    fn drop(&mut self) {
++        // A forced drain drops pending handlers. Preserve the same request
++        // panic boundary for their destructors as when polling them.
++        if self.future.is_some() {
++            let _ = self.drop_future();
++        }
++    }
++}
++
++// Preserve the public task-panic error without running ordinary requests as
++// separate Tokio tasks. Resuming the caught unwind does not call the panic
++// hook again.
++async fn inline_request_panic(
++    payload: Box<dyn Any + Send>,
++    deadline: Option<Instant>,
++) -> PeerTransportError {
++    let handle = tokio::spawn(async move { resume_unwind(payload) });
++    let result = match deadline {
++        Some(deadline) => join_handle_until_bounded(handle, deadline).await,
++        None => Some(handle.await),
++    };
++    match result {
++        Some(Err(error)) => PeerTransportError::Task(error),
++        _ => PeerTransportError::Timeout,
++    }
++}
++
++async fn drain_inline_peer_requests<F>(
++    streams: &mut FuturesUnordered<InlinePeerRequest<F>>,
++    deadline: Instant,
++    emergency: bool,
++    failure: &mut Option<PeerTransportError>,
++) -> DrainOutcome
++where
++    F: Future<Output = Result<(), PeerTransportError>>,
++{
++    let wait_deadline =
++        if !emergency && deadline.saturating_duration_since(Instant::now()) > FORCED_JOIN_GRACE {
++            deadline - FORCED_JOIN_GRACE
++        } else {
++            deadline
++        };
++    loop {
++        match timeout_at(wait_deadline, streams.next()).await {
++            Ok(Some(Ok(Ok(())))) => {}
++            Ok(Some(Ok(Err(error)))) => {
++                tracing::debug!(?error, "TCP peer stream stopped during shutdown");
++            }
++            Ok(Some(Err(payload))) if failure.is_none() => {
++                *failure = Some(inline_request_panic(payload, Some(deadline)).await);
++            }
++            Ok(Some(Err(_))) => {}
++            Ok(None) => return DrainOutcome::Joined,
++            Err(_) => {
++                tracing::warn!("TCP peer stream drain deadline exceeded");
++                // Inline requests cannot outlive their connection owner.
++                streams.clear();
++                if !emergency {
++                    failure.get_or_insert(PeerTransportError::Timeout);
++                }
++                return DrainOutcome::Forced;
++            }
++        }
++    }
++}
++
+diff --git a/crates/tunnel-transport/src/peer/tcp_tests.rs b/crates/tunnel-transport/src/peer/tcp_tests.rs
+index 2a9881459..289009f4d 100644
+--- a/crates/tunnel-transport/src/peer/tcp_tests.rs
++++ b/crates/tunnel-transport/src/peer/tcp_tests.rs
+@@ -3 +3 @@ use std::sync::atomic::{AtomicUsize, Ordering};
+-use futures_util::{SinkExt as _, StreamExt as _};
++use futures_util::SinkExt as _;
+@@ -14,0 +15,48 @@ const AT_ONCE: usize = 64;
++#[tokio::test]
++async fn a_polled_inline_request_panic_is_a_peer_task_error() {
++    async fn panicking_request() -> Result<(), PeerTransportError> {
++        panic!("synthetic request poll panic");
++    }
++
++    let result = InlinePeerRequest::new(panicking_request()).await;
++    let error = inline_request_panic(result.expect_err("request should panic"), None).await;
++    assert!(matches!(error, PeerTransportError::Task(error) if error.is_panic()));
++}
++
++#[tokio::test]
++async fn a_ready_inline_request_captures_its_destructor_panic() {
++    struct PanicOnDrop;
++    impl Future for PanicOnDrop {
++        type Output = Result<(), PeerTransportError>;
++
++        fn poll(self: Pin<&mut Self>, _context: &mut Context<'_>) -> Poll<Self::Output> {
++            Poll::Ready(Ok(()))
++        }
++    }
++    impl Drop for PanicOnDrop {
++        fn drop(&mut self) {
++            panic!("synthetic ready request destructor panic");
++        }
++    }
++
++    let result = InlinePeerRequest::new(PanicOnDrop).await;
++    assert!(result.is_err());
++}
++
++#[tokio::test]
++async fn a_forced_inline_request_drop_contains_its_destructor_panic() {
++    struct PanicOnDrop;
++    impl Drop for PanicOnDrop {
++        fn drop(&mut self) {
++            panic!("synthetic request destructor panic");
++        }
++    }
++
++    let mut request = InlinePeerRequest::new(async move {
++        let _guard = PanicOnDrop;
++        std::future::pending::<Result<(), PeerTransportError>>().await
++    });
++    assert!(futures_util::poll!(&mut request).is_pending());
++    drop(request);
++}
++
+diff --git a/crates/tunnel-transport/tests/peer_carriers.rs b/crates/tunnel-transport/tests/peer_carriers.rs
+index fb9714dc6..ffe8df85b 100644
+--- a/crates/tunnel-transport/tests/peer_carriers.rs
++++ b/crates/tunnel-transport/tests/peer_carriers.rs
+@@ -266,0 +267,4 @@ impl Server {
++                        "/panic" => {
++                            count.fetch_add(1, Ordering::SeqCst);
++                            panic!("synthetic peer request panic");
++                        }
+@@ -1346,0 +1351,45 @@ async fn h3_handshake_started_before_pin_replacement_is_revalidated() -> TestRes
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn a_tcp_request_panic_closes_only_its_connection() -> TestResult {
++    let pki = Pki::new();
++    let (a, b) = (pki.relay("relay-a"), pki.relay("relay-b"));
++    let carrier = PeerCarrier::Http2;
++    let limits = PeerTransportLimits::default();
++    let server = Server::start(&pki, &b, pins(&[&a]), limits.clone(), &[carrier]).await?;
++    let address = server.address(carrier);
++    let (first, _) = client(&pki, &a, pins(&[&b]), limits.clone(), carrier)?;
++    let link = timeout(PATIENCE, first.connect(fixture_peer(address))).await??;
++    let mut sibling = timeout(PATIENCE, link.open(post("/hold"))).await??;
++    timeout(PATIENCE, server.held.notified()).await?;
++    match timeout(PATIENCE, link.open(post("/panic"))).await? {
++        Ok(mut failed) => assert!(timeout(PATIENCE, failed.recv_response()).await?.is_err()),
++        Err(error) => assert!(
++            matches!(
++                error,
++                PeerTransportError::Quic(_) | PeerTransportError::H3(_)
++            ),
++            "panic request failed unexpectedly: {error}"
++        ),
++    }
++    assert_eq!(server.counted.load(Ordering::SeqCst), 1);
++    assert!(timeout(PATIENCE, sibling.recv_response()).await?.is_err());
++
++    let (next, _) = client(&pki, &a, pins(&[&b]), limits, carrier)?;
++    assert_eq!(
++        timeout(PATIENCE, exchange(&next, address, "/echo", b"fresh link"))
++            .await?
++            .expect("the listener must still serve a fresh connection"),
++        b"fresh link"
++    );
++    drop(link);
++    let first_shutdown = first.shutdown().await;
++    assert!(
++        matches!(
++            first_shutdown,
++            Ok(()) | Err(PeerTransportError::Quic(_) | PeerTransportError::H3(_))
++        ),
++        "shutdown of the intentionally broken connection: {first_shutdown:?}"
++    );
++    next.shutdown().await?;
++    server.stop().await
++}
++
