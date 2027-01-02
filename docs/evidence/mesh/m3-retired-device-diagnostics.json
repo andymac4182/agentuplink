@@ -1,0 +1,23 @@
+{
+  "candidate_patch_sha256": "9ec9098fd5f205840b5dfb6e3519c90ca3e0234f245516791e0bf149882849b3",
+  "completed_at": "2027-01-02T11:34:54Z",
+  "exit_core_tests_passed": 643,
+  "focused_strict_clippy_passed": true,
+  "registered_failure_device_log": {
+    "error": "HTTP_CANCELLED",
+    "execution": "dispatched",
+    "request": "Complete",
+    "response": "Aborted",
+    "stream_id": 2,
+    "stream_known": false
+  },
+  "registered_replay_revision": "0499f3f49c587974130332551e6293b643437a15",
+  "regression_after_fix_passed": true,
+  "regression_after_fix_revision": "5c49f3a97b0b382e4557ffcecf5bfed9c8d90d94",
+  "regression_before_fix_observed_body_bytes": 0,
+  "regression_before_fix_revision": "b521170b66acb467bb9f872bc5af6b9b7ff0b5d1",
+  "regression_expected_body_bytes": 4,
+  "schema_version": 1,
+  "unchanged_candidate_focused_saturation_log_sha256": "e20fa1561d49f018f82db63dea51c853fbc6ff91ddd23f7eae9e8c4132130ff1",
+  "unchanged_candidate_focused_saturation_windows_passed": 5
+}

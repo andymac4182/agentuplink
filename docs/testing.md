@@ -4564,6 +4564,25 @@ observed 141 owner dispatches for the 140 subsequent cancellations
 and the initial interrupted response. The source records those
 witnesses separately. [Pinned evidence collection](https://github.com/andymac4182/agentuplink/blob/b0379f8a915ad5a157173e815f229bcf36a03d97/crates/tunnel-test-harness/src/production_cluster/http_forward_real_path.rs#L1534-L1644).
 
+The [device diagnostic follow-up](evidence/mesh/m3-retired-device-diagnostics.json)
+matched the failed saturation case to a device completion logged after
+the stream was no longer present. The completion still reported a
+dispatched request and cancelled response. The old actor filled request
+counters only by looking up the live stream, so the match could retain
+zero-valued defaults. The unchanged candidate passed all five saturation
+window combinations in a focused rerun, with the three diagnostic
+snapshots enabled.
+[Counter collection](https://github.com/andymac4182/agentuplink/blob/b0379f8a915ad5a157173e815f229bcf36a03d97/crates/tunnel-exit-core/src/m2_http.rs#L522-L537).
+
+The [candidate patch](experiments/m3-retired-device-diagnostics.patch)
+preserves a payload-free snapshot for an already queued completion when
+its stream retires. Apply with `git apply --unidiff-zero` at the
+integrated candidate `0499f3f49`. A deterministic regression removes the
+stream before consuming its completion record. It saw zero request
+body bytes in place of four before the fix and passed after the fix.
+Strict focused Clippy and 643 exit-core tests passed at `5c49f3a97`.
+The combined workspace and registered replay are separate qualifications.
+
 ## MCP through the real cluster (`verify-m3-mcp-cloud-client`)
 
 ```sh

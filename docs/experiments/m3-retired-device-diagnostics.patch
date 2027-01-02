@@ -1,0 +1,142 @@
+diff --git a/crates/tunnel-exit-core/src/http_forward.rs b/crates/tunnel-exit-core/src/http_forward.rs
+index 905b360a2..c3564b74a 100644
+--- a/crates/tunnel-exit-core/src/http_forward.rs
++++ b/crates/tunnel-exit-core/src/http_forward.rs
+@@ -16 +16 @@ use std::pin::Pin;
+-use std::sync::Arc;
++use std::sync::{Arc, OnceLock};
+@@ -24 +24 @@ use tunnel_http_bridge::{
+-    ExchangeReport, FrameReceiver, FrameSender, Profile, ResetDetail, ResetSignal,
++    ExchangeReport, FrameReceiver, FrameSender, Profile, ResetDetail, ResetSignal, TrackerSnapshot,
+@@ -453,0 +454,26 @@ pub struct DeviceHttpExchangeRecord {
++/// Payload-free actor counters that can outlive retired HTTP stream state.
++#[derive(Clone, Copy, Debug)]
++pub(crate) struct DeviceHttpStreamSnapshot {
++    pub receive_buffer_high_water: usize,
++    pub receive_window: u64,
++    pub parked_bytes_high_water: usize,
++    pub request: TrackerSnapshot,
++    pub request_fin_received: bool,
++    pub cancel_received: bool,
++}
++
++impl DeviceHttpStreamSnapshot {
++    pub(crate) fn apply(self, record: &mut DeviceHttpExchangeRecord) {
++        record.receive_buffer_high_water = self.receive_buffer_high_water;
++        record.receive_window = self.receive_window;
++        record.parked_bytes_high_water = self.parked_bytes_high_water;
++        record.request_heads = self.request.heads;
++        record.request_bodies = self.request.bodies;
++        record.request_ends = self.request.ends;
++        record.request_body_bytes = self.request.body_bytes;
++        record.request_fin_received = self.request_fin_received;
++        record.request_framing_invalid = self.request.invalid;
++        record.cancel_received = self.cancel_received;
++    }
++}
++
+@@ -567,0 +594 @@ pub(crate) enum HttpActorRequest {
++        retired_http: Option<Arc<OnceLock<DeviceHttpStreamSnapshot>>>,
+diff --git a/crates/tunnel-exit-core/src/m2_http.rs b/crates/tunnel-exit-core/src/m2_http.rs
+index 896fb706d..69364b9a2 100644
+--- a/crates/tunnel-exit-core/src/m2_http.rs
++++ b/crates/tunnel-exit-core/src/m2_http.rs
+@@ -41,2 +41,2 @@ use crate::http_forward::{
+-    DeviceHttpExchangeRecord, DeviceRead, DeviceReader, DeviceWriter, HttpActorRequest, HttpExport,
+-    StreamExchangeReport, StreamExchangeRunner,
++    DeviceHttpExchangeRecord, DeviceHttpStreamSnapshot, DeviceRead, DeviceReader, DeviceWriter,
++    HttpActorRequest, HttpExport, StreamExchangeReport, StreamExchangeRunner,
+@@ -270,0 +271,2 @@ impl M2Actor {
++        let retired_diagnostics = record_exchange.then(|| Arc::new(std::sync::OnceLock::new()));
++        let retired_http = retired_diagnostics.clone();
+@@ -361,0 +364 @@ impl M2Actor {
++                    retired_http,
+@@ -366,0 +370 @@ impl M2Actor {
++        state.retired_diagnostics = retired_diagnostics;
+@@ -435,0 +440 @@ impl M2Actor {
++                    retired_http: None,
+@@ -499,0 +505 @@ impl M2Actor {
++                retired_http,
+@@ -522 +528 @@ impl M2Actor {
+-                if let Some(http) = self
++                let snapshot = self
+@@ -526,12 +532,9 @@ impl M2Actor {
+-                {
+-                    record.receive_buffer_high_water = http.buffered_high_water;
+-                    record.parked_bytes_high_water = http.parked_high_water;
+-                    record.receive_window = http.receive_window;
+-                    let request = http.request_tracker.snapshot();
+-                    record.request_heads = request.heads;
+-                    record.request_bodies = request.bodies;
+-                    record.request_ends = request.ends;
+-                    record.request_body_bytes = request.body_bytes;
+-                    record.request_fin_received = http.request.fin_received();
+-                    record.request_framing_invalid = request.invalid;
+-                    record.cancel_received = http.cancel_received;
++                    .map(|http| http.diagnostic_snapshot())
++                    .or_else(|| {
++                        retired_http
++                            .as_deref()
++                            .and_then(std::sync::OnceLock::get)
++                            .copied()
++                    });
++                if let Some(snapshot) = snapshot {
++                    snapshot.apply(&mut record);
+diff --git a/crates/tunnel-exit-core/src/m2_http/device_state.rs b/crates/tunnel-exit-core/src/m2_http/device_state.rs
+index 9e87d7325..eb9965560 100644
+--- a/crates/tunnel-exit-core/src/m2_http/device_state.rs
++++ b/crates/tunnel-exit-core/src/m2_http/device_state.rs
+@@ -102,0 +103 @@ pub(in crate::m2_runtime) struct DeviceHttpState {
++    pub(super) retired_diagnostics: Option<Arc<std::sync::OnceLock<DeviceHttpStreamSnapshot>>>,
+@@ -138,0 +140,11 @@ impl DeviceHttpState {
++    pub(super) fn diagnostic_snapshot(&self) -> DeviceHttpStreamSnapshot {
++        DeviceHttpStreamSnapshot {
++            receive_buffer_high_water: self.buffered_high_water,
++            receive_window: self.receive_window,
++            parked_bytes_high_water: self.parked_high_water,
++            request: self.request_tracker.snapshot(),
++            request_fin_received: self.request.fin_received(),
++            cancel_received: self.cancel_received,
++        }
++    }
++
+@@ -148,0 +161,4 @@ impl Drop for DeviceHttpState {
++        if let Some(snapshot) = &self.retired_diagnostics {
++            // A Done already queued by the exchange task can outlive this state.
++            let _ = snapshot.set(self.diagnostic_snapshot());
++        }
+@@ -215,0 +232 @@ impl DeviceHttpState {
++            retired_diagnostics: None,
+diff --git a/crates/tunnel-exit-core/src/m2_http/tests.rs b/crates/tunnel-exit-core/src/m2_http/tests.rs
+index e9cb23e71..484f5f034 100644
+--- a/crates/tunnel-exit-core/src/m2_http/tests.rs
++++ b/crates/tunnel-exit-core/src/m2_http/tests.rs
+@@ -1052 +1052,6 @@ async fn first_http_read_and_optional_success_report() {
+-    for (observe, fail) in [(true, false), (false, false), (false, true)] {
++    for (observe, fail, retire_before_done) in [
++        (true, false, false),
++        (false, false, false),
++        (false, true, false),
++        (true, false, true),
++    ] {
+@@ -1082,0 +1088,3 @@ async fn first_http_read_and_optional_success_report() {
++                    if retire_before_done {
++                        actor.streams.remove(&1).unwrap();
++                    }
+@@ -1089,5 +1097,6 @@ async fn first_http_read_and_optional_success_report() {
+-        let state = actor.streams.get_mut(&1).unwrap().http.as_mut().unwrap();
+-        state.task.take().unwrap().await.unwrap();
+-        assert_eq!(reports, usize::from(observe || fail));
+-        if !fail {
+-            assert!(actor.streams[&1].output.fin());
++        if !retire_before_done {
++            let state = actor.streams.get_mut(&1).unwrap().http.as_mut().unwrap();
++            state.task.take().unwrap().await.unwrap();
++            if !fail {
++                assert!(actor.streams[&1].output.fin());
++            }
+@@ -1094,0 +1104 @@ async fn first_http_read_and_optional_success_report() {
++        assert_eq!(reports, usize::from(observe || fail));
+@@ -1099,0 +1110,2 @@ async fn first_http_read_and_optional_success_report() {
++            assert_eq!(records[0].request_heads, 1);
++            assert!(records[0].request_fin_received);
