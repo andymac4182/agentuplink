@@ -1,0 +1,19 @@
+Sat Jan  2 00:00:21 UTC 2027
+0e7cb2e70975f71c88b48ca94f265b15b4640971
+b797a74d6515296d99821a48b56f05c9a17fd27d
+7cc074539228bb1889b79bafd2e7656a66064993
+arm64
+27.0
+10:00  up 58 days, 18:52, 1 user, load averages: 3.91 5.14 5.68
+OpenSSL 3.6.4 25 Aug 2026 (Library: OpenSSL 3.6.4 25 Aug 2026)
+Redis server v=8.10.3 sha=00000000:1 malloc=libc bits=64 build=8322dd68b29d6d09
+MallocNanoZone=0
+/private/tmp/uplink-main-resource-next.kVTs0d3I/current-main-profile.j4NUFun9/binaries/tunnel-relay: OK
+/private/tmp/uplink-main-resource-next.kVTs0d3I/current-main-profile.j4NUFun9/binaries/tunnel-exit-node: OK
+/private/tmp/uplink-main-resource-next.kVTs0d3I/current-main-profile.j4NUFun9/binaries/tunnel-mcp-fixture: OK
+/private/tmp/uplink-main-resource-next.kVTs0d3I/current-main-profile.j4NUFun9/relay-only.lTHCJWRA/binaries/tunnel-relay: OK
+/private/tmp/uplink-main-resource-next.kVTs0d3I/current-main-profile.j4NUFun9/relay-only.lTHCJWRA/binaries/tunnel-exit-node: OK
+/private/tmp/uplink-main-resource-next.kVTs0d3I/current-main-profile.j4NUFun9/relay-only.lTHCJWRA/binaries/tunnel-mcp-fixture: OK
+{"instructions": 224159437, "mach_calls": 0, "switches": 15, "threads": 1, "unix_calls": 2}
+Sat Jan  2 00:04:16 UTC 2027
+10:04  up 58 days, 18:56, 1 user, load averages: 3.16 4.04 5.06

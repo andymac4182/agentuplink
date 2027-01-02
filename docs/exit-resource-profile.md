@@ -7226,3 +7226,44 @@ passed zero of eight criteria. Its remaining reductions are about
 55% in touched stack. Reproduce using the standard four-pair runner
 and both pinned binary sets.
 [Host and executable pins](evidence/mesh/published-resource-0e7cb2e70/host.txt)
+
+### Compare the current relay’s stack and allocation changes
+
+The [matched Mac release pair](evidence/mesh/relay-only-current-resource/paired.csv)
+compares ordinary `0e7cb2e70` to relay candidate `b797a74d6` with the
+same exit and MCP fixture binaries. All 16 arms verified 393,216
+exchanges with zero warm-up rechecks. The standard sampler collected
+live heap and touched stack in each arm.
+
+| Workload | Instructions/exchange | Switches/exchange | Open heap bytes | Touched stack KiB | Exchanges/s | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 × 16 KiB | 642,768 → 649,012 | 0.748 → 0.836 | 2,106,000 → 2,070,256 | 240 → 208 | 17,032 → 15,155 | 1.796 → 2.458 |
+| 64 × 1 KiB | 179,428 → 178,635 | 0.983 → 1.010 | 2,639,344 → 2,498,448 | 240 → 208 | 28,341 → 28,080 | 2.120 → 2.177 |
+
+Both memory measures fell in all eight pairs. Bulk instructions
+and switches rose in all four pairs. Bulk p99 rose 37% and throughput
+fell 11% by median. The combined changes remain experimental while
+the runtime settings are measured independently.
+
+To rebuild, apply the following patches from `docs/experiments/` in
+order to ordinary `0e7cb2e70`, then rebuild only `tunnel-relay` in
+the experimental checkout using the locked release profile.
+
+1. `current-transient-tls-handshake.patch`
+2. `in-place-tls-accept-future.patch`
+3. `relay-only-io-events.patch`
+4. `relay-split-io-capacity.patch`
+5. `tls-compact-scratch-pool.patch`
+
+Keep the ordinary exit and MCP fixture executables in both binary
+directories. Run the checked-in wrapper from the repository root
+with one worker per server. The wrapper enables the TLS helper and
+the relay's 512 idle and 32 busy event limits only for the candidate.
+
+```sh
+python3 -IB docs/evidence/mesh/relay-only-current-resource/compare-relay-only.py \
+  . /path/to/ordinary/bin /path/to/candidate/bin > paired.csv
+```
+
+[Metric summary](evidence/mesh/relay-only-current-resource/comparison.txt)
+[Host and executable pin verification](evidence/mesh/relay-only-current-resource/host.txt)
