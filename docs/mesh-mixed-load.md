@@ -1714,3 +1714,29 @@ checks were clear.
 Both builds missed all eight floors. The single deadline fixed the
 receive-half cleanup in the focused tests. The patch remains staged
 for full qualification. Mesh isolation remains open.
+
+### Measure the wake immediately before clean H2 EOF
+
+The existing [slot observations](evidence/mesh-mixed/h2-open-occupancy.json)
+give the hold-time reduction needed at the measured occupancy and
+fixed shared-pool rate. The separate [receive wake observations](evidence/mesh-mixed/h2-receive-wake.json)
+time client polls in the isolated arm. They bound the scale of an
+opportunity, with no credit toward the frozen floor.
+
+| Workload | Hold-time reduction required across all four pairs | Median total client receive wake-to-poll per sampled operation |
+|---|---:|---:|
+| Upload | 6.71–10.52 µs | 12.03 µs |
+| Download | 6.51–11.92 µs | 27.94 µs |
+
+The upload response body is empty, so its receive totals cover only
+the EOF read. The download totals include DATA wake intervals as
+well. These measures come from separate runs. A recorded task wake
+also does not prove that both wire directions are already terminal.
+
+The [staged diagnostic](experiments/h2-terminal-wake.patch) records
+the first observed wake in the pending interval immediately before
+the poll that returns clean EOF. It also counts clean EOF calls with
+no measured wake so the per-operation mean includes those calls.
+Apply with `git apply --unidiff-zero` at `c2f1f4ad4`. The existing
+diagnostic flag selects the measurement. This patch has not yet run.
+It keeps permit release, body credit and the frozen holdout unchanged.

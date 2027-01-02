@@ -1,0 +1,72 @@
+diff --git a/crates/tunnel-transport/examples/mesh_bench/carrier.rs b/crates/tunnel-transport/examples/mesh_bench/carrier.rs
+index d8f6b32..1c4122a 100644
+--- a/crates/tunnel-transport/examples/mesh_bench/carrier.rs
++++ b/crates/tunnel-transport/examples/mesh_bench/carrier.rs
+@@ -83,0 +84,2 @@ pub(super) struct ReceiveWakeTotals {
++    pub(super) eof_calls: u64,
++    pub(super) eof_wake_to_ready_poll_ns: ReceiveWakeMetric,
+@@ -104,0 +107,7 @@ impl ReceiveWakeTotals {
++        self.eof_calls += other.eof_calls;
++        self.eof_wake_to_ready_poll_ns.count += other.eof_wake_to_ready_poll_ns.count;
++        self.eof_wake_to_ready_poll_ns.sum_ns += other.eof_wake_to_ready_poll_ns.sum_ns;
++        self.eof_wake_to_ready_poll_ns.max_ns = self
++            .eof_wake_to_ready_poll_ns
++            .max_ns
++            .max(other.eof_wake_to_ready_poll_ns.max_ns);
+@@ -113,0 +123 @@ struct ReceiveWakeObservation {
++    eof_wake_to_ready_poll_ns: ReceiveWakeMetric,
+@@ -211,0 +222 @@ impl ReceiveWakeProbe {
++            let mut wake_to_poll = None;
+@@ -222 +233 @@ impl ReceiveWakeProbe {
+-                    observation.first_wake_to_next_poll_ns.record(
++                    let delay =
+@@ -225,2 +236,3 @@ impl ReceiveWakeProbe {
+-                            .saturating_sub(wake_at),
+-                    );
++                            .saturating_sub(wake_at);
++                    observation.first_wake_to_next_poll_ns.record(delay);
++                    wake_to_poll = Some(delay);
+@@ -249,0 +262,7 @@ impl ReceiveWakeProbe {
++                    // Attribute only the wait immediately before clean EOF.
++                    // An earlier DATA or unrelated wake cannot contribute.
++                    if matches!(result, Ok(None))
++                        && let Some(delay) = wake_to_poll
++                    {
++                        observation.eof_wake_to_ready_poll_ns.record(delay);
++                    }
+@@ -267,0 +287,2 @@ impl ReceiveWakeProbe {
++            eof_calls: u64::from(result.is_none()),
++            eof_wake_to_ready_poll_ns: observation.eof_wake_to_ready_poll_ns,
+@@ -321,0 +343,2 @@ struct H2ReceiveWakeReporter {
++    eof_calls: AtomicU64,
++    eof_wake_to_ready_poll_ns: H2PhaseMetric,
+@@ -337,0 +361,3 @@ impl H2ReceiveWakeReporter {
++        self.eof_calls.fetch_add(totals.eof_calls, Ordering::Relaxed);
++        self.eof_wake_to_ready_poll_ns
++            .merge(totals.eof_wake_to_ready_poll_ns);
+@@ -350 +376 @@ impl H2ReceiveWakeReporter {
+-             \"wake_during_poll\":{},",
++             \"wake_during_poll\":{},\"eof_calls\":{},",
+@@ -356,0 +383 @@ impl H2ReceiveWakeReporter {
++            self.eof_calls.load(Ordering::Relaxed),
+@@ -362,0 +390,3 @@ impl H2ReceiveWakeReporter {
++        report.push(',');
++        self.eof_wake_to_ready_poll_ns
++            .append_json(report, "eof_wake_to_ready_poll_ns");
+diff --git a/crates/tunnel-transport/examples/mesh_bench/load.rs b/crates/tunnel-transport/examples/mesh_bench/load.rs
+index 78c31d9..72eb450 100644
+--- a/crates/tunnel-transport/examples/mesh_bench/load.rs
++++ b/crates/tunnel-transport/examples/mesh_bench/load.rs
+@@ -581 +581 @@ impl Outcome {
+-                 \"wake_during_poll\":{},",
++                 \"wake_during_poll\":{},\"eof_calls\":{},",
+@@ -587,0 +588 @@ impl Outcome {
++                wake.eof_calls,
+@@ -592 +593,2 @@ impl Outcome {
+-                 \"first_wake_to_next_poll_ns\":{{\"count\":{},\"sum_ns\":{},\"max_ns\":{}}}}}",
++                 \"first_wake_to_next_poll_ns\":{{\"count\":{},\"sum_ns\":{},\"max_ns\":{}}},\
++                 \"eof_wake_to_ready_poll_ns\":{{\"count\":{},\"sum_ns\":{},\"max_ns\":{}}}}}",
+@@ -598,0 +601,3 @@ impl Outcome {
++                wake.eof_wake_to_ready_poll_ns.count,
++                wake.eof_wake_to_ready_poll_ns.sum_ns,
++                wake.eof_wake_to_ready_poll_ns.max_ns,
