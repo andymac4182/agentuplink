@@ -7911,5 +7911,13 @@ encode copy.
 Formatting, strict relay-engine all-target Clippy and unit test compilation
 passed. The pinned test binary passed eight queue batch tests, one real
 WebSocket binary message and Close test and 153 actor and framing tests.
-The release comparison and full relay acceptance remain pending.
+The locked optimized release `61ab1222b4995f386635f7b4a91871898b85c3da` verified 24
+authenticated echoes at 1 KiB, 16 KiB and 64 KiB, including a maximum
+record that spans two tunnel frames. The fixture checked settled queues
+and replay, two device sockets and Redis namespace cleanup. Reproduce
+with `python3 -IB docs/experiments/verify-segmented-echo.py PINNED_CANDIDATE`
+under one Tokio worker. The matched resource comparison and full relay
+acceptance remain pending.
 [Relay-focused receipt](evidence/mesh/websocket-binary-parts/relay-focused.txt)
+[Authenticated smoke](evidence/mesh/websocket-binary-parts/authenticated-smoke.txt)
+[Release hashes](evidence/mesh/websocket-binary-parts/release-binaries.sha256)

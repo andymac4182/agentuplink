@@ -1,0 +1,8 @@
+source 61ab1222b4995f386635f7b4a91871898b85c3da
+arm64 macOS 27.0, Rust 1.100.1, MBX, one Cargo job, nice +15
+cargo build --release --locked --offline -p tunnel-relay -p tunnel-exit-node --bin tunnel-relay --bin tunnel-exit-node
+optimized release exited 0 at 2027-01-02T06:49:04Z
+paired directories share the exact control exit and MCP fixture
+verified 24 authenticated exchanges at 1024, 16384 and 65536 bytes
+checked empty queues and replay, one authorized device and two device sockets
+one disposable Redis namespace deleted and fixture exited 0 at 2027-01-02T06:49:20Z
