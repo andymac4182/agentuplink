@@ -1,4 +1,4 @@
-"""Observe a pinned exit's startup stack while its version output is blocked."""
+"""Observe a pinned server's startup stack while its version output is blocked."""
 
 import argparse
 import hashlib
@@ -11,6 +11,7 @@ import time
 
 
 def probe(binary, stack_regions):
+    expected = (binary.name + " ").encode()
     reader, writer = os.pipe()
     try:
         os.set_blocking(writer, False)
@@ -32,14 +33,14 @@ def probe(binary, stack_regions):
             [binary, "--version"], stdin=subprocess.DEVNULL,
             stdout=writer, stderr=subprocess.PIPE,
             env=os.environ | {"TOKIO_WORKER_THREADS": "1"},
-        ) as exit_node:
+        ) as process:
             try:
                 os.close(writer)
                 writer = None
                 time.sleep(.10)
-                if exit_node.poll() is not None:
-                    raise RuntimeError("exit terminated before version output was released")
-                stacks = stack_regions(exit_node.pid)
+                if process.poll() is not None:
+                    raise RuntimeError("process terminated before version output was released")
+                stacks = stack_regions(process.pid)
                 output = bytearray()
                 os.set_blocking(reader, False)
                 deadline = time.monotonic() + 3
@@ -53,17 +54,17 @@ def probe(binary, stack_regions):
                             break
                         output.extend(chunk)
                 else:
-                    raise RuntimeError("exit did not close its output")
-                _, error = exit_node.communicate(timeout=3)
-                if (exit_node.returncode != 0 or error or
+                    raise RuntimeError("process did not close its output")
+                _, error = process.communicate(timeout=3)
+                if (process.returncode != 0 or error or
                     output[:prefix] != b"\x00" * prefix or
-                    not output[prefix:].startswith(b"tunnel-exit-node ")):
-                    raise RuntimeError("exit did not emit its version after the pipe drained")
+                    not output[prefix:].startswith(expected)):
+                    raise RuntimeError("process did not emit its version after the pipe drained")
                 return stacks
             finally:
-                if exit_node.poll() is None:
-                    exit_node.kill()
-                    exit_node.wait(timeout=3)
+                if process.poll() is None:
+                    process.kill()
+                    process.wait(timeout=3)
     finally:
         os.close(reader)
         if writer is not None:
@@ -79,7 +80,7 @@ def main():
     with args.binary.open("rb") as file:
         digest = hashlib.file_digest(file, "sha256").hexdigest()
     if digest != args.sha256:
-        parser.error("exit executable hash differs from its pin")
+        parser.error("executable hash differs from its pin")
     stack_regions = runpy.run_path(str(args.region_reader))["stack_regions"]
     for repeat in range(1, 4):
         record = probe(args.binary.resolve(), stack_regions)

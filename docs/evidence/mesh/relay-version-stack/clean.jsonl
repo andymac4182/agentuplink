@@ -1,0 +1,3 @@
+{"repeat": 1, "page_bytes": 16384, "stack_regions": [{"mapped_bytes": 58736640, "resident_pages": 0, "dirtied_pages": 0, "swapped_out_pages": 0}, {"mapped_bytes": 8355840, "resident_pages": 5, "dirtied_pages": 5, "swapped_out_pages": 0}]}
+{"repeat": 2, "page_bytes": 16384, "stack_regions": [{"mapped_bytes": 58736640, "resident_pages": 0, "dirtied_pages": 0, "swapped_out_pages": 0}, {"mapped_bytes": 8355840, "resident_pages": 5, "dirtied_pages": 5, "swapped_out_pages": 0}]}
+{"repeat": 3, "page_bytes": 16384, "stack_regions": [{"mapped_bytes": 58736640, "resident_pages": 0, "dirtied_pages": 0, "swapped_out_pages": 0}, {"mapped_bytes": 8355840, "resident_pages": 5, "dirtied_pages": 5, "swapped_out_pages": 0}]}

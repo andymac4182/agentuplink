@@ -7311,9 +7311,24 @@ include the rest of process startup and do not attribute the four
 pages to that frame.
 
 ```sh
-mbx reserve --cpus 1 -- python3 -IB docs/experiments/exit-early-output.py \
+mbx reserve --cpus 1 -- python3 -IB docs/experiments/version-output-stack.py \
   docs/experiments/relay-preconfig-regions.py PINNED_EXIT --sha256 EXPECTED_SHA256
 ```
 
 [Clean version snapshots](evidence/mesh/exit-preconfig-stack/clean-version.jsonl)
 [Published version snapshots](evidence/mesh/exit-preconfig-stack/published-version.jsonl)
+
+### Relay stack during version output
+
+The same blocked-output probe verified three successful version
+commands on each pinned relay. Clean `1b1c6975b` had five dirty
+16 KiB pages in its main stack every time. Published `0e7cb2e70`
+had four, matching its earlier pre-config observation. Its relay
+later touches nine pages by the listening phase and eleven by the
+first regular TLS handshake. This places substantial relay stack
+growth between command dispatch and listening, with further growth
+at the handshake. The probe opens no listeners.
+
+[Clean snapshots](evidence/mesh/relay-version-stack/clean.jsonl)
+[Published snapshots](evidence/mesh/relay-version-stack/published.jsonl)
+[Host and executable pins](evidence/mesh/relay-version-stack/host.txt)
