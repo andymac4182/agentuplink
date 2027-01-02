@@ -1,0 +1,116 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 03e0c23e3..6b9482bba 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -266,8 +266,6 @@ dependencies = [
+ [[package]]
+ name = "axum"
+ version = "0.8.9"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "31b698c5f9a010f6573133b09e0de5408834d0c82f8d7475a89fc1867a71cd90"
+ dependencies = [
+  "axum-core",
+  "base64 0.22.1",
+@@ -3851,8 +3849,6 @@ dependencies = [
+ [[package]]
+ name = "tokio-tungstenite"
+ version = "0.29.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "8f72a05e828585856dacd553fba484c242c46e391fb0e58917c942ee9202915c"
+ dependencies = [
+  "futures-util",
+  "log",
+diff --git a/Cargo.toml b/Cargo.toml
+index 741bac660..8b0efefdf 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -212,6 +212,9 @@ quinn-proto = { path = "vendor/quinn-proto" }
+ rustls = { path = "vendor/rustls" }
+ # Our patch: a WebSocket on which nothing moves keeps no buffers.
+ tungstenite = { path = "vendor/tungstenite" }
++# Experimental unmasked server WebSocket binary parts adapters.
++axum = { path = "vendor/axum" }
++tokio-tungstenite = { path = "vendor/tokio-tungstenite" }
+
+ [workspace.lints.rust]
+ unsafe_code = "forbid"
+diff --git a/crates/tunnel-relay-engine/src/http/warm.rs b/crates/tunnel-relay-engine/src/http/warm.rs
+index 7394b5b56..986110210 100644
+--- a/crates/tunnel-relay-engine/src/http/warm.rs
++++ b/crates/tunnel-relay-engine/src/http/warm.rs
+@@ -169,7 +169,7 @@ mod tests {
+     use std::time::{Duration, Instant};
+
+     use axum::{Router, extract::ws::WebSocketUpgrade, routing::any};
+-    use futures_util::SinkExt;
++    use futures_util::{SinkExt, StreamExt};
+     use tokio::{net::TcpListener, sync::mpsc};
+     use uuid::Uuid;
+
+@@ -254,6 +254,66 @@ mod tests {
+         result
+     }
+
++    #[tokio::test]
++    async fn segmented_websocket_writes_arrive_as_ordered_binary_messages() {
++        use tokio_tungstenite::tungstenite::Message as PeerMessage;
++
++        let app = Router::new().route(
++            "/",
++            any(|upgrade: WebSocketUpgrade| async move {
++                upgrade
++                    .write_buffer_size(4096)
++                    .on_upgrade(|mut socket| async move {
++                        socket
++                            .feed_binary_parts(b"head", b"small")
++                            .await
++                            .expect("first");
++                        socket
++                            .feed_binary_parts(b"next", &[9; 16 * 1024])
++                            .await
++                            .expect("second");
++                        socket.flush().await.expect("flush");
++                        socket.send(Message::Close(None)).await.expect("close");
++                    })
++            }),
++        );
++        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
++        let address = listener.local_addr().expect("address");
++        let server = tokio::spawn(async move { axum::serve(listener, app).await });
++        let messages = tokio::time::timeout(Duration::from_secs(10), async {
++            let (mut client, _) = tokio_tungstenite::connect_async(format!("ws://{address}/"))
++                .await
++                .expect("connect");
++            let first = client
++                .next()
++                .await
++                .expect("first message")
++                .expect("first binary");
++            let second = client
++                .next()
++                .await
++                .expect("second message")
++                .expect("second binary");
++            let terminal = client
++                .next()
++                .await
++                .expect("terminal message")
++                .expect("close");
++            (first, second, terminal)
++        })
++        .await;
++        server.abort();
++        let _ = server.await;
++        let (first, second, terminal) = messages.expect("bounded WebSocket exchange");
++        assert_eq!(first, PeerMessage::Binary(Bytes::from_static(b"headsmall")));
++        let PeerMessage::Binary(second) = second else {
++            panic!("expected a binary message");
++        };
++        assert_eq!(&second[..4], b"next");
++        assert_eq!(&second[4..], &[9; 16 * 1024]);
++        assert_eq!(terminal, PeerMessage::Close(None));
++    }
++
+     #[tokio::test]
+     async fn a_peer_that_does_not_read_cannot_hold_a_write_past_its_limit() {
+         let (cause, waited, read) = blocked_write(None).await;

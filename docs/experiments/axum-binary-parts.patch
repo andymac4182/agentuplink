@@ -1,0 +1,26 @@
+--- a/src/extract/ws.rs
++++ b/src/extract/ws.rs
+@@ -549,6 +549,23 @@
+ }
+
+ impl WebSocket {
++
++    /// Feed two slices as a single unmasked server binary message.
++    ///
++    /// Call the message sink's flush method after writing a batch.
++    pub async fn feed_binary_parts(&mut self, header: &[u8], body: &[u8]) -> Result<(), Error> {
++        std::future::poll_fn(|cx| Pin::new(&mut self.inner).poll_ready(cx))
++            .await
++            .map_err(Error::new)?;
++        self.inner
++            .start_send_unmasked_binary_parts(header, body)
++            .map_err(|error| match error {
++                tokio_tungstenite::tungstenite::protocol::BinaryPartsWriteError::WebSocket(error) => {
++                    Error::new(error)
++                }
++                other => Error::new(std::io::Error::other(format!("{other:?}"))),
++            })
++    }
+     /// Receive another message.
+     ///
+     /// Returns `None` if the stream has closed.

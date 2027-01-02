@@ -7872,6 +7872,30 @@ conditions as the ordinary unmasked writer hold. Partial writes retain
 only the unsent suffix, including after the scratch has been returned.
 All 59 locked vendored library tests passed, including canonical output,
 queue bounds, short and zero writes, automatic Pong and write rejection
-after Close. Workspace formatting passed. The Tokio and Axum integration
-and authenticated relay tests remain pending.
+after Close. Workspace formatting passed. The authenticated relay tests
+remain pending.
 [Focused test receipt](evidence/mesh/websocket-binary-parts/focused.txt)
+
+#### Build the experimental WebSocket adapters
+
+Use the tested header, shared replay and borrowed codec patches before
+extracting the two registry archives in the table. Their SHA-256 values
+match the original workspace lockfile.
+
+| Package | Destination | Archive SHA-256 |
+|---|---|---|
+| Axum 0.8.9 | `vendor/axum` | `31b698c5f9a010f6573133b09e0de5408834d0c82f8d7475a89fc1867a71cd90` |
+| Tokio-Tungstenite 0.29.0 | `vendor/tokio-tungstenite` | `8f72a05e828585856dacd553fba484c242c46e391fb0e58917c942ee9202915c` |
+
+Apply the [Axum patch](experiments/axum-binary-parts.patch) and
+[Tokio-Tungstenite patch](experiments/tokio-tungstenite-binary-parts.patch)
+from their respective package directories. From the checkout root apply
+the [bindings patch](experiments/websocket-binary-parts-bindings.patch),
+which also stages the loopback message and Close test.
+
+Locked Mac dependency metadata resolved the two local packages with
+Axum's WebSocket feature enabled. `cargo check --locked --offline -p axum`
+passed on the isolated branch `2d79f7170` through MBX at 06:18:06 UTC.
+Run the staged `segmented_websocket_writes_arrive_as_ordered_binary_messages`
+test through `cargo test -p tunnel-relay-engine --lib --locked`.
+Relay DATA dispatch and the authenticated paired comparison are pending.

@@ -1,0 +1,39 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -234,6 +234,36 @@
+         Self { inner: ws, closing: false, ended: false, ready: true }
+     }
+
++    /// Start writing both slices as one unmasked server binary message.
++    ///
++    /// Poll the message sink for readiness before calling this method and
++    /// flush the sink afterward. If the underlying socket blocks after
++    /// accepting the message, the sink flushes the accepted bytes on its
++    /// next readiness poll.
++    pub fn start_send_unmasked_binary_parts(
++        &mut self,
++        header: &[u8],
++        body: &[u8],
++    ) -> Result<(), tungstenite::protocol::BinaryPartsWriteError>
++    where
++        S: AsyncRead + AsyncWrite + Unpin,
++    {
++        use tungstenite::protocol::BinaryPartsWriteError;
++
++        match self.with_context(None, |socket| socket.write_unmasked_binary_parts(header, body)) {
++            Err(BinaryPartsWriteError::WebSocket(WsError::Io(error)))
++                if error.kind() == std::io::ErrorKind::WouldBlock =>
++            {
++                self.ready = false;
++                Ok(())
++            }
++            result => {
++                self.ready = true;
++                result
++            }
++        }
++    }
++
+     fn with_context<F, R>(&mut self, ctx: Option<(ContextWaker, &mut Context<'_>)>, f: F) -> R
+     where
+         S: Unpin,
