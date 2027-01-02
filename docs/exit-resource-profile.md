@@ -7797,6 +7797,8 @@ outside docs.
 [Static checks](evidence/mesh/redis-busy-scratch/integration-static.txt)
 [Workspace test receipt](evidence/mesh/redis-busy-scratch/integration-workspace.txt)
 [Live acceptance receipt](evidence/mesh/redis-busy-scratch/integration-live.txt)
+All 24 jobs in the [published CI run](https://github.com/andymac4182/agentuplink/actions/runs/53268293958)
+passed at `e3ebfcbde`, including Linux M7 and Redis acceptance.
 
 The same pinned binaries also completed a matched repeated-admission
 comparison on the physical Mac. Each arm opened 64 authenticated streams
@@ -8039,3 +8041,15 @@ both memory targets out of reach on this release. Candidate work
 needs to account for allocation and stack use during startup and
 readiness as well as the per-connection and per-stream owners.
 [Published score samples](evidence/mesh/published-resource-e3ebfcbde/paired.csv)
+
+#### Confirm the bulk TLS loop on the two published executables
+
+The checksum-pinned relay and exit at `e3ebfcbde` both retain the
+340-instruction AWS-LC bulk loop in the AES-256-GCM seal and open
+routines. The [bulk loop procedure](#instruction-count-of-the-observed-bulk-tls-kernel)
+reproduces all four counts. The earlier record shape estimated
+257,040 instructions in those loops per 16 KiB echo, using three
+seals and three opens. The current checked fivefold limit for that
+workload is 153,091 instructions per verified exchange. The loop
+estimate uses the earlier record shape and covers only the bulk
+portion of those six operations.

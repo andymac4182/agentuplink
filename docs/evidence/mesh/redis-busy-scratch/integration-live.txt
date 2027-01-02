@@ -9,3 +9,4 @@ scripts/m2-harness-verify.sh default: passed, three 300-second rotations, 110,65
 scripts/m7-harness-verify.sh: passed, all 92 registered gates
 Acceptance wrapper exit 0 at 2027-01-02T07:39:09Z.
 The integration source and the staged production tree matched outside docs.
+Published CI 53268293958 at e3ebfcbde: 24/24 jobs passed.
