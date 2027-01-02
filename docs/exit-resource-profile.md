@@ -7915,8 +7915,7 @@ The locked optimized release `61ab1222b4995f386635f7b4a91871898b85c3da` verified
 authenticated echoes at 1 KiB, 16 KiB and 64 KiB, including a maximum
 record that spans two tunnel frames. The fixture checked settled queues
 and replay, two device sockets and Redis namespace cleanup. Reproduce
-with `TOKIO_WORKER_THREADS=1 python3 -IB docs/experiments/verify-segmented-echo.py PINNED_CANDIDATE`. The matched resource comparison and full relay
-acceptance remain pending.
+with `TOKIO_WORKER_THREADS=1 python3 -IB docs/experiments/verify-segmented-echo.py PINNED_CANDIDATE`. Full relay acceptance remains pending. The matched resource results are below.
 [Relay-focused receipt](evidence/mesh/websocket-binary-parts/relay-focused.txt)
 [Authenticated smoke](evidence/mesh/websocket-binary-parts/authenticated-smoke.txt)
 [Release hashes](evidence/mesh/websocket-binary-parts/release-binaries.sha256)
@@ -7938,3 +7937,30 @@ Workspace formatting, the two focused script tests and strict locked
 Redis and catalog library Clippy passed on `a5df80c3208c5cc8561ac99f64313ba65547a782`.
 Authenticated memory measurement remains pending.
 [Focused receipt](evidence/mesh/redis-prepared-script/focused.txt)
+
+#### Compare segmented relay output on both authenticated workloads
+
+The [paired sample](evidence/mesh/websocket-binary-parts/paired.csv)
+compares the ordinary `200170694` release with `61ab1222b` and the
+same exit and MCP fixture. All 16 accepted arms verified 393,216
+exchanges on the physical arm64 Mac with one worker per server.
+The sampler used the standard 512 rounds and queue assertions.
+
+| Workload | Instructions/exchange | Switches/exchange | Live open heap bytes | Touched stack KiB | Exchanges/s | p99 ms |
+|---|---:|---:|---:|---:|---:|---:|
+| 32 × 16 KiB | 642,577 → 639,589 | 0.775 → 0.768 | 2,107,360 → 2,105,824 | 240 → 240 | 17,378 → 17,431 | 1.898 → 2.009 |
+| 64 × 1 KiB | 178,235 → 178,401 | 0.944 → 0.944 | 2,635,376 → 2,645,032 | 240 → 240 | 28,973 → 29,054 | 2.077 → 2.107 |
+
+All four large pairs used fewer instructions and less open heap.
+All four small pairs used more open heap. The large median p99
+rose 5.8%. The segmented path remains experimental.
+
+The first candidate arm in the final small pair left 2,309 queued
+bytes at the post-exchange measurement barrier. That arm was rejected.
+The repeat ran both arms in their original candidate-then-control order
+under the same settled assertion. All 17 started fixture namespaces
+were deleted, including the rejected arm.
+
+[First-run completed arms](evidence/mesh/websocket-binary-parts/first-run-completed.csv)
+[Matched checker output](evidence/mesh/websocket-binary-parts/comparison.txt)
+[Host, checks and repeat](evidence/mesh/websocket-binary-parts/pair-host.txt)

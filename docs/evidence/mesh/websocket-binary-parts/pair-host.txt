@@ -1,0 +1,18 @@
+original start Sat Jan  2 07:42:07 UTC 2027
+control 200170694af2e15afaebc4d3fbaad7107d8d44ae
+candidate 61ab1222b4995f386635f7b4a91871898b85c3da
+runner 2a51fa268a33e224a93214b8703152ef9cf356c8
+architecture arm64
+macOS 27.0
+retry start Sat Jan  2 07:46:12 UTC 2027
+retry exit Sat Jan  2 07:46:41 UTC 2027
+Verified SHA-256 for both arms and byte-identical exit and MCP fixture.
+Existing authenticated paired sampler, default TLS and Redis, one worker per server.
+The original wrapper saved 14 arms. The candidate in the last 64-stream pair
+failed the post-exchange settled check (2,309 queued bytes, zero replay bytes,
+64 streams and two device sockets). Both arms of that pair were repeated in
+the original order with the same workload and settled assertion.
+33 clean before/after process checks across the original and repeat wrappers.
+17 fixture namespaces deleted including the rejected candidate arm.
+Warm-up queue rechecks across both wrappers: 0.
+The final 16 accepted arms verified 393,216 exchanges.
