@@ -1809,7 +1809,7 @@ credit at retirement, which can include data the application has already
 read. These observations do not establish wire delivery or remote
 application completion. The experiment leaves permit lifetimes and flow
 control unchanged. Patch applicability and the dependency digest were
-checked locally. Build and socket evidence are pending.
+checked locally. The build and socket results follow.
 
 The [32-window run](evidence/mesh-mixed/h2-native-retirement.json)
 used the checksum-pinned diagnostic release `d6bfd9e10` in both arms.
@@ -1832,3 +1832,34 @@ The measured lead supports testing a capacity transfer at retirement.
 The transfer must account for unread responses and leave native
 receive credit and application payload verification with their
 existing owners.
+
+#### Keep the pooled link alive through response consumption
+
+The pool's graceful drain currently treats acquiring every local
+stream permit as proof that no request still needs the link. Idle
+eviction also samples the permit count, along with checkout handles.
+Returning a local permit at native retirement would therefore let a
+graceful drain close a connection while an application still has a
+retired response to read. Holding a checkout handle only protects
+against idle eviction. [Pool drain](../crates/mesh-transport/src/pool/actor.rs)
+and [link usage](../crates/mesh-transport/src/pool/usage.rs).
+
+A capacity transfer needs a bounded retained-response owner as well
+as the existing receive credit. Acquire the queue charge and publish
+the retained owner before returning any of the local, peer or class
+capacity. If that charge is unavailable, keep the original permits
+through application completion. Idle eviction must include retained
+owners when it samples the link. Graceful retirement must acquire
+all native stream places and wait until there are no retained owners,
+under the existing deadline and shutdown conditions. Keeping the
+acquired places during this wait prevents another open from racing
+the drain. Finish or drop releases the same retained owner once.
+
+The first implementation needs a paused-reader control that observes
+clean native retirement, fills the released native place with another
+authenticated request, and then starts a graceful drain before the
+original reader resumes. It must verify both responses completely and
+show that the link closes only after the original reader releases its
+retained owner. The queue-full control must show the original permit
+lifetime. Reset, cancellation and forced shutdown need separate
+observations because each can end without a clean retirement signal.
