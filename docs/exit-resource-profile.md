@@ -8677,3 +8677,45 @@ application allocations. Compare any new path with the pinned
 release and the clean baseline using the unchanged checker. Retain
 only changes with matched correctness and the applicable workspace
 and live acceptance evidence.
+
+#### Compare transport redesign options with the protected path
+
+The current deployment terminates consumer WSS at the relay and
+independently authenticates the device data socket with mTLS. A
+request and its echo traverse both legs. The measured relay and exit
+perform three record opens and three record seals across that
+exchange. The relay also enforces the active grant, service identity,
+ownership epoch and per-direction rotation fences. A forwarding path
+that passes through the protected payload would change the gateway
+trust boundary described in the [architecture](architecture.md).
+It would need its own protocol and key-distribution design.
+
+The release already selects the macOS arm64 AWS-LC assembly path.
+The exact linked bulk loops account for an estimated 257,040
+instructions per 16 KiB echo under the observed record shape. The
+checked budget is 153,091 for all relay and exit work. Removing a
+copy or batching an actor command leaves those record operations in
+place. The segmented WebSocket comparison cut large-workload
+instructions by 0.47% and increased p99 by 5.8%, with flat stack.
+The budget comparison applies to the linked implementation and
+record shape.
+
+The provider review found no measured candidate for switching. The
+published M2 raw AES-256-GCM results for Graviola 0.4.4 and
+aws-lc-rs 1.18.2 favor AWS-LC at 2, 8 and 16 KiB. A raw primitive
+benchmark does not establish authenticated relay performance.
+Rustls SymCrypt lists Windows and Linux support and leaves QUIC
+unsupported. The Verified Garbage provider targets a rustls
+development release, while the product pins rustls 0.23.49 and
+also uses AWS-LC directly for identity operations.
+[Graviola M2 results](https://jbp.io/graviola/)
+[Rustls SymCrypt support](https://github.com/microsoft/rustls-symcrypt)
+[Verified Garbage provider dependencies](https://docs.rs/rustls-verified-garbage/latest/rustls_verified_garbage/)
+
+The relay actor accepts one command per select turn, while the exit
+writer already drains queued frames up to a TLS-record-sized target.
+A bounded actor batch of already-ready commands could reduce
+scheduler work. It would still need to account for each permit,
+sequence assignment and completion at the existing fairness and
+rotation boundary. Any such improvement would be evaluated
+independently against the checked CPU, switch, heap and stack limits.
