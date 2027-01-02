@@ -1740,3 +1740,44 @@ no measured wake so the per-operation mean includes those calls.
 Apply with `git apply --unidiff-zero` at `c2f1f4ad4`. The existing
 diagnostic flag selects the measurement. This patch has not yet run.
 It keeps permit release, body credit and the frozen holdout unchanged.
+
+### Qualify an earlier bulk slot return at native stream retirement
+
+At the locked h2 0.4.21 revision, the stream state can become closed
+when local END_STREAM is queued. The native stream count is decremented
+later, after the send queue is empty, no buffered send data remain and
+no reset is scheduled. A driver-side experiment needs this retirement
+boundary and a clean END_STREAM in both directions. The receive
+half's END_STREAM indication and a successful call to finish sending
+are insufficient on their own. The [peer stream state](../crates/tunnel-transport/src/peer/streams.rs)
+currently retains the class permit until both application halves are
+dropped.
+
+A prototype can use the clean retirement event to transfer an exchange
+from active-stream accounting to the existing bounded queued-work
+budget while the application still drains it. The queued-work charge
+has to be acquired before returning the class, connection and
+peer/global stream reservations. If no queued place is available, the
+exchange keeps the current reservations. The transition must happen
+once, and dropping either half or cancelling the call must return
+all charges through the existing ownership path. An early transport
+retirement report carries neither a successful application result nor
+permission to retry a dispatched call.
+
+This experiment also needs to retain inbound flow credit until DATA
+is consumed, and to maintain the body charges on every returned chunk.
+In particular, an application waiting at a completed stream must not
+create an unbounded population of retained responses outside the
+active-stream limit. Use an explicit queued-work charge for that
+lifetime. A transport notification should only publish the retirement
+signal. Acquiring and releasing application reservations under h2's
+stream lock would add contention to the frame driver.
+
+The terminal wake diagnostic is the first screen for this design.
+The measured wait can help select an implementation, but a paired
+holdout still needs the original seven bulk places, one RPC place,
+body verification and the original 95% floor. A pure queue handoff
+that only fills uncovered slot time reaches a median estimate of
+94.45% for uploads and 94.28% for downloads with the observed service
+times. A clean-retirement path would have to shorten those service
+times as well.
