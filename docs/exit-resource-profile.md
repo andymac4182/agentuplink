@@ -7773,7 +7773,8 @@ Switches fell in all eight matched pairs. Open heap fell in seven
 pairs, with median reductions of 31,952 and 41,936 bytes. Combined
 ready heap measured 1,355,280 bytes in both arms at each workload
 size. Small-message instructions rose in three of four pairs.
-Small-message median p99 rose 1.6%. Production acceptance remains open.
+Small-message median p99 rose 1.6%. The Redis scratch change was retained after
+the exact source port passed workspace and live acceptance.
 
 Rebuild the pinned source pair with the lockfile, selecting both
 `tunnel-relay` and `tunnel-exit-node` release packages. Keep the exact
@@ -7788,10 +7789,14 @@ as the other resource screens.
 The source port onto `d17bd9d44` passed formatting, all 217 locked
 Redis library tests and strict locked workspace all-target Clippy at
 `31c356c90a01b4ffaa1d2c5c661ef488b85291ce`. The full locked workspace
-suite passed 7,319 tests across 307 suite summaries. The 480 ignored
-cases include the live acceptance gates. Live acceptance is pending.
+suite passed 7,319 tests across 307 suite summaries. The live suite also
+passed M1, AOF restart, accelerated M2 and default M2. Default M2 ran
+three 300-second rotations and verified 110,652 records. All 92 registered
+M7 gates passed. Publication used a tree matching the qualified source
+outside docs.
 [Static checks](evidence/mesh/redis-busy-scratch/integration-static.txt)
 [Workspace test receipt](evidence/mesh/redis-busy-scratch/integration-workspace.txt)
+[Live acceptance receipt](evidence/mesh/redis-busy-scratch/integration-live.txt)
 
 The same pinned binaries also completed a matched repeated-admission
 comparison on the physical Mac. Each arm opened 64 authenticated streams

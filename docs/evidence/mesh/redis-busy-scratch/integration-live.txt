@@ -1,0 +1,11 @@
+source 31c356c90a01b4ffaa1d2c5c661ef488b85291ce
+arm64 macOS 27.0, Rust 1.100.1, MBX, one Cargo job, nice +15
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
+Disposable loopback Redis and matching Docker inventory before and after.
+scripts/m1-harness-verify.sh: passed
+scripts/m1-redis-restart-verify.sh: passed, AOF restart
+scripts/m2-harness-verify.sh accelerated: passed, including all seven injected faults
+scripts/m2-harness-verify.sh default: passed, three 300-second rotations, 110,652 verified records
+scripts/m7-harness-verify.sh: passed, all 92 registered gates
+Acceptance wrapper exit 0 at 2027-01-02T07:39:09Z.
+The integration source and the staged production tree matched outside docs.
