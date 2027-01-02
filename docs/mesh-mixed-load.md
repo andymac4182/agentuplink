@@ -1454,3 +1454,20 @@ The first batch’s isolated download throughput rose 2.19% by paired
 median. The second batch’s isolated download throughput fell 0.10%
 and isolated upload fell 4.38%. The prototype remains experimental.
 [Binary pins, overlap observations and paired results](evidence/mesh-mixed/h2-wave4-goaway-driver-diagnostic.json)
+
+#### Repeat without competing build processes
+
+The pinned binaries ran another 32 matched windows. All 64 process
+checks immediately before and after each window found no competing
+Cargo, compiler or Xcode process. The repeat verified 2,404,741
+in-window operations and 256 during drain. The largest verified cohort
+was 79,492, below the recorder cap.
+
+| Workload | Control median isolated/shared | Driver median isolated/shared | Pairs at 95%, control to driver | Paired isolated rate change | Paired shared rate change |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Upload | 92.84% | 92.45% | 0 to 1 of 4 | −1.27% | −1.25% |
+| Download | 92.99% | 93.33% | 0 to 0 of 4 | +1.74% | +0.62% |
+
+The driver prototype cleared one of the eight frozen throughput
+floors. The full 14-profile holdout remains open.
+[Quiet repeat](evidence/mesh-mixed/h2-wave4-goaway-driver.json)
