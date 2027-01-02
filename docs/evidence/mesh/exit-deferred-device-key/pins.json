@@ -1,0 +1,27 @@
+{
+  "control_revision": "e3ebfcbdeef5749f9d861c2e11fdbb42c946e919",
+  "candidate_revision": "cfc913727d0d4794db175c71c1319fbcca9a61f7",
+  "control_exit_sha256": "7f571cf02cf9817cd9110767560d4f796282d00f10aec87f0d5361ee6933d400",
+  "candidate_exit_sha256": "8cd0b7ce4443ce944328fb9d158eddfd83cefbd96110b6f41beced4abe463f10",
+  "bridge_sha256": "2596dfa56497b1db8b44f44803caf0f3fcf44eb6085f574f2f70468389a41989",
+  "build_exit": 0,
+  "run_started_utc": "2027-01-02T10:12:19Z",
+  "run_finished_utc": "2027-01-02T10:12:21Z",
+  "os_version": "27.0",
+  "arch": "arm64",
+  "page_bytes": 16384,
+  "startup_frameworks": {
+    "control": [
+      "CoreFoundation",
+      "Foundation",
+      "Security",
+      "CryptoKit"
+    ],
+    "candidate": []
+  },
+  "device_key_tests": {
+    "passed": 7,
+    "failed": 0,
+    "ignored": 1
+  }
+}

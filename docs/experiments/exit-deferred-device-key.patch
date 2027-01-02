@@ -1,0 +1,165 @@
+diff --git a/crates/tunnel-device-key/build.rs b/crates/tunnel-device-key/build.rs
+index 4b4f2d29b..89daecbe9 100644
+--- a/crates/tunnel-device-key/build.rs
++++ b/crates/tunnel-device-key/build.rs
+@@ -7,0 +8,2 @@ fn main() {
++    println!("cargo:rerun-if-changed=macos_deferred_probe.c");
++    println!("cargo:rerun-if-env-changed=TUNNEL_DEVICE_KEY_DEFERRED_EXPERIMENT");
+@@ -29,0 +32,57 @@ fn main() {
++    if let Some(input) = env::var_os("TUNNEL_DEVICE_KEY_DEFERRED_EXPERIMENT") {
++        let bridge = PathBuf::from(input);
++        assert!(
++            bridge.is_absolute(),
++            "the probe requires an absolute bridge path"
++        );
++        let bridge = bridge
++            .canonicalize()
++            .expect("resolve the disposable Swift bridge");
++        assert!(bridge.is_file(), "the probe bridge must be a file");
++        let bridge_path = bridge.to_str().expect("the probe path must be UTF-8");
++        assert!(
++            bridge_path
++                .bytes()
++                .all(|byte| byte.is_ascii_alphanumeric() || b"/._-".contains(&byte)),
++            "unsupported character in the disposable bridge path"
++        );
++        println!("cargo:rerun-if-changed={}", bridge.display());
++        fs::write(
++            out_dir.join("deferred_probe_path.h"),
++            format!("#define UPLINK_PINNED_SWIFT_BRIDGE \"{bridge_path}\"\n"),
++        )
++        .expect("write the fixed path for the deferred-load probe");
++        let clang = xcrun_output(&xcrun, &["--sdk", "macosx", "--find", "clang"]);
++        let ar = xcrun_output(&xcrun, &["--sdk", "macosx", "--find", "ar"]);
++        let object = out_dir.join("macos_deferred_probe.o");
++        let archive = out_dir.join("libtunnel_device_key_deferred_probe.a");
++        run_probe_command(
++            Command::new(clang)
++                .args([
++                    "-isysroot",
++                    &sdk,
++                    "-target",
++                    &swift_target,
++                    "-std=c11",
++                    "-O2",
++                    "-Wall",
++                    "-Wextra",
++                    "-Werror",
++                    "-I",
++                ])
++                .arg(&out_dir)
++                .arg("-c")
++                .arg(manifest_dir.join("macos_deferred_probe.c"))
++                .arg("-o")
++                .arg(&object),
++            "compile the deferred bridge probe shim",
++        );
++        run_probe_command(
++            Command::new(ar).arg("rcs").arg(&archive).arg(&object),
++            "archive the deferred bridge probe shim",
++        );
++        println!("cargo:rustc-link-search=native={}", out_dir.display());
++        println!("cargo:rustc-link-lib=static=tunnel_device_key_deferred_probe");
++        return;
++    }
++
+@@ -86,0 +146,12 @@ fn main() {
++fn run_probe_command(command: &mut Command, operation: &str) {
++    let output = command
++        .output()
++        .unwrap_or_else(|error| panic!("{operation}: {error}"));
++    assert!(
++        output.status.success(),
++        "{operation} ({}): {}",
++        output.status,
++        String::from_utf8_lossy(&output.stderr)
++    );
++}
++
+diff --git a/crates/tunnel-device-key/macos_deferred_probe.c b/crates/tunnel-device-key/macos_deferred_probe.c
+new file mode 100644
+index 000000000..0df8d7e6b
+--- /dev/null
++++ b/crates/tunnel-device-key/macos_deferred_probe.c
+@@ -0,0 +1,81 @@
++/* Disposable stack experiment. The build supplies the canonical absolute
++ * path of the existing Swift bridge in a private fixture directory. */
++#include <dlfcn.h>
++#include <pthread.h>
++#include <stdint.h>
++#include <stdlib.h>
++
++#include "deferred_probe_path.h"
++
++typedef int32_t (*CreateKey)(uint8_t *, uint64_t, uint64_t *, uint8_t *,
++                             uint64_t, uint64_t *);
++typedef int32_t (*OpenKey)(const uint8_t *, uint64_t, uint8_t *, uint64_t,
++                           uint64_t *);
++typedef int32_t (*SignMessage)(const uint8_t *, uint64_t, const uint8_t *,
++                               uint64_t, uint8_t *, uint64_t, uint64_t *);
++
++static pthread_once_t once = PTHREAD_ONCE_INIT;
++static CreateKey create_key;
++static OpenKey open_key;
++static SignMessage sign_message;
++enum { unavailable = 1 };
++
++static void *load_bridge(void *unused) {
++    (void)unused;
++    void *bridge = dlopen(UPLINK_PINNED_SWIFT_BRIDGE, RTLD_NOW | RTLD_LOCAL);
++    if (bridge == NULL) {
++        return NULL;
++    }
++    CreateKey create = (CreateKey)dlsym(bridge, "tunnel_device_key_swift_create");
++    OpenKey open = (OpenKey)dlsym(bridge, "tunnel_device_key_swift_public_key");
++    SignMessage sign = (SignMessage)dlsym(bridge, "tunnel_device_key_swift_sign");
++    if (create == NULL || open == NULL || sign == NULL) {
++        dlclose(bridge);
++        return NULL;
++    }
++    /* A loaded bridge is kept for the lifetime of the process. */
++    create_key = create;
++    open_key = open;
++    sign_message = sign;
++    return NULL;
++}
++
++static void load_once(void) {
++    pthread_t thread;
++    if (pthread_create(&thread, NULL, load_bridge, NULL) == 0) {
++        if (pthread_join(thread, NULL) != 0) {
++            abort();
++        }
++    }
++}
++
++int32_t tunnel_device_key_swift_create(
++    uint8_t *reference, uint64_t reference_capacity, uint64_t *reference_length,
++    uint8_t *public_key, uint64_t public_capacity, uint64_t *public_length) {
++    if (pthread_once(&once, load_once) != 0 || create_key == NULL) {
++        return unavailable;
++    }
++    return create_key(reference, reference_capacity, reference_length,
++                      public_key, public_capacity, public_length);
++}
++
++int32_t tunnel_device_key_swift_public_key(
++    const uint8_t *reference, uint64_t reference_length, uint8_t *public_key,
++    uint64_t public_capacity, uint64_t *public_length) {
++    if (pthread_once(&once, load_once) != 0 || open_key == NULL) {
++        return unavailable;
++    }
++    return open_key(reference, reference_length, public_key, public_capacity,
++                    public_length);
++}
++
++int32_t tunnel_device_key_swift_sign(
++    const uint8_t *reference, uint64_t reference_length, const uint8_t *message,
++    uint64_t message_length, uint8_t *signature, uint64_t signature_capacity,
++    uint64_t *signature_length) {
++    if (pthread_once(&once, load_once) != 0 || sign_message == NULL) {
++        return unavailable;
++    }
++    return sign_message(reference, reference_length, message, message_length,
++                        signature, signature_capacity, signature_length);
++}

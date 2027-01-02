@@ -8464,3 +8464,46 @@ lifecycle verification.
 
 [Barrier samples](evidence/mesh/framework-startup-stack/deferred-key-bridge/barriers/barriers.jsonl)
 [Host and binary pins](evidence/mesh/framework-startup-stack/deferred-key-bridge/barriers/host.txt)
+
+#### Test deferred loading in the real exit executable
+
+Build the [disposable exit patch](experiments/exit-deferred-device-key.patch)
+on the exact published control revision `e3ebfcbde` with
+`git apply --unidiff-zero`. The patch adds an
+opt-in build setting, `TUNNEL_DEVICE_KEY_DEFERRED_EXPERIMENT`, for the
+absolute path of the unchanged Swift bridge prepared above. The C shim
+resolves the same three ABI entry points on a joined loader worker
+before forwarding calls. A failed load or symbol lookup reports
+`Unavailable`. The bridge file and its ad hoc signature were checked
+on the host, and the file stayed in a private fixture directory. The
+shim relies on that fixture boundary for artifact identity.
+
+The package's strict focused Clippy and seven socketless device-key
+tests passed. The physical hardware-key test remained ignored. The
+paired command samples used the same prebuilt control exit on the
+same Apple silicon host, with three alternating repetitions per
+command. The probes verified successful version output and the
+expected `CONFIG_ERROR` from both commands reading intentionally
+invalid configuration. No sockets or keys were exercised. The first attempt stopped when the
+region reader could not identify a unique main-stack mapping at the
+first candidate version sample. The full paired sequence was repeated
+with the original pins and all 18 samples validated.
+
+| Command | Control main pages | Candidate main pages | Control total pages | Candidate total pages |
+|---|---:|---:|---:|---:|
+| `--version` | 4 | 2 | 4 | 2 |
+| `config check` | 4 | 2 | 4 | 2 |
+| `connect` | 4 | 2 | 6 | 4 |
+
+The exit's main stack touched 32 KiB less in every measured phase.
+The connect command retained the same additional runtime stack. A
+separate version trace loaded all four selected system frameworks
+in the control and none in the candidate.
+
+The score still requires the original matched authenticated
+measurements. A production design would require signed artifact
+identity at load time, release and installation integration, and
+hardware-key lifecycle coverage.
+
+[Matched stack samples](evidence/mesh/exit-deferred-device-key/cli.jsonl)
+[Build, binary and loader evidence](evidence/mesh/exit-deferred-device-key/pins.json)
