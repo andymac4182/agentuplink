@@ -1,0 +1,10 @@
+source 61ab1222b4995f386635f7b4a91871898b85c3da
+test executable SHA-256 8bc304a08ed373cb8a8a8fb6bae59a584f41dcafdf2efdfa7749556d36b8ae92
+arm64 macOS 27.0, Rust 1.100.1, MBX, one Cargo job, nice +15
+cargo fmt --all -- --check: passed
+cargo clippy -p tunnel-relay-engine --all-targets --locked -- -D warnings: passed
+cargo test -p tunnel-relay-engine --lib --locked --no-run: passed
+Pinned test binary, http::masque::batch_tests: 8 passed
+Pinned test binary, segmented_websocket_writes_arrive_as_ordered_binary_messages: 1 passed
+Pinned test binary, actor::echo::tests actor::data_budget_boundary_tests actor::late_frame_tests consumer_framing: 153 passed
+Tests exited by 2027-01-02T06:32:56Z.

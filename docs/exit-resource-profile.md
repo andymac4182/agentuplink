@@ -7900,4 +7900,16 @@ Axum's WebSocket feature enabled. `cargo check --locked --offline -p axum`
 passed on the isolated branch `2d79f7170` through MBX at 06:18:06 UTC.
 Run the staged `segmented_websocket_writes_arrive_as_ordered_binary_messages`
 test through `cargo test -p tunnel-relay-engine --lib --locked`.
-Relay DATA dispatch and the authenticated paired comparison are pending.
+Apply the [relay queue patch](experiments/relay-echo-segmented-queue.patch)
+after the bindings patch. It shares each validated local echo frame with
+replay, uses the same writer charge and batch ordering, and lets other
+carriers encode the canonical contiguous bytes when needed. The shared
+frame and lazy contiguous fallback add metadata to the boxed queue
+item. The paired comparison will measure that cost alongside the removed
+encode copy.
+
+Formatting, strict relay-engine all-target Clippy and unit test compilation
+passed. The pinned test binary passed eight queue batch tests, one real
+WebSocket binary message and Close test and 153 actor and framing tests.
+The release comparison and full relay acceptance remain pending.
+[Relay-focused receipt](evidence/mesh/websocket-binary-parts/relay-focused.txt)

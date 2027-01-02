@@ -1,0 +1,506 @@
+diff --git a/crates/tunnel-relay-engine/src/actor/echo.rs b/crates/tunnel-relay-engine/src/actor/echo.rs
+index c393d82fd..c632c7124 100644
+--- a/crates/tunnel-relay-engine/src/actor/echo.rs
++++ b/crates/tunnel-relay-engine/src/actor/echo.rs
+@@ -145,17 +145,35 @@ pub(super) fn publish(
+         budget.pressure().record_data_refusal();
+         return Err(refused("RESOURCE_EXHAUSTED"));
+     }
+-    let record = match body {
+-        StreamWriteBody::Echo(record) => record.into_framed(),
++    let queued = match body {
++        StreamWriteBody::Echo(record) => encode_and_retain_shared(
++            &mut stream.sequence,
++            epoch,
++            generation,
++            stream_id,
++            record.into_framed(),
++        )
++        .map(|(first, second)| {
++            (
++                QueuedBytes::new_shared_frame(first, budget.clone()),
++                second.map(|frame| QueuedBytes::new_shared_frame(frame, budget.clone())),
++            )
++        }),
+         StreamWriteBody::Vector(body) => {
+             let mut record = Vec::with_capacity(record_len);
+             record.extend_from_slice(&(body.len() as u32).to_be_bytes());
+             record.extend_from_slice(&body);
+-            record
++            encode_and_retain(&mut stream.sequence, epoch, generation, stream_id, record).map(
++                |(first, second)| {
++                    (
++                        QueuedBytes::new(first, budget.clone()),
++                        second.map(|bytes| QueuedBytes::new(bytes, budget.clone())),
++                    )
++                },
++            )
+         }
+     };
+-    let encoded = encode_and_retain(&mut stream.sequence, epoch, generation, stream_id, record);
+-    let (first, second) = match encoded {
++    let (first, second) = match queued {
+         Ok(pair) => pair,
+         Err(error) => {
+             budget.release(charge);
+@@ -165,26 +183,72 @@ pub(super) fn publish(
+     stream.budget_bytes += record_len;
+     let pressure = budget.pressure();
+     for (permit, bytes) in permits.zip(std::iter::once(first).chain(second)) {
+-        let len = bytes.len();
+-        permit.send(DataOutbound::Binary(QueuedBytes::new(
+-            bytes,
+-            budget.clone(),
+-        )));
++        let len = bytes.encoded_len();
++        permit.send(DataOutbound::Binary(bytes));
+         pressure.record_data_enqueue(len);
+     }
+     pressure.latch_data_depth(data_occupancy(writer).in_use);
+     Ok(())
+ }
+
+-/// Transfer the record into replay. Only a maximum-sized record needs a
+-/// second allocation, for at most four trailing bytes.
++/// Transfer a consumer-owned framed record into shared replay and the local
++/// writer queue. Header validation runs before sequence projection to preserve
++/// the established frame-error priority without allocating an encoded copy.
++fn encode_and_retain_shared(
++    state: &mut StreamState,
++    epoch: u64,
++    generation: u64,
++    stream_id: u64,
++    payload: Vec<u8>,
++) -> Result<(Arc<Frame>, Option<Arc<Frame>>), EchoOutcome> {
++    let direction = Direction::RelayToConnector;
++    let (first, second) = data_frames(state, epoch, generation, stream_id, payload)?;
++    let validate = |frame: &Frame| frame.validate().map_err(|_| refused("FRAME_LIMIT"));
++    validate(&first)?;
++    if let Some(second) = &second {
++        validate(second)?;
++    }
++    let first = Arc::new(first);
++    let second = second.map(Arc::new);
++    state
++        .send_shared_data_batch(
++            direction,
++            Arc::clone(&first),
++            second.as_ref().map(Arc::clone),
++        )
++        .map_err(send_error)?;
++    Ok((first, second))
++}
++
++/// Transfer a record into replay and the local writer as contiguous bytes.
++/// Only a maximum-sized record needs a second payload allocation, for at most
++/// four trailing bytes.
+ fn encode_and_retain(
+     state: &mut StreamState,
+     epoch: u64,
+     generation: u64,
+     stream_id: u64,
+-    mut payload: Vec<u8>,
++    payload: Vec<u8>,
+ ) -> Result<(Vec<u8>, Option<Vec<u8>>), EchoOutcome> {
++    let direction = Direction::RelayToConnector;
++    let (first, second) = data_frames(state, epoch, generation, stream_id, payload)?;
++    let encode = |frame: &Frame| frame.encode().map_err(|_| refused("FRAME_LIMIT"));
++    let encoded = (encode(&first)?, second.as_ref().map(encode).transpose()?);
++    state
++        .send_data_batch(direction, first, second)
++        .map_err(send_error)?;
++    Ok(encoded)
++}
++
++/// Split the consumer record only when its four-byte prefix makes it exceed
++/// one tunnel frame. Both encoders reserve and commit the same sequence range.
++fn data_frames(
++    state: &StreamState,
++    epoch: u64,
++    generation: u64,
++    stream_id: u64,
++    mut payload: Vec<u8>,
++) -> Result<(Frame, Option<Frame>), EchoOutcome> {
+     let direction = Direction::RelayToConnector;
+     let last = state.direction(direction).last_emitted();
+     let ack = state
+@@ -201,18 +265,16 @@ fn encode_and_retain(
+     };
+     let first = make(1, payload)?;
+     let second = tail.map(|bytes| make(2, bytes)).transpose()?;
+-    let encode = |frame: &Frame| frame.encode().map_err(|_| refused("FRAME_LIMIT"));
+-    let encoded = (encode(&first)?, second.as_ref().map(encode).transpose()?);
++    Ok((first, second))
++}
++
++fn send_error(error: SequenceError) -> EchoOutcome {
+     // Only capacity exhaustion can justify a retryable WebSocket close.
+-    // A counter or sequence mismatch must keep its non-overload outcome.
+-    state
+-        .send_data_batch(direction, first, second)
+-        .map_err(|error| match error {
+-            SequenceError::ReplayBufferFull { .. } => refused("RESOURCE_EXHAUSTED"),
+-            SequenceError::CounterExhausted { .. } => refused("STREAM_LIMIT"),
+-            _ => refused("FRAME_LIMIT"),
+-        })?;
+-    Ok(encoded)
++    match error {
++        SequenceError::ReplayBufferFull { .. } => refused("RESOURCE_EXHAUSTED"),
++        SequenceError::CounterExhausted { .. } => refused("STREAM_LIMIT"),
++        _ => refused("FRAME_LIMIT"),
++    }
+ }
+
+ #[cfg(test)]
+diff --git a/crates/tunnel-relay-engine/src/actor/session.rs b/crates/tunnel-relay-engine/src/actor/session.rs
+index 99937a2fc..5e4bc4be3 100644
+--- a/crates/tunnel-relay-engine/src/actor/session.rs
++++ b/crates/tunnel-relay-engine/src/actor/session.rs
+@@ -259,7 +259,10 @@ impl QueueCharge {
+
+     /// Transfer an already reserved writer charge to this batch. Borrowed
+     /// replay uses a separate counter and must be flushed on its own.
+-    pub(crate) fn take_for_batch(&mut self, next: QueuedBytes) -> Result<Vec<u8>, QueuedBytes> {
++    pub(crate) fn take_payload_for_batch(
++        &mut self,
++        next: QueuedBytes,
++    ) -> Result<QueuedPayload, QueuedBytes> {
+         let charge = &next.0.charge;
+         if self.kind != ChargeKind::Writer
+             || charge.kind != ChargeKind::Writer
+@@ -269,10 +272,16 @@ impl QueueCharge {
+         {
+             return Err(next);
+         }
+-        let (bytes, mut charge) = next.into_parts();
++        let (payload, mut charge) = next.into_batch_parts();
+         self.bytes += charge.bytes;
+         charge.released = true;
+-        Ok(bytes)
++        Ok(payload)
++    }
++
++    #[cfg(test)]
++    pub(crate) fn take_for_batch(&mut self, next: QueuedBytes) -> Result<Vec<u8>, QueuedBytes> {
++        self.take_payload_for_batch(next)
++            .map(QueuedPayload::into_vec)
+     }
+
+     pub(crate) fn release(&mut self) {
+@@ -334,8 +343,54 @@ impl QueuedText {
+     }
+ }
+
++/// Wire storage for a queued DATA frame. The common echo path shares the
++/// validated frame with replay and lets the WebSocket writer emit its header
++/// and payload as separate borrowed parts. Other writers can materialize the
++/// same canonical contiguous encoding when their carrier requires it.
++#[derive(Debug)]
++pub(crate) enum QueuedPayload {
++    Contiguous(Vec<u8>),
++    SharedFrame {
++        frame: Arc<Frame>,
++        encoded: std::sync::OnceLock<Vec<u8>>,
++    },
++}
++
++impl QueuedPayload {
++    pub(crate) fn encoded_len(&self) -> usize {
++        match self {
++            Self::Contiguous(bytes) => bytes.len(),
++            Self::SharedFrame { frame, .. } => frame.encoded_len(),
++        }
++    }
++
++    pub(crate) fn as_slice(&self) -> &[u8] {
++        match self {
++            Self::Contiguous(bytes) => bytes,
++            Self::SharedFrame { frame, encoded } => encoded
++                .get_or_init(|| {
++                    frame
++                        .encode()
++                        .expect("shared queued DATA frame was validated before publication")
++                })
++                .as_slice(),
++        }
++    }
++
++    pub(crate) fn into_vec(self) -> Vec<u8> {
++        match self {
++            Self::Contiguous(bytes) => bytes,
++            Self::SharedFrame { frame, encoded } => encoded.into_inner().unwrap_or_else(|| {
++                frame
++                    .encode()
++                    .expect("shared queued DATA frame was validated before publication")
++            }),
++        }
++    }
++}
++
+ #[derive(Debug)]
+-pub(crate) struct QueuedBytes(pub(super) Box<Charged<Vec<u8>>>);
++pub(crate) struct QueuedBytes(pub(super) Box<Charged<QueuedPayload>>);
+
+ impl QueuedBytes {
+     /// A queued frame that is charged to `budget`, as `queue_data` does it.
+@@ -348,13 +403,34 @@ impl QueuedBytes {
+     pub(super) fn new(bytes: Vec<u8>, budget: QueueBudget) -> Self {
+         let length = bytes.len();
+         Self(Box::new(Charged {
+-            content: bytes,
++            content: QueuedPayload::Contiguous(bytes),
+             charge: QueueCharge::for_writer(budget, length),
+         }))
+     }
+
++    pub(super) fn new_shared_frame(frame: Arc<Frame>, budget: QueueBudget) -> Self {
++        let length = frame.encoded_len();
++        Self(Box::new(Charged {
++            content: QueuedPayload::SharedFrame {
++                frame,
++                encoded: std::sync::OnceLock::new(),
++            },
++            charge: QueueCharge::for_writer(budget, length),
++        }))
++    }
++
++    #[cfg(test)]
++    pub(crate) fn for_test_shared_frame(frame: Arc<Frame>, budget: &QueueBudget) -> Self {
++        assert!(budget.reserve_data(frame.encoded_len()));
++        Self::new_shared_frame(frame, budget.clone())
++    }
++
++    pub(crate) fn encoded_len(&self) -> usize {
++        self.0.content.encoded_len()
++    }
++
+     pub(crate) fn as_slice(&self) -> &[u8] {
+-        &self.0.content
++        self.0.content.as_slice()
+     }
+
+     pub(crate) fn release(&mut self) {
+@@ -362,6 +438,11 @@ impl QueuedBytes {
+     }
+
+     pub(crate) fn into_parts(self) -> (Vec<u8>, QueueCharge) {
++        let (payload, charge) = self.into_batch_parts();
++        (payload.into_vec(), charge)
++    }
++
++    pub(crate) fn into_batch_parts(self) -> (QueuedPayload, QueueCharge) {
+         let Charged { content, charge } = *self.0;
+         (content, charge)
+     }
+diff --git a/crates/tunnel-relay-engine/src/actor/teardown.rs b/crates/tunnel-relay-engine/src/actor/teardown.rs
+index 64a352e73..a400813a2 100644
+--- a/crates/tunnel-relay-engine/src/actor/teardown.rs
++++ b/crates/tunnel-relay-engine/src/actor/teardown.rs
+@@ -2326,7 +2326,7 @@ pub(super) fn enqueue_charged_data(
+     budget: &QueueBudget,
+     queued: QueuedBytes,
+ ) -> Result<(), QueueRefusal> {
+-    let length = queued.as_slice().len();
++    let length = queued.encoded_len();
+     if let Err(error) = sender.try_send(DataOutbound::Binary(queued)) {
+         budget.pressure().record_data_refusal();
+         return Err(match error {
+diff --git a/crates/tunnel-relay-engine/src/http/masque.rs b/crates/tunnel-relay-engine/src/http/masque.rs
+index b35d9beaf..e7f548c3f 100644
+--- a/crates/tunnel-relay-engine/src/http/masque.rs
++++ b/crates/tunnel-relay-engine/src/http/masque.rs
+@@ -22,7 +22,7 @@ use tunnel_masque::WindowProfile;
+ mod batch_tests;
+ mod duplex;
+
+-use crate::actor::{DataOutbound, QueuedBytes};
++use crate::actor::{DataOutbound, QueuedBytes, QueuedPayload};
+
+ use super::{
+     DeviceAuthentication, DeviceSocketAdmission, HttpState, MAX_CONTROL_BYTES, RelayHandle,
+@@ -148,36 +148,63 @@ async fn handoff_local_data(
+     let _ = handle.inbound_data_owned(Arc::clone(carrier), bytes).await;
+ }
+
++trait BinaryPartsSink: Sink<Message> + Unpin + Send {
++    fn feed_binary_parts<'a>(
++        &'a mut self,
++        header: &'a [u8],
++        body: &'a [u8],
++    ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'a;
++}
++
++impl BinaryPartsSink for WebSocket {
++    fn feed_binary_parts<'a>(
++        &'a mut self,
++        header: &'a [u8],
++        body: &'a [u8],
++    ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'a {
++        WebSocket::feed_binary_parts(self, header, body)
++    }
++}
++
++async fn feed_payload<S: BinaryPartsSink>(
++    socket: &mut S,
++    payload: QueuedPayload,
++) -> Result<(), S::Error> {
++    match payload {
++        QueuedPayload::Contiguous(bytes) => socket.feed(Message::Binary(bytes.into())).await,
++        QueuedPayload::SharedFrame { frame, .. } => {
++            let header = frame
++                .encode_header_with_payload(frame.epoch, frame.generation, &frame.payload)
++                .expect("shared queued DATA frame was validated before publication");
++            socket.feed_binary_parts(&header, &frame.payload).await
++        }
++    }
++}
++
+ /// See [`DeviceSocket::send_queued`].
+-async fn write_batch<S: Sink<Message> + Unpin>(
++async fn write_batch<S: BinaryPartsSink>(
+     socket: &mut S,
+     first: QueuedBytes,
+     queue: &mut mpsc::Receiver<DataOutbound>,
+     ended: &CancellationToken,
+ ) -> Result<Option<DataOutbound>, TaskClosureCause> {
+     let failed = |_| TaskClosureCause::WriteFailed;
+-    let (bytes, mut batch) = first.into_parts();
+-    let mut size = bytes.len();
++    let (payload, mut batch) = first.into_batch_parts();
++    let mut size = payload.encoded_len();
+     let mut after = None;
+-    socket
+-        .feed(Message::Binary(bytes.into()))
+-        .await
+-        .map_err(failed)?;
++    feed_payload(socket, payload).await.map_err(failed)?;
+     while size < WRITE_BATCH_BYTES && !ended.is_cancelled() {
+         match queue.try_recv() {
+             Ok(DataOutbound::Binary(next)) => {
+-                let bytes = match batch.take_for_batch(next) {
+-                    Ok(bytes) => bytes,
++                let payload = match batch.take_payload_for_batch(next) {
++                    Ok(payload) => payload,
+                     Err(next) => {
+                         after = Some(DataOutbound::Binary(next));
+                         break;
+                     }
+                 };
+-                size += bytes.len();
+-                socket
+-                    .feed(Message::Binary(bytes.into()))
+-                    .await
+-                    .map_err(failed)?;
++                size += payload.encoded_len();
++                feed_payload(socket, payload).await.map_err(failed)?;
+             }
+             Ok(item) => {
+                 after = Some(item);
+diff --git a/crates/tunnel-relay-engine/src/http/masque/batch_tests.rs b/crates/tunnel-relay-engine/src/http/masque/batch_tests.rs
+index b77d898dd..86c0ddafd 100644
+--- a/crates/tunnel-relay-engine/src/http/masque/batch_tests.rs
++++ b/crates/tunnel-relay-engine/src/http/masque/batch_tests.rs
+@@ -2,6 +2,7 @@
+ use std::{
+     convert::Infallible,
+     pin::Pin,
++    sync::Arc,
+     task::{Context, Poll},
+ };
+
+@@ -9,8 +10,9 @@ use axum::extract::ws::Message;
+ use futures_util::{FutureExt, Sink};
+ use tokio::sync::{mpsc, oneshot};
+ use tokio_util::sync::CancellationToken;
++use tunnel_protocol::Frame;
+
+-use super::{WRITE_BATCH_BYTES, write_batch};
++use super::{BinaryPartsSink, WRITE_BATCH_BYTES, write_batch};
+ use crate::actor::{DataOutbound, QueueBudget, QueuedBytes};
+
+ /// What the socket was asked to do. It ends the session when it is fed the
+@@ -18,11 +20,28 @@ use crate::actor::{DataOutbound, QueueBudget, QueuedBytes};
+ #[derive(Default)]
+ struct Socket {
+     fed: Vec<Vec<u8>>,
++    parts_fed: usize,
+     flushed: Vec<usize>,
+     blocked: bool,
+     ends_at: Option<(usize, CancellationToken)>,
+ }
+
++impl BinaryPartsSink for Socket {
++    async fn feed_binary_parts(&mut self, header: &[u8], body: &[u8]) -> Result<(), Infallible> {
++        let mut bytes = Vec::with_capacity(header.len() + body.len());
++        bytes.extend_from_slice(header);
++        bytes.extend_from_slice(body);
++        self.fed.push(bytes);
++        self.parts_fed += 1;
++        if let Some((at, ended)) = &self.ends_at
++            && self.fed.len() == *at
++        {
++            ended.cancel();
++        }
++        Ok(())
++    }
++}
++
+ impl Sink<Message> for Socket {
+     type Error = Infallible;
+
+@@ -83,6 +102,55 @@ impl Queue {
+             .try_send(DataOutbound::Binary(frame))
+             .expect("room in the queue");
+     }
++
++    fn shared_frame(&self, frame: Frame) -> QueuedBytes {
++        QueuedBytes::for_test_shared_frame(Arc::new(frame), &self.budget)
++    }
++}
++
++#[test]
++fn shared_frames_keep_canonical_wire_bytes_and_batch_with_owned_frames() {
++    let mut queue = Queue::new();
++    let first_frame = Frame::data(3, 4, 5, 6, 7, vec![8; WRITE_BATCH_BYTES / 2]);
++    let second_frame = Frame::data(3, 4, 5, 7, 7, vec![9; 23]);
++    let expected_first = first_frame.encode().expect("valid DATA frame");
++    let expected_second = second_frame.encode().expect("valid DATA frame");
++    let first = queue.shared_frame(first_frame);
++    queue
++        .tx
++        .try_send(DataOutbound::Binary(queue.shared_frame(second_frame)))
++        .expect("room in the queue");
++    queue.put(vec![10; 43]);
++    let mut socket = Socket::default();
++    let after = write_batch(&mut socket, first, &mut queue.rx, &CancellationToken::new())
++        .now_or_never()
++        .expect("nothing blocks")
++        .expect("written");
++    assert!(after.is_none());
++    assert_eq!(socket.fed, [expected_first, expected_second, vec![10; 43]]);
++    assert_eq!(socket.parts_fed, 2);
++    assert_eq!(socket.flushed, [3]);
++    assert_eq!(queue.budget.current(), 0);
++}
++
++#[test]
++fn cancellation_after_a_shared_frame_still_skips_the_batch_flush() {
++    let mut queue = Queue::new();
++    let ended = CancellationToken::new();
++    let mut socket = Socket {
++        ends_at: Some((1, ended.clone())),
++        ..Socket::default()
++    };
++    let first = queue.shared_frame(Frame::data(3, 4, 5, 6, 7, vec![8; 60]));
++    queue.put(vec![1; 60]);
++    queue.put(vec![2; 60]);
++    let mut write = Box::pin(write_batch(&mut socket, first, &mut queue.rx, &ended));
++    assert!(write.as_mut().now_or_never().is_none());
++    drop(write);
++    assert_eq!(socket.fed.len(), 1);
++    assert_eq!(socket.parts_fed, 1);
++    assert!(socket.flushed.is_empty());
++    assert_eq!(queue.budget.current(), 2 * 60);
+ }
+
+ #[test]
