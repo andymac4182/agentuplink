@@ -7396,4 +7396,52 @@ slice, the platform result for an empty slice list, multiple
 slices, byte accounting, and cancelled scalar and singleton
 writes. The initial test assumed the empty slice list would
 return zero on macOS. It now checks against the same native TCP
-socket call. The optimized authenticated comparison is pending.
+socket call.
+
+The [matched release](evidence/mesh/singleton-socket-write/paired.csv)
+compares `0e7cb2e70` and `9d5b9718c` with one worker per server and
+the same pinned MCP fixture. All 16 arms verified 393,216 exchanges
+with zero warm-up rechecks and removed their Redis namespaces.
+
+| Workload | Instructions/exchange | Switches/exchange | Open heap bytes | Touched stack KiB | Exchanges/s | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 × 16 KiB | 642,966 → 642,836 | 0.722 → 0.772 | 2,105,856 → 2,108,384 | 240 → 240 | 17,275 → 17,346 | 1.896 → 1.992 |
+| 64 × 1 KiB | 177,925 → 178,378 | 0.970 → 0.978 | 2,632,928 → 2,639,448 | 240 → 240 | 28,530 → 28,649 | 2.155 → 2.093 |
+
+Small-workload heap rose in all four pairs. Bulk switches rose in
+three of four pairs, with a median increase of about 7%. The patch
+remains experimental. Reproduce with the locked release binaries
+in the standard four-pair runner.
+
+[Metric summary](evidence/mesh/singleton-socket-write/comparison.txt)
+[Host record](evidence/mesh/singleton-socket-write/host.txt)
+[Executable SHA-256 hashes](evidence/mesh/singleton-socket-write/binaries.sha256)
+
+### Compare the relay binaries with settings controlled
+
+The [three-way bulk comparison](evidence/mesh/relay-binary-effects/samples.csv)
+used the same exit and fixture in all arms. It compared the ordinary
+`0e7cb2e70` relay with `b797a74d6` at defaults and with both the TLS
+helper and 512 idle and 32 busy event limits enabled. Six blocks
+used each order once, and all 18 arms verified 294,912 exchanges
+with zero warm-up rechecks and completed Redis namespace cleanup.
+
+| Relay configuration | Instructions/exchange | Switches/exchange | Exchanges/s | p99 ms |
+| --- | ---: | ---: | ---: | ---: |
+| Ordinary, default settings | 644,308 | 0.751 | 16,686 | 2.029 |
+| Experimental, default settings | 644,576 | 0.780 | 16,566 | 2.097 |
+| Experimental, both settings enabled | 643,687 | 0.737 | 17,185 | 1.921 |
+
+Changing only the binary increased median within-block switches by
+0.021 per exchange. Enabling both settings on that binary reduced
+them by 0.031, with five of six blocks lower. Combined versus ordinary
+switches were lower in three of six blocks. The prior switch increase
+with both settings enabled did not recur in this timing-only screen.
+The effects were small and the memory comparison remains separate.
+
+```sh
+mbx reserve --cpus 2 -- python3 -IB docs/experiments/relay-binary-effects.py   . PINNED_ORDINARY PINNED_EXPERIMENTAL EMPTY_OUTPUT_DIRECTORY
+```
+
+[Within-block summary](evidence/mesh/relay-binary-effects/comparison.txt)
+[Host and executable pin verification](evidence/mesh/relay-binary-effects/host.txt)

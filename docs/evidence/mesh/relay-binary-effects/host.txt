@@ -1,0 +1,21 @@
+Sat Jan  2 01:18:14 UTC 2027
+0e7cb2e70975f71c88b48ca94f265b15b4640971
+b797a74d6515296d99821a48b56f05c9a17fd27d
+e990eeb06eb321654c439944b56ac08c79c56835
+arm64
+27.0
+11:18  up 58 days, 20:10, 1 user, load averages: 2.75 7.30 9.47
+OpenSSL 3.6.4 25 Aug 2026 (Library: OpenSSL 3.6.4 25 Aug 2026)
+Redis server v=8.10.3 sha=00000000:1 malloc=libc bits=64 build=8322dd68b29d6d09
+MallocNanoZone=0
+/private/tmp/uplink-main-resource-next.kVTs0d3I/current-main-profile.j4NUFun9/binaries/tunnel-relay: OK
+/private/tmp/uplink-main-resource-next.kVTs0d3I/current-main-profile.j4NUFun9/binaries/tunnel-exit-node: OK
+/private/tmp/uplink-main-resource-next.kVTs0d3I/current-main-profile.j4NUFun9/binaries/tunnel-mcp-fixture: OK
+/private/tmp/uplink-main-resource-next.kVTs0d3I/current-main-profile.j4NUFun9/relay-only.lTHCJWRA/binaries/tunnel-relay: OK
+/private/tmp/uplink-main-resource-next.kVTs0d3I/current-main-profile.j4NUFun9/relay-only.lTHCJWRA/binaries/tunnel-exit-node: OK
+/private/tmp/uplink-main-resource-next.kVTs0d3I/current-main-profile.j4NUFun9/relay-only.lTHCJWRA/binaries/tunnel-mcp-fixture: OK
+b821c630597336d81cb3a0bfbc3e066d0666f317baba3f3b00ab3d9bbeb0f399  /private/tmp/uplink-main-resource-next.kVTs0d3I/current-main-profile.j4NUFun9/relay-only.lTHCJWRA/binary-effects.1hNjTpDT/binary-effects.py
+792beb9920a07e51e32e4d4e06974bcf8e61a6b0526c3839b406f8426189b5b6  /private/tmp/uplink-main-resource-next.kVTs0d3I/device-stack-probe.V4Q9o7MB/src/docs/experiments/relay-runtime-profiles.py
+{"instructions": 224004088, "mach_calls": 0, "switches": 1, "threads": 1, "unix_calls": 2}
+Sat Jan  2 01:19:23 UTC 2027
+11:19  up 58 days, 20:11, 1 user, load averages: 2.41 6.26 8.91

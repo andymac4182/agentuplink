@@ -1,0 +1,21 @@
+Verified 294,912 exchanges.
+                metric              ordinary          experimental experimental_combined
+    relay_instructions            412316.981            412315.960            412384.646
+     exit_instructions            232240.546            232237.597            231298.432
+        relay_switches                 0.299                 0.308                 0.304
+         exit_switches                 0.453                 0.473                 0.437
+          instructions            644307.506            644576.117            643686.902
+              switches                 0.751                 0.780                 0.737
+  exchanges_per_second             16686.114             16566.282             17184.804
+                p99_ms                 2.029                 2.097                 1.921
+
+Median within-block differences and count of lower arms.
+                metric         binary effect       settings effect
+    relay_instructions       445.619   2/6        -209.914   4/6
+     exit_instructions       554.060   3/6       -1253.022   5/6
+        relay_switches         0.014   2/6          -0.006   5/6
+         exit_switches         0.012   3/6          -0.024   5/6
+          instructions       999.680   2/6       -1657.650   5/6
+              switches         0.021   3/6          -0.031   5/6
+  exchanges_per_second       -83.202   3/6         669.267   1/6
+                p99_ms         0.270   2/6          -0.340   4/6

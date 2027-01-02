@@ -1,0 +1,12 @@
+32 streams, 16384 bytes, 512 rounds
+metric                control    candidate   ratio   lower pairs   candidate relay share
+instructions       642966.385  642835.708   1.00x    2/4              64.0%
+switches                0.722       0.772   0.94x    1/4              39.2%
+open_heap_bytes   2105856.000 2108384.000   1.00x    1/4              66.5%
+open_stack_kib        240.000     240.000   1.00x    0/4              73.3%
+64 streams, 1024 bytes, 512 rounds
+metric                control    candidate   ratio   lower pairs   candidate relay share
+instructions       177924.967  178377.520   1.00x    1/4              65.5%
+switches                0.970       0.978   0.99x    2/4              59.9%
+open_heap_bytes   2632928.000 2639448.000   1.00x    0/4              69.5%
+open_stack_kib        240.000     240.000   1.00x    0/4              73.3%
