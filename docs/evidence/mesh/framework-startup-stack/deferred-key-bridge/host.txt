@@ -1,0 +1,7 @@
+2027-01-02T09:53:14Z
+2027-01-02T09:53:20Z
+arm64
+27.0
+Apple Swift version 6.4.4 (swiftlang-6.4.4.3.6 clang-2100.5.3.3)
+Bridge source was extracted from e3ebfcbde. The disposable dylib passed strict ad hoc signature verification.
+Twelve blocked-output stack probes and four loader traces verified version output.

@@ -8384,3 +8384,44 @@ same verified executable hash and the Darwin region reader. Set
 [Joined worker load](evidence/mesh/framework-startup-stack/deferred-load/worker.jsonl)
 [Loader result](evidence/mesh/framework-startup-stack/deferred-load/loader.json)
 [Host and compiler](evidence/mesh/framework-startup-stack/deferred-load/host.txt)
+
+#### Verify the deferred-load result with the existing Swift bridge
+
+The follow-up uses the unmodified macOS hardware-key bridge source
+from `e3ebfcbde`, built as a disposable, ad hoc signed dylib. The
+[control executable](evidence/mesh/framework-startup-stack/deferred-key-bridge/probe.c)
+opens the artifact at its compile-time absolute path and resolves
+all three exported entry points. It calls none of them and performs
+no key creation, lookup or signing. The same executable and dylib
+hashes were used in all modes.
+
+| Work before version output | Bridge loaded in separate trace | Dirty main-stack pages | Dirty secondary pages at sample |
+|---|---|---:|---:|
+| No worker or bridge load | No | 2 | 0 |
+| Empty worker, joined | No | 2 | 0 |
+| Load and resolve exports on main | Yes | 4 | 0 |
+| Load and resolve exports on worker, joined | Yes | 2 | 0 |
+
+Twelve probes verified output across three repetitions per mode. The
+existing bridge showed the same 32 KiB main-stack difference as the
+Foundation control after the worker joined. This is a loader-only
+result in a minimal process. It leaves the actual exit's startup
+stack, release signature validation, artifact layout and hardware-key
+operation qualification open.
+
+To reproduce, extract `crates/tunnel-device-key/macos.swift` from
+`e3ebfcbde` and use `xcrun swiftc -target arm64-apple-macosx10.15
+-parse-as-library -module-name TunnelDeviceKeyProbe -emit-library` to
+build `libTunnelDeviceKeyProbe.dylib`. Use the local SDK and a private
+module cache. Compile `probe.c` as `probe` with
+`xcrun clang -O2 -Wall -Wextra -Werror` and define `PROBE_BRIDGE_PATH`
+as the absolute path string to that test artifact. The fixture verifies
+the ad hoc signature with `codesign --verify --strict`. Run the same
+pinned version-output stack probe with `UPLINK_BRIDGE_PROBE` set to
+`none`, `empty-worker`, `main`, and `worker`, and collect loader names in
+a separate invocation with `DYLD_PRINT_LIBRARIES=1`.
+
+[Main-thread load](evidence/mesh/framework-startup-stack/deferred-key-bridge/main.jsonl)
+[Joined worker load](evidence/mesh/framework-startup-stack/deferred-key-bridge/worker.jsonl)
+[Loader result](evidence/mesh/framework-startup-stack/deferred-key-bridge/loader.json)
+[Host and executable pins](evidence/mesh/framework-startup-stack/deferred-key-bridge/host.txt)

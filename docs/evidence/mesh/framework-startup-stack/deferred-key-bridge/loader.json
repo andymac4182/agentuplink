@@ -1,0 +1,18 @@
+{
+  "none": {
+    "bridge_loaded": false,
+    "version_output_verified": true
+  },
+  "empty-worker": {
+    "bridge_loaded": false,
+    "version_output_verified": true
+  },
+  "main": {
+    "bridge_loaded": true,
+    "version_output_verified": true
+  },
+  "worker": {
+    "bridge_loaded": true,
+    "version_output_verified": true
+  }
+}
