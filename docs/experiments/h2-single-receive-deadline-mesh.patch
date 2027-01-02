@@ -1,0 +1,113 @@
+diff --git a/crates/tunnel-transport/src/peer/wire.rs b/crates/tunnel-transport/src/peer/wire.rs
+index 47aa69530..f61387ef2 100644
+--- a/crates/tunnel-transport/src/peer/wire.rs
++++ b/crates/tunnel-transport/src/peer/wire.rs
+@@ -25 +25 @@ use mesh_transport::http2 as shared_h2;
+-use tokio::time::{Instant, error::Elapsed, timeout_at};
++use tokio::time::Instant;
+@@ -41 +41 @@ fn finish_h2_receive<R>(
+-    result: Result<Result<Option<Bytes>, PeerTransportError>, Elapsed>,
++    result: Result<Option<Bytes>, PeerTransportError>,
+@@ -43,8 +43,4 @@ fn finish_h2_receive<R>(
+-    let bytes = match result {
+-        Ok(result) => result?,
+-        Err(_) => {
+-            *body = None;
+-            return Err(PeerTransportError::Timeout);
+-        }
+-    };
+-    bytes
++    if matches!(result, Err(PeerTransportError::Timeout)) {
++        *body = None;
++    }
++    result?
+@@ -274,7 +270,4 @@ impl ClientRx {
+-                let result = timeout_at(deadline, async {
+-                    stream
+-                        .recv_chunk_until(deadline)
+-                        .await
+-                        .map_err(map_shared_h2_error)
+-                })
+-                .await;
++                let result = stream
++                    .recv_chunk_until(deadline)
++                    .await
++                    .map_err(map_shared_h2_error);
+@@ -410,8 +403,5 @@ impl ServerRx {
+-                let result = timeout_at(deadline, async {
+-                    stream
+-                        .recv_chunk_until(deadline)
+-                        .await
+-                        .map_err(map_shared_h2_error)
+-                        .map_err(server_h2_error)
+-                })
+-                .await;
++                let result = stream
++                    .recv_chunk_until(deadline)
++                    .await
++                    .map_err(map_shared_h2_error)
++                    .map_err(server_h2_error);
+diff --git a/crates/tunnel-transport/tests/peer_admission/refusal.rs b/crates/tunnel-transport/tests/peer_admission/refusal.rs
+index 5e292233a..bcef53c2c 100644
+--- a/crates/tunnel-transport/tests/peer_admission/refusal.rs
++++ b/crates/tunnel-transport/tests/peer_admission/refusal.rs
+@@ -13 +13 @@ use tokio::{
+-    time::timeout,
++    time::{Instant, timeout},
+@@ -97,0 +98,15 @@ impl Fixture {
++                    "/request-body-deadline" => {
++                        let (mut send, mut receive) = stream.split();
++                        let deadline = Instant::now();
++                        assert!(matches!(
++                            receive.recv_chunk_until(deadline).await,
++                            Err(PeerTransportError::Timeout)
++                        ));
++                        assert!(matches!(
++                            receive.recv_chunk_until(deadline).await,
++                            Err(PeerTransportError::H3(ref reason))
++                                if reason == "the HTTP/2 stream has ended"
++                        ));
++                        send.send_response(Response::new(())).await?;
++                        send.finish().await
++                    }
+@@ -296,0 +312,40 @@ async fn real_refusals_survive_same_stream_write_errors_on_every_carrier() -> Te
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn h2_body_deadline_closes_each_receive_half() -> TestResult {
++    let pki = Pki::new()?;
++    let server_leaf = pki.relay("relay-b")?;
++    let client_leaf = pki.relay("relay-a")?;
++    let mut fixture = Fixture::start(&pki, &server_leaf, &client_leaf, PeerCarrier::Http2).await?;
++
++    let response_pending = timeout(BOUND, fixture.handle.open(post("/sibling-reset"))).await??;
++    let (mut send, mut receive) = response_pending.split();
++    timeout(BOUND, send.finish()).await??;
++    assert_eq!(
++        timeout(BOUND, receive.recv_response()).await??.status(),
++        StatusCode::OK
++    );
++    let release = next_gate(&mut fixture.started, "/sibling-reset").await?;
++    let deadline = Instant::now();
++    let expired = receive.recv_chunk_until(deadline).await;
++    let ended = receive.recv_chunk_until(deadline).await;
++    release.send(()).map_err(|_| "response handler stopped")?;
++    drop((send, receive));
++    assert!(matches!(expired, Err(PeerTransportError::Timeout)));
++    assert!(matches!(
++        ended,
++        Err(PeerTransportError::H3(ref reason)) if reason == "the HTTP/2 stream has ended"
++    ));
++
++    let request_pending =
++        timeout(BOUND, fixture.handle.open(post("/request-body-deadline"))).await??;
++    let (send, mut receive) = request_pending.split();
++    // Do not send request DATA or FIN until we receive the response. The
++    // server exercises expiry against a pending body on the same connection.
++    assert_eq!(
++        timeout(BOUND, receive.recv_response()).await??.status(),
++        StatusCode::OK
++    );
++    assert!(timeout(BOUND, receive.recv_chunk()).await??.is_none());
++    drop((send, receive));
++    fixture.stop().await
++}

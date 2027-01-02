@@ -1679,3 +1679,38 @@ checks were clear.
 
 Both binaries missed all eight frozen floors. The counter remains
 experimental and the original holdout remains open.
+
+### Use one deadline for each native H2 peer body read
+
+The [patch](experiments/h2-single-receive-deadline-mesh.patch) uses the
+native H2 receiver's existing absolute deadline in the peer adapter.
+Previously both layers wrapped the same deadline. If the native timer
+returned a typed timeout first, the outer wrapper saw an ordinary
+completed future and skipped its receive-side cleanup. The patch
+clears the receive half on the typed timeout and retains the existing
+body accounting and receive-side cancellation policy. Apply with
+`git apply --unidiff-zero` at `de7b392b2`. The candidate source is
+`249bc5cb0`.
+
+The regression failed on the old client receive path. After an initial
+timeout, a second receive still reached the open H2 body. The fixed
+test holds the response pending and checks that a second receive
+reports the ended half. It also holds an upload pending and checks
+the same transition on the server while the response still completes.
+All six authenticated peer admission and refusal tests passed, as did
+workspace formatting and strict focused Clippy.
+
+The [matched comparison](evidence/mesh-mixed/h2-single-receive-deadline.json)
+used the same eight offered bulk workers, seven bulk slots and original
+95% throughput floors. It verified 2,489,961 operations in 32
+measurement windows and 256 during drain. All 64 writer
+checks were clear.
+
+| Workload | Nested median isolated/shared | Single median isolated/shared | Pairs at 95%, nested to single | Paired isolated rate change | Paired shared rate change |
+|---|---:|---:|---:|---:|---:|
+| Upload | 93.30% | 93.11% | 0 to 0 of 4 | +0.45% | +0.84% |
+| Download | 93.31% | 92.95% | 0 to 0 of 4 | +0.57% | +0.86% |
+
+Both builds missed all eight floors. The single deadline fixed the
+receive-half cleanup in the focused tests. The patch remains staged
+for full qualification. Mesh isolation remains open.
