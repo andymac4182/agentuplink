@@ -1541,6 +1541,8 @@ pub(super) async fn close_carrier_by(
 
 pub(super) async fn close_carrier(mut carrier: Carrier) -> ClosureEvidence {
     let connection_id = carrier.key.connection_id.clone();
+    #[cfg(test)]
+    let recovery_placeholder = is_recovery_placeholder(&carrier.key);
     carrier.reader_cancel.cancel();
     let (reply, wait) = oneshot::channel();
     let sent_close = matches!(
@@ -1596,7 +1598,10 @@ pub(super) async fn close_carrier(mut carrier: Carrier) -> ClosureEvidence {
         true
     };
     #[cfg(test)]
-    tests::c240_actor_loop::carrier_closed(&connection_id, writer_joined && reader_joined);
+    if !recovery_placeholder {
+        // The placeholder carries receive controls and has no socket to join.
+        tests::c240_actor_loop::carrier_closed(&connection_id, writer_joined && reader_joined);
+    }
     ClosureEvidence {
         connection_id,
         // Joining both carrier tasks proves that no local task still owns the
