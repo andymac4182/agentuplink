@@ -1,0 +1,7 @@
+source 31c356c90a01b4ffaa1d2c5c661ef488b85291ce
+arm64 macOS 27.0, Rust 1.100.1, MBX, one Cargo job, nice +15
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
+cargo test --workspace --locked
+307 suite summaries, 7319 passed, 0 failed, 480 ignored
+exit 0 at 2027-01-02T06:27:16Z
+The live acceptance chain covers the applicable ignored integration gates.

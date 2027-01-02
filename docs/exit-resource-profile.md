@@ -7787,9 +7787,11 @@ as the other resource screens.
 
 The source port onto `d17bd9d44` passed formatting, all 217 locked
 Redis library tests and strict locked workspace all-target Clippy at
-`31c356c90a01b4ffaa1d2c5c661ef488b85291ce`. Workspace tests and live
-acceptance are pending.
-[Integration receipt](evidence/mesh/redis-busy-scratch/integration-static.txt)
+`31c356c90a01b4ffaa1d2c5c661ef488b85291ce`. The full locked workspace
+suite passed 7,319 tests across 307 suite summaries. The 480 ignored
+cases include the live acceptance gates. Live acceptance is pending.
+[Static checks](evidence/mesh/redis-busy-scratch/integration-static.txt)
+[Workspace test receipt](evidence/mesh/redis-busy-scratch/integration-workspace.txt)
 
 The same pinned binaries also completed a matched repeated-admission
 comparison on the physical Mac. Each arm opened 64 authenticated streams
