@@ -8132,3 +8132,28 @@ done
 [32-stream growth](evidence/mesh/auth-live-allocations-e3ebfcbde/32x16384-growth-summary.txt)
 [64-stream ready](evidence/mesh/auth-live-allocations-e3ebfcbde/64x1024-ready-summary.txt)
 [64-stream growth](evidence/mesh/auth-live-allocations-e3ebfcbde/64x1024-growth-summary.txt)
+
+### Size the shared Redis EVALSHA parcel before encoding
+
+A successful prepared catalog call decodes the returned Redis reply
+and drops it. Its parcel has traveled through the driver's one-slot
+return path. Reply drop clears the bytes and returns the parcel to the
+thread-local caller cache, which can keep the buffer capacity for future
+commands. The process-wide large reply pool accepts capacities above
+8 KiB. It cannot retain the 2,560-byte allocations in the exact-release
+trace. The trace alone does not count how many of them are in the
+thread-local cache at the barrier.
+
+The [isolated encoder patch](experiments/size-shared-redis-evalsha-parcel.patch)
+uses the supplied key and argument lengths to reserve the capacity for
+one shared `EVALSHA` request before staging the fields. The existing
+encoder still writes the request in the same wire order. The pre-sizing
+keeps caller retention bounds, shared admission, deadline, and the
+`NOSCRIPT` fallback. A byte-for-byte test covers empty arguments,
+binary and long fields, and a two-digit command count.
+
+Workspace formatting and patch checks passed on `85cd3ea72`.
+The focused test, release build and exact matched comparison remain
+open. Apply the patch to `e3ebfcbde` and qualify through MBX with
+`cargo test -p redis-transport --lib --locked --offline` and
+`cargo build --release --locked --offline -p tunnel-relay`.

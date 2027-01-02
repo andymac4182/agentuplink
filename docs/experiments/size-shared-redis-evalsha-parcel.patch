@@ -1,0 +1,88 @@
+diff --git a/crates/redis-transport/src/request.rs b/crates/redis-transport/src/request.rs
+index 1c3940099..0528ff0c5 100644
+--- a/crates/redis-transport/src/request.rs
++++ b/crates/redis-transport/src/request.rs
+@@ -731,6 +731,36 @@ impl Request {
+         self
+     }
+
++    /// Reserve one correctly sized parcel for the known EVALSHA inputs.
++    pub(crate) fn evalsha<K: AsRef<[u8]>, A: AsRef<[u8]>>(
++        hash: &str,
++        keys: &[K],
++        arguments: &[A],
++    ) -> Self {
++        let mut request = Self::new("EVALSHA").arg(hash).number(keys.len() as i64);
++        let fields = keys
++            .iter()
++            .map(AsRef::as_ref)
++            .chain(arguments.iter().map(AsRef::as_ref));
++        let count = keys.len().saturating_add(arguments.len());
++        let extra_head_digits =
++            digits(request.arguments.saturating_add(count)) - request.head_digits;
++        let encoded = fields.clone().fold(extra_head_digits, |total, word| {
++            total
++                .saturating_add(word.len())
++                .saturating_add(digits(word.len()) + 5)
++        });
++        // Account for the encoder's reserve hint and the short field writer's
++        // single byte of spare capacity.
++        let hint = count.saturating_mul(16).min(32 * 1024);
++        if let Some(parcel) = request.parcel() {
++            parcel
++                .bytes
++                .reserve_exact(encoded.saturating_add(1).max(hint + extra_head_digits));
++        }
++        request.args(fields)
++    }
++
+     /// The same command with a number added.
+     #[must_use]
+     pub fn number(self, number: i64) -> Self {
+@@ -1487,6 +1517,29 @@ mod tests {
+         frame
+     }
+
++    #[test]
++    fn sized_evalsha_matches_the_command_on_the_wire() {
++        let hash = "0123456789abcdef0123456789abcdef01234567";
++        let long = [0xa5; 512];
++        let keys = [b"first{tenant}".as_slice(), b"second{tenant}", &long];
++        let arguments = [b"".as_slice(), b"1", b"14", b"333", b"\x00\r\n", &long];
++        for (keys, arguments) in [
++            (keys.as_slice(), arguments.as_slice()),
++            (&keys[..1], &arguments[..1]),
++            (&keys[..0], &arguments[..0]),
++        ] {
++            let baseline = Request::new("EVALSHA")
++                .arg(hash)
++                .number(keys.len() as i64)
++                .args(keys)
++                .args(arguments);
++            assert_eq!(
++                frame(Request::evalsha(hash, keys, arguments)),
++                frame(baseline)
++            );
++        }
++    }
++
+     #[test]
+     fn copy_short_matches_slice_copy_at_chunk_boundaries() {
+         for length in (0usize..=66).chain([128]) {
+diff --git a/crates/redis-transport/src/shared.rs b/crates/redis-transport/src/shared.rs
+index 67279e944..0753f276f 100644
+--- a/crates/redis-transport/src/shared.rs
++++ b/crates/redis-transport/src/shared.rs
+@@ -756,11 +756,7 @@ impl Shared {
+         arguments: &[A],
+         deadline: Instant,
+     ) -> Result<Reply, Error> {
+-        let evalsha = Request::new("EVALSHA")
+-            .arg(hash)
+-            .number(keys.len() as i64)
+-            .args(keys)
+-            .args(arguments);
++        let evalsha = Request::evalsha(hash, keys, arguments);
+         match self.run(evalsha, deadline).await {
+             Err(error) if error.is_noscript() => {
+                 let eval = Request::new("EVAL")
