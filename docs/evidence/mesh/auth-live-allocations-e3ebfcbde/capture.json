@@ -1,0 +1,68 @@
+{
+  "binary_sha256": {
+    "tunnel-exit-node": "7f571cf02cf9817cd9110767560d4f796282d00f10aec87f0d5361ee6933d400",
+    "tunnel-mcp-fixture": "fd4c3ee2704121ccb900972907389f2bf13e5680bec2f71733308e5a6421d81e",
+    "tunnel-relay": "78dbeb1de578139b94173f621236c0d3125919eb958d1960c863f08d7d72363b"
+  },
+  "cases": [
+    {
+      "payload_bytes": 16384,
+      "streams": 32,
+      "touched_stack_kib": {
+        "exit": {
+          "open": 64.0,
+          "ready": 64.0
+        },
+        "relay": {
+          "open": 176.0,
+          "ready": 176.0
+        }
+      },
+      "tracked_live_bytes": {
+        "exit": {
+          "open": 714240,
+          "ready": 476768
+        },
+        "relay": {
+          "open": 1424288,
+          "ready": 866240
+        }
+      },
+      "verified_exchanges": 16384
+    },
+    {
+      "payload_bytes": 1024,
+      "streams": 64,
+      "touched_stack_kib": {
+        "exit": {
+          "open": 64.0,
+          "ready": 64.0
+        },
+        "relay": {
+          "open": 176.0,
+          "ready": 176.0
+        }
+      },
+      "tracked_live_bytes": {
+        "exit": {
+          "open": 828768,
+          "ready": 476768
+        },
+        "relay": {
+          "open": 1916144,
+          "ready": 866240
+        }
+      },
+      "verified_exchanges": 32768
+    }
+  ],
+  "end_utc": "2027-01-02T08:40:28Z",
+  "host": "physical arm64 macOS 27.0",
+  "method": "MallocStackLogging=1, malloc_history -forkCorpse -noContent -allBySize, ordinary concurrent compilation",
+  "redis_namespaces_deleted": 2,
+  "revision": "e3ebfcbdeef5749f9d861c2e11fdbb42c946e919",
+  "rounds": 512,
+  "runner_revision": "fef807e13d94838539b0819b8ea7eb21170e8042",
+  "start_utc": "2027-01-02T08:40:02Z",
+  "workers": 1
+}

@@ -8087,3 +8087,48 @@ seals and three opens. The current checked fivefold limit for that
 workload is 153,091 instructions per verified exchange. The loop
 estimate uses the earlier record shape and covers only the bulk
 portion of those six operations.
+
+#### Attribute live allocations on the published Redis scratch release
+
+The [allocation capture](evidence/mesh/auth-live-allocations-e3ebfcbde/capture.json)
+used the same pinned `e3ebfcbde` release executables as the ordinary
+score. Two instrumented fixtures used one worker per server and 512
+exchanges per stream. They verified 49,152 exchanges and deleted both
+disposable Redis namespaces. This untimed capture ran during ordinary
+compilation. Its totals describe allocations tracked by the instrumented
+process. The ordinary release comparison supplies the scored memory values.
+
+| Workload | Relay ready bytes | Relay open bytes | Exit ready bytes | Exit open bytes |
+|---|---:|---:|---:|---:|
+| 32 × 16 KiB | 866,240 | 1,424,288 | 476,768 | 714,240 |
+| 64 × 1 KiB | 866,240 | 1,916,144 | 476,768 | 828,768 |
+
+Returned Redis read scratch accounted for 7,680 bytes of open growth at
+each size. The older `200170694` attribution captured 59,456 and 56,896
+bytes at those sites. A separate Redis request encoding site still
+accounted for 38,400 open bytes across 15 allocations at each size. Every
+stack in that group passed through `BatchedConnection::prepared_script`.
+The allocation stacks identify the allocator and caller. The live buffer
+owner needs separate source attribution.
+
+At 64 streams the largest relay growth sites were upgrade task cells at
+196,608 bytes, receive history at 163,840, server TLS receive buffers at
+116,480, and HTTP/1 upgrade connection tasks at 98,304. Exit receive
+history added 163,840 bytes. The entropy collector accounts for 148,064
+bytes in each process at both barriers across both sizes. Touched stack
+remained 176 KiB on the relay and 64 KiB on the exit.
+
+```sh
+out="$(mktemp -d)"
+mbx reserve --cpus 2 -- python3 -IB docs/experiments/capture-auth-live-allocations.py \
+  scripts/auth_resource_profile.py PINNED_BINARIES "$out" --rounds 512
+for workload in 32x16384 64x1024; do
+  python3 -IB docs/experiments/summarize-auth-live-allocations.py "$out/$workload" --limit 24
+  python3 -IB docs/experiments/summarize-auth-live-allocations.py "$out/$workload" --limit 24 --ready
+done
+```
+
+[32-stream ready](evidence/mesh/auth-live-allocations-e3ebfcbde/32x16384-ready-summary.txt)
+[32-stream growth](evidence/mesh/auth-live-allocations-e3ebfcbde/32x16384-growth-summary.txt)
+[64-stream ready](evidence/mesh/auth-live-allocations-e3ebfcbde/64x1024-ready-summary.txt)
+[64-stream growth](evidence/mesh/auth-live-allocations-e3ebfcbde/64x1024-growth-summary.txt)
