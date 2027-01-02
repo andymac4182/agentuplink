@@ -1,0 +1,21 @@
+Verified 524,288 exchanges.
+                metric      default       helper       limits     combined
+    relay_instructions   415260.066   414848.739   415257.047   414591.642
+     exit_instructions   243293.471   242503.137   242299.599   239205.943
+        relay_switches        0.337        0.334        0.331        0.334
+         exit_switches        0.602        0.567        0.564        0.536
+          instructions   658881.243   657351.875   657632.678   653822.923
+              switches        0.938        0.901        0.892        0.873
+  exchanges_per_second    14363.444    14992.206    14846.105    15101.615
+                p99_ms        1.957        1.941        1.943        1.975
+
+Median within-block differences, candidate minus control.
+                metric   helper only  limits only  interaction
+    relay_instructions      -314.584     -126.740      -71.429
+     exit_instructions      -760.485     -269.296     -566.365
+        relay_switches        -0.004       -0.012        0.013
+         exit_switches        -0.033       -0.019        0.051
+          instructions      -873.836        5.675     -733.835
+              switches        -0.033       -0.022        0.057
+  exchanges_per_second       872.122      421.608    -1131.107
+                p99_ms        -0.134       -0.019        0.130

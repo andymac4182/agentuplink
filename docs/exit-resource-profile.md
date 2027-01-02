@@ -7332,3 +7332,43 @@ with streams open. The version probe opens no listeners.
 [Clean snapshots](evidence/mesh/relay-version-stack/clean.jsonl)
 [Published snapshots](evidence/mesh/relay-version-stack/published.jsonl)
 [Host and executable pins](evidence/mesh/relay-version-stack/host.txt)
+
+### Separate the relay helper and I/O event limits
+
+The [bulk attribution screen](evidence/mesh/relay-runtime-profiles/samples.csv)
+keeps the relay executable at experimental `b797a74d6` and compares four
+runtime settings. Both the exit and MCP fixture also stay fixed. Every
+setting uses the compiled scratch pool and default authenticated TLS.
+The 32 × 16 KiB workload verified 524,288 exchanges across 32 arms.
+Eight four-arm blocks balanced position and within-block predecessor.
+
+| Relay settings | Instructions/exchange | Switches/exchange | Relay switches/exchange | Exit switches/exchange | Exchanges/s | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Defaults | 658,881 | 0.938 | 0.337 | 0.602 | 14,363 | 1.957 |
+| TLS helper | 657,352 | 0.901 | 0.334 | 0.567 | 14,992 | 1.941 |
+| 512 idle and 32 busy events | 657,633 | 0.892 | 0.331 | 0.564 | 14,846 | 1.943 |
+| Both | 653,823 | 0.873 | 0.334 | 0.536 | 15,102 | 1.975 |
+
+Switches were below the matching default arm in six of eight blocks
+for either setting alone and five of eight with both settings.
+With both enabled, the median within-block difference was
+−0.027 switches per exchange and +0.061 ms p99. The bulk switch
+increase from the earlier binary comparison did not recur as a
+setting effect. The earlier binary comparison also changes compiled
+scratch allocation and serving code. An ordinary-versus-experimental
+binary pair with both settings held at default can separate those
+compiled changes from the runtime settings. This screen measures
+timed resource counters on the bulk workload.
+
+Run the [driver](experiments/relay-runtime-profiles.py) on a quiet Mac
+using the pinned experimental relay, exit and MCP fixture together.
+The driver creates the sample and fixture log files in an existing
+empty output directory.
+
+```sh
+mbx reserve --cpus 2 -- python3 -IB docs/experiments/relay-runtime-profiles.py \
+  scripts/auth_resource_profile.py PINNED_BINARIES EMPTY_OUTPUT_DIRECTORY
+```
+
+[Per-profile and within-block summary](evidence/mesh/relay-runtime-profiles/comparison.txt)
+[Host and executable pin verification](evidence/mesh/relay-runtime-profiles/host.txt)
