@@ -8152,8 +8152,38 @@ keeps caller retention bounds, shared admission, deadline, and the
 `NOSCRIPT` fallback. A byte-for-byte test covers empty arguments,
 binary and long fields, and a two-digit command count.
 
-Workspace formatting and patch checks passed on `85cd3ea72`.
-The focused test, release build and exact matched comparison remain
-open. Apply the patch to `e3ebfcbde` and qualify through MBX with
-`cargo test -p redis-transport --lib --locked --offline` and
-`cargo build --release --locked --offline -p tunnel-relay`.
+Workspace formatting, strict focused Clippy, all 218 Redis library
+tests and a locked relay release passed on `85cd3ea72`.
+The new wire equality test passed.
+[Focused receipt](evidence/mesh/redis-evalsha-parcel-fit/focused.txt)
+
+The instrumented comparison used `e3ebfcbde` and `85cd3ea72` with
+byte-identical exit and fixture executables. Four independent fixtures
+verified 98,304 exchanges and deleted all four disposable Redis
+namespaces. Each used one worker per server and 512 rounds per stream.
+The fixtures collected live allocations during ordinary host work.
+
+| Workload | Selected relay parcels | Selected parcel bytes | Relay live open bytes |
+|---|---:|---:|---:|
+| 32 × 16 KiB | 15 → 15 | 38,400 → 23,040 | 1,432,912 → 1,418,096 |
+| 64 × 1 KiB | 15 → 15 | 38,400 → 23,040 | 1,911,024 → 1,894,992 |
+
+The selected group covers allocations in Rust Vec growth beneath the
+prepared-script encoder. Both arms selected 15 live allocations at
+the open barrier and zero at readiness. The candidate saves 1,024
+tracked bytes per selected allocation. Allocation stacks for caller and
+return-slot objects are outside this group. The matched uninstrumented
+resource comparison remains pending.
+
+Apply the patch to `e3ebfcbde` and build the locked relay release via
+MBX. Use the commands in the preceding attribution section twice to
+produce `base` and `candidate` capture folders under one output folder,
+then run the parcel summary.
+
+```sh
+python3 -IB docs/experiments/summarize-redis-evalsha-parcels.py \
+  docs/experiments/summarize-auth-live-allocations.py CAPTURE_ROOT
+```
+
+[Parcel results](evidence/mesh/redis-evalsha-parcel-fit/parcel-summary.jsonl)
+[Host and binaries](evidence/mesh/redis-evalsha-parcel-fit/host.txt)

@@ -1,0 +1,15 @@
+Control e3ebfcbdeef5749f9d861c2e11fdbb42c946e919
+Candidate 85cd3ea72011b9c15e7552e261f04e9c12b67b8f
+Fixture window and platform
+2027-01-02T09:08:51Z
+arm64
+27.0
+2027-01-02T09:09:41Z
+4 verified fixtures, 98,304 exchanges, 4 namespaces deleted. No performance counters collected.
+The exit and MCP fixture binaries matched byte for byte.
+78dbeb1de578139b94173f621236c0d3125919eb958d1960c863f08d7d72363b  base/tunnel-relay
+7f571cf02cf9817cd9110767560d4f796282d00f10aec87f0d5361ee6933d400  base/tunnel-exit-node
+fd4c3ee2704121ccb900972907389f2bf13e5680bec2f71733308e5a6421d81e  base/tunnel-mcp-fixture
+7f571cf02cf9817cd9110767560d4f796282d00f10aec87f0d5361ee6933d400  candidate/tunnel-exit-node
+fd4c3ee2704121ccb900972907389f2bf13e5680bec2f71733308e5a6421d81e  candidate/tunnel-mcp-fixture
+fc9828d11ed52b879178aea9d4575305ca22a7cae278c74a73aa2a5cac169a8a  candidate/tunnel-relay

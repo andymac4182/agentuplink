@@ -1,0 +1,9 @@
+Exact candidate 85cd3ea72011b9c15e7552e261f04e9c12b67b8f
+Formatting passed: cargo fmt --all -- --check.
+Strict focused Clippy passed: cargo clippy -p redis-transport --lib --tests --locked --offline -- -D warnings.
+Test command: cargo test -p redis-transport --lib --locked --offline.
+test request::tests::sized_evalsha_matches_the_command_on_the_wire ... ok
+test result: ok. 218 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.28s
+Release command: cargo build --release --locked --offline -p tunnel-relay.
+    Finished `release` profile [optimized] target(s) in 9m 08s
+2027-01-02T09:08:43Z

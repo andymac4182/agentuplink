@@ -1,0 +1,8 @@
+{"arm": "base", "streams": 32, "payload_bytes": 16384, "verified_exchanges": 16384, "phase": "ready", "tracked_live_bytes": 866240, "selected_allocations": 0, "selected_bytes": 0}
+{"arm": "base", "streams": 32, "payload_bytes": 16384, "verified_exchanges": 16384, "phase": "open", "tracked_live_bytes": 1432912, "selected_allocations": 15, "selected_bytes": 38400}
+{"arm": "base", "streams": 64, "payload_bytes": 1024, "verified_exchanges": 32768, "phase": "ready", "tracked_live_bytes": 866240, "selected_allocations": 0, "selected_bytes": 0}
+{"arm": "base", "streams": 64, "payload_bytes": 1024, "verified_exchanges": 32768, "phase": "open", "tracked_live_bytes": 1911024, "selected_allocations": 15, "selected_bytes": 38400}
+{"arm": "candidate", "streams": 32, "payload_bytes": 16384, "verified_exchanges": 16384, "phase": "ready", "tracked_live_bytes": 866080, "selected_allocations": 0, "selected_bytes": 0}
+{"arm": "candidate", "streams": 32, "payload_bytes": 16384, "verified_exchanges": 16384, "phase": "open", "tracked_live_bytes": 1418096, "selected_allocations": 15, "selected_bytes": 23040}
+{"arm": "candidate", "streams": 64, "payload_bytes": 1024, "verified_exchanges": 32768, "phase": "ready", "tracked_live_bytes": 866080, "selected_allocations": 0, "selected_bytes": 0}
+{"arm": "candidate", "streams": 64, "payload_bytes": 1024, "verified_exchanges": 32768, "phase": "open", "tracked_live_bytes": 1894992, "selected_allocations": 15, "selected_bytes": 23040}
