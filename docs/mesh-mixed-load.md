@@ -1588,8 +1588,10 @@ lets the native carrier retain DATA payloads smaller than 2 KiB in
 the existing 16 KiB encoder buffer. This lets small DATA and
 adjacent headers share a lower-level write while the existing
 flush calls, frame order and flow-control accounting still apply.
-Large payloads keep the existing chained write path. The advertised
-HTTP/2 frame size and the peer’s stream and byte limits are unchanged.
+Large payloads keep the existing chained write path, with a
+larger copied prefix when the encoder has less than 2 KiB staged.
+The advertised HTTP/2 frame size and the peer’s stream and byte
+limits are unchanged.
 
 Apply the dependency patch to a local copy of h2 0.4.21 and select it
 with a local `[patch.crates-io]` entry. Apply the
@@ -1599,4 +1601,16 @@ using `git apply --unidiff-zero`. For the control use
 source. The detached source pins are `e9650e7c1` and `2b8c773cf`.
 
 Workspace formatting, strict focused Clippy and all eight authenticated
-socket tests passed. The matched throughput comparison is pending.
+socket tests passed. The [matched comparison](evidence/mesh-mixed/h2-small-data.json)
+verified 2,489,037 operations in 32 four-second windows and 256
+during drain. The largest cohort was 81,790 verified operations
+and all 64 process checks were clear.
+
+| Workload | Control median isolated/shared | Batching median isolated/shared | Pairs at 95%, control to batching | Paired isolated rate change | Paired shared rate change |
+| --- | ---: | ---: | ---: | ---: |
+| Upload | 93.39% | 92.54% | 0 to 0 of 4 | +0.50% | +1.51% |
+| Download | 93.21% | 92.77% | 0 to 0 of 4 | +0.61% | +1.01% |
+
+Absolute throughput rose modestly, with larger gains on the shared
+pool. Both releases missed all eight frozen throughput floors.
+The batching patch remains experimental.
