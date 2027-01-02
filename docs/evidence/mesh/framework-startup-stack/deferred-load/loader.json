@@ -1,0 +1,18 @@
+{
+  "empty-worker": {
+    "loaded_foundation": false,
+    "version_output_verified": true
+  },
+  "main": {
+    "loaded_foundation": true,
+    "version_output_verified": true
+  },
+  "none": {
+    "loaded_foundation": false,
+    "version_output_verified": true
+  },
+  "worker": {
+    "loaded_foundation": true,
+    "version_output_verified": true
+  }
+}

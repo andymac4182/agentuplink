@@ -8346,3 +8346,41 @@ imports using `otool -L`. Repeat the version command separately with
 
 [Loaded frameworks](evidence/mesh/framework-startup-stack/single-import/loader.json)
 [Host and compiler](evidence/mesh/framework-startup-stack/single-import/host.txt)
+
+#### Measure deferred framework loading on a short-lived worker
+
+An isolated [C control](evidence/mesh/framework-startup-stack/deferred-load/probe.c)
+used one executable across four modes. Its only direct dynamic
+dependency was libSystem. The two loading modes opened the same
+absolute system Foundation path and resolved a version symbol. The
+worker modes joined their thread before writing the version. The
+process retained a successfully opened library until exit.
+
+| Work before version output | Foundation loaded in separate loader trace | Main stack dirty pages | Secondary dirty pages at sample |
+|---|---|---:|---:|
+| No worker or Foundation load | No | 2 | 0 |
+| Empty worker, joined | No | 2 | 0 |
+| Load on main thread | Yes | 4 | 0 |
+| Load on worker, joined | Yes | 2 | 0 |
+
+Twelve blocked-output stack probes on physical arm64 macOS gave the
+same count across all three repetitions per mode. Each invocation
+printed the expected version and exited successfully. The 16 KiB
+pages imply a 32 KiB difference between the two loading modes after
+the worker exited. The control does not measure later framework API
+calls or the worker's peak stack. It leaves the product's Secure
+Enclave bridge, persisted credentials and signing policy intact.
+Applying this result to the exit requires a separately qualified
+loading and lifecycle design.
+
+Compile the control with `xcrun clang -O2 -Wall -Wextra -Werror` as
+`probe`. Run `docs/experiments/version-output-stack.py` with the
+same verified executable hash and the Darwin region reader. Set
+`UPLINK_FRAMEWORK_PROBE` in turn to `none`, `empty-worker`,
+`main` and `worker`. Run each mode separately with
+`DYLD_PRINT_LIBRARIES=1` for its loader trace.
+
+[Main-thread load](evidence/mesh/framework-startup-stack/deferred-load/main.jsonl)
+[Joined worker load](evidence/mesh/framework-startup-stack/deferred-load/worker.jsonl)
+[Loader result](evidence/mesh/framework-startup-stack/deferred-load/loader.json)
+[Host and compiler](evidence/mesh/framework-startup-stack/deferred-load/host.txt)

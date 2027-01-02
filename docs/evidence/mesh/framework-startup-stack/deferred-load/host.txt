@@ -1,0 +1,6 @@
+2027-01-02T09:51:41Z
+2027-01-02T09:51:43Z
+arm64
+27.0
+Apple clang version 21.0.0 (clang-2100.5.3.3)
+Twelve blocked-output stack probes and four separate loader traces verified version output.
