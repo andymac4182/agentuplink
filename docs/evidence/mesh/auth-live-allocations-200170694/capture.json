@@ -40,6 +40,58 @@
   "end_utc": "2027-01-02T03:37:47Z",
   "host": "physical arm64 macOS Mac",
   "method": "MallocStackLogging and malloc_history, ready and open fixture barriers, no resource scoring",
+  "relay_redis_read_scratch_rows": {
+    "field_order": [
+      "calls",
+      "total_bytes"
+    ],
+    "open_32x16384": [
+      [
+        1,
+        49152
+      ],
+      [
+        5,
+        12800
+      ],
+      [
+        1,
+        112
+      ],
+      [
+        1,
+        64
+      ]
+    ],
+    "open_64x1024": [
+      [
+        1,
+        49152
+      ],
+      [
+        4,
+        10240
+      ],
+      [
+        1,
+        112
+      ],
+      [
+        1,
+        64
+      ]
+    ],
+    "ready_both": [
+      [
+        1,
+        2560
+      ],
+      [
+        1,
+        112
+      ]
+    ]
+  },
   "revision": "200170694af2e15afaebc4d3fbaad7107d8d44ae",
   "rounds": 512,
   "runner_revision": "a4525084d8058f0b49f3a7d686fc5f8dd064f39a",

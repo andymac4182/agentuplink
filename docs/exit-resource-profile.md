@@ -7696,8 +7696,11 @@ for relay upgrade tasks and 163,840 bytes in each process for receive
 sequence history. The relay also retained 116,480 additional bytes
 in TLS receive buffers and 98,304 in HTTP/1 upgrade connections.
 The Redis recycle read scratch added 56,896 relay bytes at that
-barrier. At 32 streams it added 59,456 bytes. These two snapshots do
-not establish Redis scratch growth per stream.
+barrier. At 32 streams it added 59,456 bytes. In both open snapshots
+one allocation was 49,152 bytes and accounted for most of this increase.
+The smaller rows and queue initialization account for the remainder.
+These snapshots identify allocation sites and sizes. They leave the
+current owner of that block and its growth per stream unresolved.
 
 [32-stream ready allocations](evidence/mesh/auth-live-allocations-200170694/32x16384-ready-summary.txt)
 and [open growth](evidence/mesh/auth-live-allocations-200170694/32x16384-growth-summary.txt)
