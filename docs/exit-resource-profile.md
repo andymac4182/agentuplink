@@ -8853,3 +8853,34 @@ MBX reservation.
 [Raw samples](evidence/mesh/exit-deferred-device-key/warmup-attribution/rows.jsonl)
 [Summary](evidence/mesh/exit-deferred-device-key/warmup-attribution/summary.csv)
 [Run pins](evidence/mesh/exit-deferred-device-key/warmup-attribution/pins.json)
+
+#### Test the exit supervisor's completed connect future lifetime
+
+The [supervisor trial](evidence/mesh/exit-deferred-device-key/supervisor-placement/supervisor-placement.patch)
+constructs the attempt in a separate non-inlined function, pins it
+in a box, and drops it once connect succeeds before awaiting the
+persistent session watch. The successful, interrupted and bounded
+unwind branches keep their existing order.
+
+Three probes verified 3,072 exchanges and deleted three namespaces.
+The variant touched 32 KiB on both sides of the first serving poll,
+48 KiB before the warm-up request, and 64 KiB at ready, open and
+closed. The [deferred control](#separate-idle-runtime-startup-from-the-first-echo)
+already touched 48 KiB when the first poll returned. Both return to
+the same 48 KiB before warm-up. The trial changes where the first
+page is observed and leaves the later footprint unchanged.
+
+The linked session supervisor poll reserves 6,272 bytes in the
+trial and 5,392 in the control. The
+[linked prologues](evidence/mesh/exit-deferred-device-key/supervisor-placement/prologues.txt)
+include the saved registers and stack-probe decrements. The trial
+remains experimental.
+
+Apply the supervisor patch over the same deferred exit and extended
+marker, and repeat the first-poll fixture with identical relay and
+MCP fixture pins. Pass both pinned exit executables to the
+[prologue extractor](evidence/mesh/exit-deferred-device-key/supervisor-placement/supervisor-frame.py).
+
+[Raw samples](evidence/mesh/exit-deferred-device-key/supervisor-placement/rows.jsonl)
+[Summary](evidence/mesh/exit-deferred-device-key/supervisor-placement/summary.csv)
+[Build and run pins](evidence/mesh/exit-deferred-device-key/supervisor-placement/pins.json)

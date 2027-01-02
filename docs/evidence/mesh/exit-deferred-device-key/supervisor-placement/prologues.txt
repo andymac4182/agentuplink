@@ -1,0 +1,58 @@
+control
+100029e00: a9ba6ffc    	stp	x28, x27, [sp, #-0x60]!
+100029e04: a90167fa    	stp	x26, x25, [sp, #0x10]
+100029e08: a9025ff8    	stp	x24, x23, [sp, #0x20]
+100029e0c: a90357f6    	stp	x22, x21, [sp, #0x30]
+100029e10: a9044ff4    	stp	x20, x19, [sp, #0x40]
+100029e14: a9057bfd    	stp	x29, x30, [sp, #0x50]
+100029e18: 910143fd    	add	x29, sp, #0x50
+100029e1c: d14017e9    	sub	x9, sp, #0x5, lsl #12   ; =0x5000
+100029e20: d14007ff    	sub	sp, sp, #0x1, lsl #12   ; =0x1000
+100029e24: f94003ff    	ldr	xzr, [sp]
+100029e28: eb2963ff    	cmp	sp, x9
+100029e2c: 54ffffa1    	b.ne	0x100029e20 <__RNCINvNtCs1bBT9zuogjV_16tunnel_exit_node10supervisor15run_one_sessionNtNtB4_7signals11StopSignalsNtCs1xShZd0Pd6q_16tunnel_exit_node13ConnectOutputE0B1z_+0x20>
+100029e30: d112c3ff    	sub	sp, sp, #0x4b0
+100029e34: f94003ff    	ldr	xzr, [sp]
+100029e38: aa0203f8    	mov	x24, x2
+100029e3c: aa0103f3    	mov	x19, x1
+100029e40: a9028be0    	stp	x0, x2, [sp, #0x28]
+100029e44: 914017fb    	add	x27, sp, #0x5, lsl #12  ; =0x5000
+100029e48: 910cc37b    	add	x27, x27, #0x330
+100029e4c: 914013fc    	add	x28, sp, #0x4, lsl #12  ; =0x4000
+100029e50: 9126439c    	add	x28, x28, #0x990
+100029e54: 528a3908    	mov	w8, #0x51c8             ; =20936
+100029e58: 8b080035    	add	x21, x1, x8
+100029e5c: 5287c0a8    	mov	w8, #0x3e05             ; =15877
+100029e60: 8b080028    	add	x8, x1, x8
+100029e64: f9001fe8    	str	x8, [sp, #0x38]
+100029e68: 39420d08    	ldrb	w8, [x8, #0x83]
+100029e6c: 7100111f    	cmp	w8, #0x4
+boxed-connect
+100029e40: a9ba6ffc    	stp	x28, x27, [sp, #-0x60]!
+100029e44: a90167fa    	stp	x26, x25, [sp, #0x10]
+100029e48: a9025ff8    	stp	x24, x23, [sp, #0x20]
+100029e4c: a90357f6    	stp	x22, x21, [sp, #0x30]
+100029e50: a9044ff4    	stp	x20, x19, [sp, #0x40]
+100029e54: a9057bfd    	stp	x29, x30, [sp, #0x50]
+100029e58: 910143fd    	add	x29, sp, #0x50
+100029e5c: d14007ff    	sub	sp, sp, #0x1, lsl #12   ; =0x1000
+100029e60: f94003ff    	ldr	xzr, [sp]
+100029e64: d12083ff    	sub	sp, sp, #0x820
+100029e68: f94003ff    	ldr	xzr, [sp]
+100029e6c: aa0203f8    	mov	x24, x2
+100029e70: aa0103f3    	mov	x19, x1
+100029e74: a9028be0    	stp	x0, x2, [sp, #0x28]
+100029e78: 914007fa    	add	x26, sp, #0x1, lsl #12  ; =0x1000
+100029e7c: 9118835a    	add	x26, x26, #0x620
+100029e80: 913403fc    	add	x28, sp, #0xd00
+100029e84: 910cc3fb    	add	x27, sp, #0x330
+100029e88: 5282a008    	mov	w8, #0x1500             ; =5376
+100029e8c: 8b080028    	add	x8, x1, x8
+100029e90: f9001fe8    	str	x8, [sp, #0x38]
+100029e94: 91054435    	add	x21, x1, #0x151
+100029e98: 39470028    	ldrb	w8, [x1, #0x1c0]
+100029e9c: 7100111f    	cmp	w8, #0x4
+100029ea0: 5400020d    	b.le	0x100029ee0 <__RNCINvNtCs1bBT9zuogjV_16tunnel_exit_node10supervisor15run_one_sessionNtNtB4_7signals11StopSignalsNtCs1xShZd0Pd6q_16tunnel_exit_node13ConnectOutputE0B1z_+0xa0>
+100029ea4: 7100191f    	cmp	w8, #0x6
+100029ea8: 540003ec    	b.gt	0x100029f24 <__RNCINvNtCs1bBT9zuogjV_16tunnel_exit_node10supervisor15run_one_sessionNtNtB4_7signals11StopSignalsNtCs1xShZd0Pd6q_16tunnel_exit_node13ConnectOutputE0B1z_+0xe4>
+100029eac: 7100151f    	cmp	w8, #0x5

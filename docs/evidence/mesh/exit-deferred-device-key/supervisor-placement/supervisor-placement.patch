@@ -1,0 +1,53 @@
+diff --git a/crates/tunnel-exit-node/src/supervisor.rs b/crates/tunnel-exit-node/src/supervisor.rs
+index b1eb2275e..d01ae3113 100644
+--- a/crates/tunnel-exit-node/src/supervisor.rs
++++ b/crates/tunnel-exit-node/src/supervisor.rs
+@@ -1836,6 +1836,12 @@ async fn run_supervised<S: StopSource, O: Observer>(
+     }
+ }
+
++// Keep the attempt's construction frame out of the serving continuation.
++#[inline(never)]
++fn pin_connect_attempt<F: std::future::Future>(start: impl FnOnce() -> F) -> std::pin::Pin<Box<F>> {
++    Box::into_pin(Box::write(Box::new_uninit(), start()))
++}
++
+ /// One connect attempt and, if it becomes ready, its session, up to its end.
+ ///
+ /// **Handlers, and so supervised MCP and ACP children, are per session.**
+@@ -1898,15 +1904,16 @@ async fn run_one_session<S: StopSource, O: Observer>(
+     let mcp_children = handlers.mcp_diagnostics_source();
+     let cancellation = CancellationToken::new();
+     let hello_sent = AtomicBool::new(false);
+-    let connect = crate::connect_and_note_hello_with_config(
+-        config,
+-        cancellation.clone(),
+-        handlers,
+-        inputs.extensions,
+-        &hello_sent,
+-        inputs.viewer_transport.as_ref(),
+-    );
+-    tokio::pin!(connect);
++    let mut connect = pin_connect_attempt(|| {
++        crate::connect_and_note_hello_with_config(
++            config,
++            cancellation.clone(),
++            handlers,
++            inputs.extensions,
++            &hello_sent,
++            inputs.viewer_transport.as_ref(),
++        )
++    });
+     // `biased`, connect first: when the attempt completes in the same poll
+     // as a stop request, the session **is** ready (`connect_m2` published
+     // `Readiness::Ready` before returning), so it must take the orderly path
+@@ -1949,6 +1956,9 @@ async fn run_one_session<S: StopSource, O: Observer>(
+             }
+         }
+     };
++    // The successful attempt is complete here; release its pinned future
++    // before the long-lived run_session watch continuation.
++    drop(connect);
+     let ready_at = tokio::time::Instant::now();
+     let session_id = handle.status().borrow().session_id.clone();
+     let outcome = match stop_requested {
