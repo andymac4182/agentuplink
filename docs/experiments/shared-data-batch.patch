@@ -1,0 +1,281 @@
+diff --git a/crates/tunnel-protocol/src/sequence.rs b/crates/tunnel-protocol/src/sequence.rs
+index daa2ad870..9e28c6a8a 100644
+--- a/crates/tunnel-protocol/src/sequence.rs
++++ b/crates/tunnel-protocol/src/sequence.rs
+@@ -16,7 +16,7 @@ use std::{
+     borrow::Cow,
+     collections::VecDeque,
+     hash::{BuildHasher, RandomState},
+-    sync::LazyLock,
++    sync::{Arc, LazyLock},
+ };
+
+ use xxhash_rust::xxh3::xxh3_128_with_seed;
+@@ -422,6 +422,21 @@ fn trim_drained<T>(frames: &mut VecDeque<T>) {
+     }
+ }
+
++#[derive(Clone, Debug)]
++enum ReplayFrame {
++    Owned(Frame),
++    Shared(Arc<Frame>),
++}
++
++impl ReplayFrame {
++    fn as_frame(&self) -> &Frame {
++        match self {
++            Self::Owned(frame) => frame,
++            Self::Shared(frame) => frame,
++        }
++    }
++}
++
+ /// A bounded view of one direction's sequence, credit, and retained-frame
+ /// state.
+ #[derive(Clone, Debug)]
+@@ -445,7 +460,7 @@ pub struct DirectionState {
+     fingerprints: RecentFrames,
+     upper_acks: Option<Box<[u32; Self::MAX_RETAINED_FINGERPRINTS]>>,
+     /// Unacknowledged frames retained for recovery replay.
+-    replay: VecDeque<Frame>,
++    replay: VecDeque<ReplayFrame>,
+     replay_bytes: u32,
+     /// Frames received above the contiguous cursor.
+     // Sorted by sequence. Reserve a single frame on the first gap. A
+@@ -583,7 +598,7 @@ impl DirectionState {
+     /// Return the oldest retained replay sequence, if any.
+     #[must_use]
+     pub fn replay_floor(&self) -> Option<u64> {
+-        self.replay.front().map(|frame| frame.sequence)
++        self.replay.front().map(|frame| frame.as_frame().sequence)
+     }
+
+     #[must_use]
+@@ -778,7 +793,12 @@ impl DirectionState {
+         Ok(())
+     }
+
+-    fn commit_emit(&mut self, projected: SendProjection, first: Frame, second: Option<Frame>) {
++    fn commit_emit(
++        &mut self,
++        projected: SendProjection,
++        first: ReplayFrame,
++        second: Option<ReplayFrame>,
++    ) {
+         if self.replay.capacity() == 0 {
+             self.replay.reserve_exact(projected.replay_frames);
+         }
+@@ -803,13 +823,13 @@ impl DirectionState {
+         while self
+             .replay
+             .front()
+-            .is_some_and(|frame| frame.sequence <= self.peer_acked)
++            .is_some_and(|frame| frame.as_frame().sequence <= self.peer_acked)
+         {
+             let frame = self
+                 .replay
+                 .pop_front()
+                 .expect("first replay sequence exists");
+-            self.replay_bytes -= frame.payload.len() as u32;
++            self.replay_bytes -= frame.as_frame().payload.len() as u32;
+         }
+         trim_drained(&mut self.replay);
+     }
+@@ -1200,7 +1220,8 @@ impl DirectionState {
+         }
+
+         let mut expected = start;
+-        for frame in &self.replay {
++        for retained in &self.replay {
++            let frame = retained.as_frame();
+             let sequence = frame.sequence;
+             if sequence < start {
+                 continue;
+@@ -1251,9 +1272,9 @@ impl DirectionState {
+             return Ok(None);
+         }
+         self.replay
+-            .binary_search_by_key(&sequence, |frame| frame.sequence)
++            .binary_search_by_key(&sequence, |frame| frame.as_frame().sequence)
+             .ok()
+-            .map(|index| Some(&self.replay[index]))
++            .map(|index| Some(self.replay[index].as_frame()))
+             .ok_or(SequenceError::MissingHistory {
+                 from: sequence,
+                 through: sequence,
+@@ -1525,19 +1546,15 @@ impl StreamState {
+         self.send_frame_inner(direction, Cow::Owned(frame))
+     }
+
+-    /// Atomically commit one or two owned DATA frames in sequence order.
+-    /// Both frames pass the same stream, ACK, sequence, credit and replay
+-    /// checks as individual [`Self::send_frame`] calls. Validation completes
+-    /// before either frame or any accounting state is changed.
+-    pub fn send_data_batch(
+-        &mut self,
++    fn project_data_batch(
++        &self,
+         direction: Direction,
+-        first: Frame,
+-        second: Option<Frame>,
+-    ) -> Result<(), SequenceError> {
++        first: &Frame,
++        second: Option<&Frame>,
++    ) -> Result<SendProjection, SequenceError> {
+         let state = self.direction(direction);
+         let mut projection = state.send_projection();
+-        for (index, frame) in std::iter::once(&first).chain(second.as_ref()).enumerate() {
++        for (index, frame) in std::iter::once(first).chain(second).enumerate() {
+             if frame.kind != FrameKind::Data {
+                 return Err(SequenceError::NonDataBatchFrame {
+                     index,
+@@ -1547,7 +1564,44 @@ impl StreamState {
+             self.validate_send(direction, frame)?;
+             state.project_emit(&mut projection, frame)?;
+         }
+-        self.directions[direction.index()].commit_emit(projection, first, second);
++        Ok(projection)
++    }
++
++    /// Atomically commit one or two owned DATA frames in sequence order.
++    /// Both frames pass the same stream, ACK, sequence, credit and replay
++    /// checks as individual [`Self::send_frame`] calls. Validation completes
++    /// before either frame or any accounting state is changed.
++    pub fn send_data_batch(
++        &mut self,
++        direction: Direction,
++        first: Frame,
++        second: Option<Frame>,
++    ) -> Result<(), SequenceError> {
++        let projection = self.project_data_batch(direction, &first, second.as_ref())?;
++        self.directions[direction.index()].commit_emit(
++            projection,
++            ReplayFrame::Owned(first),
++            second.map(ReplayFrame::Owned),
++        );
++        Ok(())
++    }
++
++    /// Atomically retain one or two DATA frames through shared ownership.
++    /// This lets a caller keep the same immutable frame for a segmented write
++    /// while replay owns its reference, without copying the payload. Validation
++    /// and accounting match [`Self::send_data_batch`].
++    pub fn send_shared_data_batch(
++        &mut self,
++        direction: Direction,
++        first: Arc<Frame>,
++        second: Option<Arc<Frame>>,
++    ) -> Result<(), SequenceError> {
++        let projection = self.project_data_batch(direction, &first, second.as_deref())?;
++        self.directions[direction.index()].commit_emit(
++            projection,
++            ReplayFrame::Shared(first),
++            second.map(ReplayFrame::Shared),
++        );
+         Ok(())
+     }
+
+@@ -1589,7 +1643,7 @@ impl StreamState {
+         if let Some(terminal) = terminal {
+             state.send_terminal = Some(terminal);
+         }
+-        state.commit_emit(projected, frame.into_owned(), None);
++        state.commit_emit(projected, ReplayFrame::Owned(frame.into_owned()), None);
+         Ok(())
+     }
+
+@@ -2569,6 +2623,7 @@ impl FrameFingerprint {
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    use std::sync::Arc;
+
+     const EPOCH: u64 = 1;
+     const GENERATION: u64 = 2;
+@@ -2835,6 +2890,86 @@ mod tests {
+         }
+     }
+
++    #[test]
++    fn shared_data_batch_retains_the_same_frames_and_rebinds_owned_replay() {
++        let direction = Direction::RelayToConnector;
++        let mut state = StreamState::new(7, 8).expect("valid stream");
++        let first = Arc::new(Frame::data(EPOCH, GENERATION, 7, 1, 0, vec![1, 2]));
++        let second = Arc::new(Frame::data(EPOCH, GENERATION, 7, 2, 0, vec![3, 4, 5]));
++
++        state
++            .send_shared_data_batch(direction, Arc::clone(&first), Some(Arc::clone(&second)))
++            .expect("both shared DATA frames commit");
++
++        let sent = state.direction(direction);
++        assert_eq!(sent.last_emitted(), 2);
++        assert_eq!(sent.sent_bytes(), 5);
++        assert_eq!(sent.replay_len(), 2);
++        assert_eq!(sent.replay_bytes(), 5);
++        assert!(std::ptr::eq(
++            sent.retained_frame(1)
++                .expect("first lookup succeeds")
++                .expect("first frame is retained"),
++            first.as_ref()
++        ));
++        assert!(std::ptr::eq(
++            sent.retained_frame(2)
++                .expect("second lookup succeeds")
++                .expect("second frame is retained"),
++            second.as_ref()
++        ));
++        assert_eq!(Arc::strong_count(&first), 2);
++        assert_eq!(Arc::strong_count(&second), 2);
++        assert_eq!(
++            state.retained_replay(direction, 1, 2).expect("legacy replay view"),
++            [(*first).clone(), (*second).clone()]
++        );
++
++        let rebound = state
++            .replay_frames(direction, 1, 2, 5, 8)
++            .expect("replay can bind to the replacement carrier");
++        assert_eq!((rebound[0].epoch, rebound[0].generation), (5, 8));
++        assert_eq!((rebound[1].epoch, rebound[1].generation), (5, 8));
++        assert_eq!(
++            state
++                .direction(direction)
++                .retained_frame(1)
++                .expect("retained lookup succeeds")
++                .expect("first frame remains retained")
++                .epoch,
++            EPOCH
++        );
++
++        state.apply_ack(direction, 2).expect("ACK releases replay refs");
++        assert_eq!(Arc::strong_count(&first), 1);
++        assert_eq!(Arc::strong_count(&second), 1);
++    }
++
++    #[test]
++    fn shared_data_batch_rejects_invalid_second_frame_without_committing_first() {
++        let direction = Direction::RelayToConnector;
++        let mut state = StreamState::new(7, 8).expect("valid stream");
++        let before = state.snapshot();
++        let first = Arc::new(data(1, 1));
++        let invalid_second = Arc::new(data(3, 2));
++
++        assert_eq!(
++            state.send_shared_data_batch(
++                direction,
++                Arc::clone(&first),
++                Some(Arc::clone(&invalid_second)),
++            ),
++            Err(SequenceError::SequenceNotNext {
++                expected: 2,
++                actual: 3
++            })
++        );
++        assert_eq!(state.snapshot(), before);
++        assert_eq!(state.direction(direction).replay_len(), 0);
++        assert_eq!(Arc::strong_count(&first), 1);
++        assert_eq!(Arc::strong_count(&invalid_second), 1);
++    }
++
+     #[test]
+     fn owned_data_batch_matches_two_sends_and_preserves_payload_allocations() {
+         for direction in [Direction::RelayToConnector, Direction::ConnectorToRelay] {

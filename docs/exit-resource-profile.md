@@ -7802,14 +7802,24 @@ The [header patch](experiments/split-tunnel-frame-header.patch) at
 64-byte tunnel header into a separate value. Contiguous encoding
 continues through the same validation and header generation. A
 focused test covers the carrier substitution, borrowed payload and
-validation error order. The patch applies to `200170694`. Rust
-validation is pending.
+validation error order. The patch applies to `200170694`. Workspace
+formatting, strict protocol Clippy and all 14 frame-codec tests
+passed on the exact scratch revision.
 
-The relay-side writer still needs a path to enqueue the header and
-the original immutable record with the existing charge and sequence
-preflight. A two-frame maximum-record split must commit both replay
-entries atomically. The unmasked WebSocket writer then needs to
-consume both slices in order under its current output bound, while
-fallback transports can use the contiguous encoding. Queue charge,
-carrier replacement, partial writes and close barriers need coverage
-before a live paired comparison.
+The follow-on [shared replay patch](experiments/shared-data-batch.patch)
+stages atomic admission of one or two `Arc<Frame>` DATA frames.
+Normal replay readers still borrow `&Frame`, and recovery still
+materializes owned frames at the existing copy boundary. The patch
+uses the existing projection and byte budgets and adds focused
+shared ownership, ACK release and invalid-second-frame checks.
+The extra reference-counted allocation and larger replay entry
+need measurement in the complete relay path. Patch application
+passed on the header candidate, producing
+`2f086aedd033d943457fd60c08f69b6a78b0b0e3`. Rust validation is pending.
+
+The relay writer still needs to accept the original immutable
+record and its header under the same queue charge. The unmasked
+WebSocket path must consume both slices in order under its existing
+output bound. Fallback transports can use the contiguous encoding.
+Carrier replacement, partial writes and close barriers need live
+coverage before a paired resource comparison.
