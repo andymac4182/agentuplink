@@ -919,6 +919,36 @@ The lazy upload ratios ranged from 92.59% to 93.97%, and the lazy
 download ratios from 91.96% to 94.22%. The timer remains
 experimental and the original holdout stays open.
 
+
+### Compose immediate sends and ready queue permits on Wave 4
+
+The [composition patch](experiments/h2-wave4-send-composition.patch)
+applies with `git apply --unidiff-zero` to the pinned Wave 4 lazy-capacity
+source `d8c454321`.
+It adds immediate header and FIN writes and an immediate attempt to
+acquire the private send queue permit. Pending capacity and queue
+waits still use their deadlines. The receive path is unchanged.
+
+The [paired comparison](evidence/mesh-mixed/h2-wave4-send-composition.json)
+used the checksum-verified lazy-capacity release and candidate
+`a99910203` for 32 matched four-second windows. Both used one
+authenticated H2 connection, eight workers, one RPC slot and seven
+bulk slots with the original byte and operation limits. Formatting,
+focused strict Clippy, six queue tests and nine authenticated H2
+socket tests passed. All windows verified 2,425,695 in-window
+operations and 256 in drain. The largest cohort used 81,011 of
+100,000 records.
+
+| Profile | Median isolated/shared rate, control → composition | Floors passed, control → composition | Median absolute rate change, shared / isolated |
+| --- | ---: | ---: | ---: |
+| Bulk upload | 93.23% → 92.10% | 1/4 → 0/4 | +0.38% / −0.31% |
+| Bulk download | 92.02% → 97.52% | 1/4 → 2/4 | −4.35% / +1.08% |
+
+Both builds cleared two of eight floors. The higher download ratio
+coincided with lower shared download throughput. The composition
+remains experimental and the frozen holdout stays open.
+
+
 ## Eight-stream holdout
 
 The split pool missed **1 of 32 latency limits** and
