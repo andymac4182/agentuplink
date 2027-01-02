@@ -7617,6 +7617,13 @@ The completed run used the fixture’s WebSocket-enabled environment.
 The UTC-only build had the same observed live stack as the control.
 The four-metric resource gate remains open.
 
+The UTC-only dependency change shipped at `27ec5682c`. The exact
+candidate passed the locked macOS workspace suite with 7,312 active
+tests. All 24 jobs passed on the merged revision, including the Linux
+M7 Redis acceptance job. The separate packaging and external-consumer
+smoke workflows passed as well.
+[Hosted CI](https://github.com/andymac4182/agentuplink/actions/runs/53244275766)
+
 #### Move the helper shutdown frame after the relay command
 
 Arm64 disassembly of the matched helper releases shows the relay's
