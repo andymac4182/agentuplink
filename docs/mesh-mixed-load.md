@@ -1561,5 +1561,8 @@ the control use `--include=Cargo.lock` so both binaries resolve the
 same local h2 source. The control is `ba61748d4` and the candidate
 is `b0121f1bf` in the experiment checkout.
 
-Workspace formatting and strict focused Clippy passed on the
-candidate. The socket suite and the matched comparison are pending.
+Workspace formatting, strict focused Clippy and all eight authenticated
+socket tests passed. The checks cover multiplexing and backpressure,
+GOAWAY and refusal, independent TLS configs, deadline extension,
+partial-write cancellation and progress on sibling streams. The
+matched throughput comparison is pending.
