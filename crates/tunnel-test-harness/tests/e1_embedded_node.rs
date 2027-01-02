@@ -8,7 +8,7 @@
 //!   certificate and closes any stream silent for [`LB_IDLE_SECONDS`].
 //! * three **Node hosts** (`e1_embedded_node/host.js`): an ordinary web
 //!   application with its own routes and a stub login, each embedding the
-//!   relay through `relay-napi` in cluster mode with a private UDP peer
+//!   relay through `relay-napi` in cluster mode with a private TCP and UDP peer
 //!   listener on loopback;
 //! * the real **`tunnel-authority serve`**: membership publisher and
 //!   checkpoint responder;
@@ -43,7 +43,7 @@
 use redis_transport::Request as RedisRequest;
 use std::{
     env, fs,
-    net::SocketAddr,
+    net::{SocketAddr, TcpListener, UdpSocket},
     path::{Path, PathBuf},
     process::ExitStatus,
     sync::Arc,
@@ -92,6 +92,9 @@ use common::{
     FixtureFiles, ProcessConfigFixture, RedisTlsProxy, base64_url, free_tcp_addr,
     parse_plaintext_upstream, relay_binary_path, toml_path, toml_string, wait_for_exit,
 };
+
+#[path = "common/listener_reservation.rs"]
+mod listener_reservation;
 
 type Gate<T = ()> = Result<T, String>;
 
@@ -199,11 +202,39 @@ async fn docker(args: &[&str]) -> Gate<String> {
     }
 }
 
+fn reserve_peer() -> Gate<(SocketAddr, (TcpListener, UdpSocket))> {
+    listener_reservation::reserve_listener(|address| {
+        let tcp = TcpListener::bind(address)?;
+        let udp = UdpSocket::bind(address)?;
+        Ok((tcp, udp))
+    })
+    .map_err(str::to_owned)
+}
+
+#[test]
+fn peer_listeners_reserve_both_protocols_until_handoff() {
+    let automatic = listener_reservation::automatic_ports().unwrap();
+    let (peer, reservation) = reserve_peer().unwrap();
+    let (sibling, sibling_reservation) = reserve_peer().unwrap();
+    assert!(!automatic.contains(&peer.port()));
+    assert_ne!(peer, sibling);
+    assert!(TcpListener::bind(peer).is_err());
+    assert!(UdpSocket::bind(peer).is_err());
+
+    drop(reservation);
+    let _tcp = TcpListener::bind(peer).unwrap();
+    let _udp = UdpSocket::bind(peer).unwrap();
+    assert!(TcpListener::bind(sibling).is_err());
+    assert!(UdpSocket::bind(sibling).is_err());
+    drop(sibling_reservation);
+}
+
 /// One Node host and the relay it embeds.
 struct Host {
     index: usize,
     port: u16,
     spec: ProcessSpec,
+    peer_reservation: Option<(TcpListener, UdpSocket)>,
     process: Option<ManagedProcess>,
 }
 
@@ -1255,6 +1286,9 @@ impl Deployment {
     async fn start_host(&mut self, index: usize) -> Gate {
         let host = &mut self.hosts[index];
         require(host.process.is_none(), "host already running")?;
+        // The embedded addon binds in the child. Hold both sockets through
+        // setup and release just this host's reservation before spawning it.
+        drop(host.peer_reservation.take());
         host.process = Some(
             ManagedProcess::spawn(format!("e1-host-{index}"), host.spec.clone())
                 .await
@@ -1646,14 +1680,14 @@ async fn deploy(
     let incarnation = INCARNATION.to_owned();
     let mut cluster =
         ClusterFixture::with_deployment(&pki, &deployment, &incarnation).map_err(text)?;
-    let peer_ports: Vec<u16> = cluster
+    let peers = cluster
         .nodes
         .iter()
-        .map(|node| node.addresses.udp.port())
-        .collect();
-    let ports = peer_ports
+        .map(|_| reserve_peer())
+        .collect::<Gate<Vec<_>>>()?;
+    let ports = peers
         .iter()
-        .map(u16::to_string)
+        .map(|(address, _)| address.port().to_string())
         .collect::<Vec<_>>()
         .join(", ");
 
@@ -1686,10 +1720,10 @@ async fn deploy(
         .to_owned();
     let now = Utc::now();
     let mut nodes = Vec::new();
-    for node in &cluster.nodes {
+    for (node, (peer, _)) in cluster.nodes.iter().zip(&peers) {
         let spki = node.peer_spki_fingerprint().map_err(text)?;
         nodes.push(json!({
-            "node_id": node.node_id, "peer_endpoint": node.addresses.udp.to_string(),
+            "node_id": node.node_id, "peer_endpoint": peer.to_string(),
             "server_name": "localhost",
             "keys": [{"key_id": format!("{}-key", node.node_id), "spki_sha256": spki,
                 "not_before": now - chrono::Duration::minutes(1),
@@ -1826,7 +1860,9 @@ async fn deploy(
 
     let mut hosts = Vec::new();
     let mut host_ports = Vec::new();
-    for (index, node_fixture) in cluster.nodes.iter_mut().enumerate() {
+    for (index, (node_fixture, (peer, reservation))) in
+        cluster.nodes.iter_mut().zip(peers).enumerate()
+    {
         let peer_cert = write(
             &format!("{}-peer.pem", node_fixture.node_id),
             node_fixture.peer_certificate_chain_pem().as_bytes(),
@@ -1839,7 +1875,7 @@ async fn deploy(
         let rendered = ProcessConfigFixture {
             consumer_bind: node_fixture.addresses.tcp,
             device_bind: node_fixture.addresses.tcp,
-            peer_bind: node_fixture.addresses.udp,
+            peer_bind: peer,
             redis_url: &relay_redis,
             namespace,
             deployment_id: &deployment,
@@ -1878,7 +1914,7 @@ async fn deploy(
             ),
         )
         .replace(
-            &format!("allowed_ports = [{}]", node_fixture.addresses.udp.port()),
+            &format!("allowed_ports = [{}]", peer.port()),
             &format!("allowed_ports = [{ports}]"),
         );
         // An embedded relay opens no public listener and holds no listener
@@ -1939,6 +1975,7 @@ async fn deploy(
             index,
             port,
             spec,
+            peer_reservation: Some(reservation),
             process: None,
         });
     }
