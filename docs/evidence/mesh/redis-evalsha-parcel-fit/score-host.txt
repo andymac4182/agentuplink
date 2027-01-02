@@ -1,0 +1,10 @@
+Exact score window and platform
+Sat Jan  2 09:36:21 UTC 2027
+arm64
+27.0
+Redis server v=8.10.3 sha=00000000:1 malloc=libc bits=64 build=8322dd68b29d6d09
+OpenSSL 3.6.4 25 Aug 2026 (Library: OpenSSL 3.6.4 25 Aug 2026)
+MallocNanoZone=0
+Sat Jan  2 09:39:55 UTC 2027
+16 accepted arms, 393216 verified exchanges, 16 namespace deletions, 32 clear process boundary checks.
+Zero warm-up rechecks. The six sealed release binary hashes matched the earlier instrumented comparison.

@@ -8172,8 +8172,8 @@ The selected group covers allocations in Rust Vec growth beneath the
 prepared-script encoder. Both arms selected 15 live allocations at
 the open barrier and zero at readiness. The candidate saves 1,024
 tracked bytes per selected allocation. Allocation stacks for caller and
-return-slot objects are outside this group. The matched uninstrumented
-resource comparison remains pending.
+return-slot objects are outside this group. The standard comparison
+below measures the same executables without allocation instrumentation.
 
 Apply the patch to `e3ebfcbde` and build the locked relay release via
 MBX. Use the commands in the preceding attribution section twice to
@@ -8218,3 +8218,33 @@ root and the same pinned binary directories under a two-CPU MBX reservation.
 
 [Phase samples](evidence/mesh/relay-actor-in-place/phases.jsonl)
 [Host and binary pins](evidence/mesh/relay-actor-in-place/host.txt)
+
+### Score the shared Redis EVALSHA parcel on the physical Mac
+
+The [standard paired score](evidence/mesh/redis-evalsha-parcel-fit/paired.csv)
+compares `85cd3ea72` with exact published `e3ebfcbde` on both
+authenticated workloads. The same exit and MCP fixture executables
+ran in every arm. Four alternating pairs per size verified 393,216
+exchanges, with one worker per server and 512 exchanges per stream.
+All 16 disposable Redis namespaces were deleted. The 32 boundary
+process checks were clear and no arm needed a warm-up queue recheck.
+
+| Workload | Instructions/exchange | Switches/exchange | Live open heap bytes | Touched stack KiB | Exchanges/s | p99 ms |
+|---|---:|---:|---:|---:|---:|---:|
+| 32 × 16 KiB | 641,784 → 641,603 | 0.764 → 0.754 | 2,015,072 → 1,992,816 | 240 → 240 | 17,580 → 17,542 | 1.911 → 2.020 |
+| 64 × 1 KiB | 177,444 → 178,576 | 0.933 → 0.942 | 2,538,608 → 2,530,944 | 240 → 240 | 29,370 → 29,278 | 2.111 → 2.110 |
+
+Live open heap was lower in every pair, with median savings of
+22,256 and 7,664 bytes. Ready heap fell by 240 bytes at both sizes.
+Small-message instructions rose in all four pairs, by 0.64% at the
+median. Large-message median p99 rose 5.7%. The candidate remains
+experimental.
+
+Use the exact scored binaries and run
+`scripts/auth_resource_pair.py BASE_BINS CANDIDATE_BINS --pairs 4`
+under a two-CPU MBX reservation. Reproduce the recorded summary with
+`scripts/compare_auth_resources.py`, the paired CSV, and
+`base candidate --pairs 4 --workers 1 --case 32 16384 512 --case 64 1024 512`.
+
+[Checker output](evidence/mesh/redis-evalsha-parcel-fit/comparison.txt)
+[Host and process checks](evidence/mesh/redis-evalsha-parcel-fit/score-host.txt)
