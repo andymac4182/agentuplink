@@ -1,0 +1,34 @@
+control
+100566a40: d10703ff    	sub	sp, sp, #0x1c0
+100566a44: a9196ffc    	stp	x28, x27, [sp, #0x190]
+100566a48: a91a4ff4    	stp	x20, x19, [sp, #0x1a0]
+100566a4c: a91b7bfd    	stp	x29, x30, [sp, #0x1b0]
+100566a50: 9106c3fd    	add	x29, sp, #0x1b0
+100566a54: 9414073c    	bl	0x100a68744 <__RNvNtCsfoSEzK1yoQ1_12tunnel_relay7threads10processors>
+100566a58: 9101c3e8    	add	x8, sp, #0x70
+100566a5c: 9414081d    	bl	0x100a68ad0 <__RNvNtCsfoSEzK1yoQ1_12tunnel_relay7threads7runtime>
+100566a60: f9403be8    	ldr	x8, [sp, #0x70]
+100566a64: f100091f    	cmp	x8, #0x2
+100566a68: 54000321    	b.ne	0x100566acc <__RNvCslqZ5AZch8pG_12tunnel_relay4main+0x8c>
+100566a6c: f9403fe8    	ldr	x8, [sp, #0x78]
+100566a70: f9002fe8    	str	x8, [sp, #0x58]
+100566a74: 910163e8    	add	x8, sp, #0x58
+100566a78: 9000d4c9    	adrp	x9, 0x101ffe000 <__RNvXs20_NtNtCsaHfKWZq67oM_4core3str4iterNtB6_11EscapeDebugNtNtBa_3fmt7Display3fmt+0x340>
+100566a7c: 913ef129    	add	x9, x9, #0xfbc
+candidate
+100566c6c: d10383ff    	sub	sp, sp, #0xe0
+100566c70: a90c4ff4    	stp	x20, x19, [sp, #0xc0]
+100566c74: a90d7bfd    	stp	x29, x30, [sp, #0xd0]
+100566c78: 910343fd    	add	x29, sp, #0xd0
+100566c7c: 941406e2    	bl	0x100a68804 <__RNvNtCsfoSEzK1yoQ1_12tunnel_relay7threads10processors>
+100566c80: 910183e8    	add	x8, sp, #0x60
+100566c84: 941407c3    	bl	0x100a68b90 <__RNvNtCsfoSEzK1yoQ1_12tunnel_relay7threads7runtime>
+100566c88: f94033e8    	ldr	x8, [sp, #0x60]
+100566c8c: f100091f    	cmp	x8, #0x2
+100566c90: 54000341    	b.ne	0x100566cf8 <__RNvCslqZ5AZch8pG_12tunnel_relay4main+0x8c>
+100566c94: f94037e8    	ldr	x8, [sp, #0x68]
+100566c98: f9002fe8    	str	x8, [sp, #0x58]
+100566c9c: 910163e8    	add	x8, sp, #0x58
+100566ca0: b000d4c9    	adrp	x9, 0x101fff000 <__RNvXs3_NtCsaHfKWZq67oM_4core4bstrNtB5_7ByteStrNtNtB7_3fmt7Display3fmt+0x480>
+100566ca4: 9101f129    	add	x9, x9, #0x7c
+100566ca8: a90027e8    	stp	x8, x9, [sp]

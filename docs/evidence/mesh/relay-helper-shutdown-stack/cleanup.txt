@@ -1,0 +1,3 @@
+Phase fixtures 8/8 deleted their disposable Redis namespaces.
+The CLI rotation fixture deleted its own namespace and the relay exited 0.
+Final fixture cleanup observed at 2027-01-02T13:43:32+10:00.

@@ -7630,9 +7630,40 @@ The [shutdown patch](experiments/transient-tls-helper-shutdown-stack.patch)
 puts the existing helper join and runtime teardown in a separate
 non-inlined call, entered after the relay command returns. It applies to
 `2fa17eb8b` and retains the shared five-second shutdown deadline.
-Formatting passed on scratch `3f4e0d358`. Focused Clippy was interrupted
-for concurrent builds. The release build, phase comparison and CLI
-shutdown check are pending.
+Formatting, strict focused Clippy and the locked optimized build passed
+on scratch `3f4e0d358aad8759998ba162689a41e105196a2b`.
+
+The [release prologue](evidence/mesh/relay-helper-shutdown-stack/shutdown-main-prologues.txt)
+returns to a 224-byte `main` stack reservation. The
+[untimed phase samples](evidence/mesh/relay-helper-shutdown-stack/phases.jsonl)
+verified 6,144 exchanges in eight fixtures, with two pairs per frozen
+workload size and 16 rounds per stream. Both builds measured 144 KiB
+on the relay at listening and 160 KiB from authenticated readiness
+through stream closure. The relay's main stack measured 128 KiB in
+both arms, and the exit measured 64 KiB once attached. These observations
+used per-thread stack snapshots during ordinary concurrent validation.
+They did not find a reduction in touched stack from this split.
+
+The candidate passed [17 CLI parity checks](evidence/mesh/relay-helper-shutdown-stack/cli-parity.txt),
+verified 496 echoes across [three scheduled rotations](evidence/mesh/relay-helper-shutdown-stack/cli-rotation.json)
+on one authenticated session, and exited cleanly when the fixture shut
+it down. The wrapper's final check looked for all nine Redis cleanup
+receipts in the phase log. Eight were in that log and the rotation
+receipt was in the CLI output. The corrected checks verified
+[all nine cleanups](evidence/mesh/relay-helper-shutdown-stack/cleanup.txt).
+The helper and the shutdown split remain experimental.
+
+Run the existing [startup phase sampler](../scripts/auth_resource_startup_stacks.py)
+for each workload with `--pairs 2 --streams 32` or `--pairs 2 --streams 64`
+and both arms' three helper profile flags from the previous section.
+Add `--require-clean-shutdown` to the CLI rotation smoke command.
+[Binaries and host pins](evidence/mesh/relay-helper-shutdown-stack/host.txt)
+[SHA-256 manifest](evidence/mesh/relay-helper-shutdown-stack/binaries.sha256)
+
+```sh
+python3 -IB docs/experiments/relay-helper-shutdown-prologues.py \
+  PINNED_CONTROL/tunnel-relay PINNED_CANDIDATE/tunnel-relay '12tunnel_relay4main$'
+```
 
 ### Keep uninstalled carrier sockets in their existing allocation
 

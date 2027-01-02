@@ -61,6 +61,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("repo", type=Path)
     parser.add_argument("binaries", type=Path)
+    parser.add_argument(
+        "--require-clean-shutdown", action="store_true",
+        help="require an orderly relay CLI exit during fixture cleanup",
+    )
     args = parser.parse_args()
     if (os.environ.get("TOKIO_WORKER_THREADS"), os.environ.get("AGENTUPLINK_PROFILE_TLS_HELPER")) != ("1", "1"):
         parser.error("requires one runtime worker and the optional TLS helper")
@@ -71,6 +75,10 @@ def main():
     with patch.object(echo.soak, "Stack", partial(echo.soak.Stack, rotation=rotation)):
         with echo.fixture(args.binaries, 4 * 1024**2) as stack:
             result = asyncio.run(verify_rotations(profile, stack))
+    if args.require_clean_shutdown:
+        if stack.relay.returncode != 0:
+            raise RuntimeError(f"relay fixture stopped with status {stack.relay.returncode}")
+        result["relay_shutdown_exit"] = stack.relay.returncode
     print(json.dumps(result | {"rotation_seconds": list(rotation)}, sort_keys=True))
 
 

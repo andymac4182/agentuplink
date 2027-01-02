@@ -1,0 +1,17 @@
+matched default help exit=0
+matched --help exit=0
+matched -h exit=0
+matched serve exit=0
+matched serve exit=0
+matched check-serve-config exit=0
+matched check-credentials exit=0
+matched recover exit=0
+matched initialize exit=0
+matched no-such-command exit=1
+matched serve exit=1
+matched serve exit=1
+matched serve exit=1
+matched serve exit=1
+matched check-serve-config exit=1
+matched check-credentials exit=1
+matched recover exit=1
