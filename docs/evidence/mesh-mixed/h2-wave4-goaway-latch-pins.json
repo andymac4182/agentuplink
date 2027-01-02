@@ -1,0 +1,25 @@
+{
+  "binary_pins": {
+    "release_conditional": {
+      "revision": "4a835cf670f8493e89cae2e8abd9f7c282639acb",
+      "sha256": "f697805a271257e483fe407646f15c7beeef97f02a91391fb2670a1787cd7df3"
+    },
+    "release_unconditional": {
+      "revision": "8c170feeb1fda2656e9f6fdf3975c8dc85f3f961",
+      "sha256": "97e80904503a9aa986a6bb9550936296c89254e29c6a1d0d3d5b864eb314dd8a"
+    }
+  },
+  "build_finished_utc": "2027-01-02T04:50:00Z",
+  "focused_checks": {
+    "authenticated_tcp_tests": 4,
+    "format": true,
+    "goaway_library_tests": 5,
+    "strict_clippy": true
+  },
+  "includes_no_active_transport_stream_goaway": true,
+  "patch_sha256": {
+    "h2-wave4-goaway-latch-agentuplink.patch": "7c063b27e704db32d953e1cd576a61ca75c60876ef80a6363e82a88a98ffdc9b",
+    "h2-wave4-goaway-latch-dependency.patch": "0538687d4a3817300359e31a491fce3a273e92706dc7c13a8fac6acd3f1f1bea"
+  },
+  "score": "pending"
+}

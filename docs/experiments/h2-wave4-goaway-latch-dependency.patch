@@ -1,0 +1,20 @@
+--- a/src/proto/connection.rs
++++ b/src/proto/connection.rs
+@@ -44,0 +45,3 @@
++    // Keep the peer signal after the terminal error is consumed.
++    received_go_away: bool,
++
+@@ -74,0 +78,2 @@
++
++    received_go_away: &'a mut bool,
+@@ -172,0 +178 @@
++                received_go_away: false,
+@@ -458,0 +465 @@
++            received_go_away,
+@@ -467,0 +475 @@
++            received_go_away,
+@@ -627,0 +636 @@
++                *self.received_go_away = true;
+@@ -674 +683 @@
+-        self.inner.error.is_some()
++        self.inner.received_go_away

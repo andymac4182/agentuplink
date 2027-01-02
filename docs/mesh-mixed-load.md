@@ -1471,3 +1471,31 @@ was 79,492, below the recorder cap.
 The driver prototype cleared one of the eight frozen throughput
 floors. The full 14-profile holdout remains open.
 [Quiet repeat](evidence/mesh-mixed/h2-wave4-goaway-driver.json)
+
+#### Preserve accepted GOAWAY after terminal completion
+
+A connection with no live H2 stream can accept a graceful GOAWAY and
+return from the driver’s terminal poll before local checkout sees it.
+h2 consumes the received frame while producing the terminal result.
+In the follow-up, the
+[dependency patch](experiments/h2-wave4-goaway-latch-dependency.patch)
+retains a bit after accepting the remote frame. The
+[Agent Uplink patch](experiments/h2-wave4-goaway-latch-agentuplink.patch)
+publishes the event from the driver on both pending and terminal
+polls, including while driving the initial PING. Blocked checkouts
+observe the existing notification. The waiter counter and its
+synchronous sender probe can be removed. Direct pool and retirement
+probes remain available.
+
+Apply these follow-up patches with `git apply --unidiff-zero` after
+the two driver patches above. Both binaries use the dependency
+latch. The conditional control still only publishes a pending
+GOAWAY for registered H2 waiters. The unconditional candidate also
+publishes an accepted terminal GOAWAY.
+
+Formatting, strict focused Clippy, five GOAWAY library tests and
+four authenticated TCP tests passed. The library regression covers
+a held local permit with no active H2 stream, a live stream that can
+finish, early and late waiters, and retirement. Both optimized
+binaries are [checksum-pinned](evidence/mesh-mixed/h2-wave4-goaway-latch-pins.json).
+The matched throughput comparison is pending.

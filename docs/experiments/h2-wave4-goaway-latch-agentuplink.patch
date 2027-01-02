@@ -1,0 +1,123 @@
+diff --git a/crates/tunnel-transport/src/peer/connection.rs b/crates/tunnel-transport/src/peer/connection.rs
+index c7c73fa5d..5d409ceff 100644
+--- a/crates/tunnel-transport/src/peer/connection.rs
++++ b/crates/tunnel-transport/src/peer/connection.rs
+@@ -388 +387,0 @@ pub(super) struct ClientConnectionEvents {
+-    pub(super) waiting_h2: AtomicUsize,
+@@ -415,14 +413,0 @@ impl ClientConnectionEvents {
+-
+-    pub(super) fn register_h2_wait(&self) -> WaitingH2<'_> {
+-        self.waiting_h2.fetch_add(1, Ordering::Relaxed);
+-        WaitingH2(&self.waiting_h2)
+-    }
+-}
+-
+-/// The H2 driver only needs to inspect its sender while checkouts wait.
+-pub(super) struct WaitingH2<'a>(&'a AtomicUsize);
+-
+-impl Drop for WaitingH2<'_> {
+-    fn drop(&mut self) {
+-        self.0.fetch_sub(1, Ordering::Relaxed);
+-    }
+@@ -741,12 +725,0 @@ impl ClientConnection {
+-        let _waiting = match &self.sender {
+-            RequestSender::Http2 { sender } => {
+-                // Register before checking h2. A GOAWAY is either
+-                // already recorded or the driver sees this waiter
+-                // after processing the frame under that same lock.
+-                let waiting = self.phase.register_h2_wait();
+-                observe_h2_goaway(sender, &self.phase);
+-                Some(waiting)
+-            }
+-            #[cfg(feature = "http3")]
+-            RequestSender::Http3 { .. } => None,
+-        };
+@@ -828,2 +801,2 @@ impl ClientConnection {
+-        // Without a waiting open the h2 driver may have processed GOAWAY
+-        // without publishing it to the connection phase.
++        // The sender can see a GOAWAY while the H2 driver is still
++        // polling, before the driver publishes it to the connection phase.
+diff --git a/crates/tunnel-transport/src/peer/tcp.rs b/crates/tunnel-transport/src/peer/tcp.rs
+index 02c8633e7..dbf96dc34 100644
+--- a/crates/tunnel-transport/src/peer/tcp.rs
++++ b/crates/tunnel-transport/src/peer/tcp.rs
+@@ -1271,4 +1271 @@ where
+-    if result.is_pending()
+-        && phase.waiting_h2.load(Ordering::Relaxed) != 0
+-        && driver.has_received_go_away()
+-    {
++    if driver.has_received_go_away() {
+@@ -1312 +1309 @@ pub(super) async fn start_client(
+-            Pin::new(&mut connection).poll(context).map(|ended| {
++            poll_client_driver(&mut connection, &phase, context).map(|ended| {
+diff --git a/crates/tunnel-transport/src/peer/tcp_tests.rs b/crates/tunnel-transport/src/peer/tcp_tests.rs
+index 28181cbf6..a344c79b8 100644
+--- a/crates/tunnel-transport/src/peer/tcp_tests.rs
++++ b/crates/tunnel-transport/src/peer/tcp_tests.rs
+@@ -546 +546,8 @@ async fn check_queued_h2_goaway() {
+-    for (before, retire) in [(true, false), (false, false), (true, true), (false, true)] {
++    for (active, before, retire) in [
++        (true, true, false),
++        (true, false, false),
++        (true, true, true),
++        (true, false, true),
++        (false, true, false),
++        (false, false, false),
++    ] {
+@@ -599,4 +606,10 @@ async fn check_queued_h2_goaway() {
+-        let _open = sender
+-            .open(Request::get("https://peer/").body(()).unwrap())
+-            .await
+-            .unwrap();
++        let _open = if active {
++            Some(
++                sender
++                    .open(Request::get("https://peer/").body(()).unwrap())
++                    .await
++                    .unwrap(),
++            )
++        } else {
++            None
++        };
+@@ -613 +625,0 @@ async fn check_queued_h2_goaway() {
+-            assert_eq!(c.phase.waiting_h2.load(Ordering::Relaxed), 1);
+@@ -618,2 +630,4 @@ async fn check_queued_h2_goaway() {
+-        // NO_ERROR with last stream 1. Do not finish the open request.
+-        far.write_all(&[0, 0, 8, 7, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0])
++        // A live stream keeps the driver pending after the peer drains.
++        // Without a live stream the driver can consume GOAWAY while closing.
++        let last_stream = u8::from(active);
++        far.write_all(&[0, 0, 8, 7, 0, 0, 0, 0, 0, 0, 0, 0, last_stream, 0, 0, 0, 0])
+@@ -623,2 +637,7 @@ async fn check_queued_h2_goaway() {
+-        assert!(driver.as_mut().poll(&mut cx).is_pending());
+-        assert_eq!(c.phase().remote_goaway(), !before);
++        let result = driver.as_mut().poll(&mut cx);
++        if active {
++            assert!(result.is_pending());
++        } else {
++            assert!(matches!(result, Poll::Ready(Ok(()))), "{result:?}");
++        }
++        assert!(c.phase().remote_goaway());
+@@ -633,2 +652,2 @@ async fn check_queued_h2_goaway() {
+-            // A preferred link replaces this one after h2 has received the
+-            // frame. With no waiter yet, only the sender knows about it.
++            // A preferred link replaces this one after the driver recorded
++            // the peer's GOAWAY.
+@@ -643 +661,0 @@ async fn check_queued_h2_goaway() {
+-        assert_eq!(c.phase.waiting_h2.load(Ordering::Relaxed), 0);
+diff --git a/crates/tunnel-transport/src/peer/tests.rs b/crates/tunnel-transport/src/peer/tests.rs
+index 58eed2925..55f17deaa 100644
+--- a/crates/tunnel-transport/src/peer/tests.rs
++++ b/crates/tunnel-transport/src/peer/tests.rs
+@@ -1285,4 +1285 @@ async fn goaway_registration_survives_cancellation_and_late_waiters() {
+-    let wait = || async {
+-        let _waiting = state.register_h2_wait();
+-        remote_goaway_observed(&state).await;
+-    };
++    let wait = || remote_goaway_observed(&state);
+@@ -1294 +1290,0 @@ async fn goaway_registration_survives_cancellation_and_late_waiters() {
+-        assert_eq!(state.waiting_h2.load(Ordering::Relaxed), 2);
+@@ -1296 +1291,0 @@ async fn goaway_registration_survives_cancellation_and_late_waiters() {
+-    assert_eq!(state.waiting_h2.load(Ordering::Relaxed), 1);
+@@ -1304 +1298,0 @@ async fn goaway_registration_survives_cancellation_and_late_waiters() {
+-    assert_eq!(state.waiting_h2.load(Ordering::Relaxed), 0);
