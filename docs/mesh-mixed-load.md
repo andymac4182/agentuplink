@@ -1421,3 +1421,36 @@ guard. Positive throughput changes below mean the candidate was faster.
 
 The candidate remains experimental. The original 95% floor and full holdout
 remain open. [Pinned binaries and paired results](evidence/mesh-mixed/h2-wave4-receive-credit.json)
+
+### Observe GOAWAY in the native H2 driver
+
+The [h2 dependency patch](experiments/h2-wave4-goaway-driver-dependency.patch)
+exposes whether the connection driver has accepted a remote GOAWAY.
+The [Agent Uplink patch](experiments/h2-wave4-goaway-driver-agentuplink.patch)
+uses that driver-owned state after a pending driver poll when a stream
+checkout is waiting. This avoids taking the sender lock to inspect
+GOAWAY on those polls. Checkout registration, a late waiter’s direct
+sender check, local retirement, and terminal driver outcomes keep their
+existing behavior. Apply each patch with `git apply --unidiff-zero`.
+The Agent Uplink base is `d8c454321`, and both arms used the same local
+`h2 0.4.21` dependency with only the accessor added.
+
+Formatting, strict focused Clippy, the duplex waiter-order test and
+four authenticated TCP tests passed. The TCP tests include a live
+GOAWAY while stream checkouts are blocked. Two 32-window batches
+verified 4,760,898 in-window operations and 511 during drain. One
+Cargo invocation overlapped each batch. Both owners reported their
+compilers were waiting on the MBX reservation. The batches are
+diagnostic and count for no acceptance floors.
+
+| Batch and workload | Control median isolated/shared | Driver median isolated/shared | Pairs at 95%, control to driver |
+| --- | ---: | ---: | ---: |
+| First, upload | 93.15% | 92.98% | 0 to 1 of 4 |
+| First, download | 92.09% | 96.63% | 1 to 3 of 4 |
+| Second, upload | 92.83% | 88.06% | 1 to 1 of 4 |
+| Second, download | 93.21% | 91.99% | 0 to 1 of 4 |
+
+The first batch’s isolated download throughput rose 2.19% by paired
+median. The second batch’s isolated download throughput fell 0.10%
+and isolated upload fell 4.38%. The prototype remains experimental.
+[Binary pins, overlap observations and paired results](evidence/mesh-mixed/h2-wave4-goaway-driver-diagnostic.json)

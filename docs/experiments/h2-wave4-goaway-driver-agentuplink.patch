@@ -1,0 +1,91 @@
+diff --git a/crates/tunnel-transport/src/peer.rs b/crates/tunnel-transport/src/peer.rs
+index 2d0eaa673..f3fdae8d9 100644
+--- a/crates/tunnel-transport/src/peer.rs
++++ b/crates/tunnel-transport/src/peer.rs
+@@ -77 +77 @@ use connection::{
+-    observe_h2_goaway, spawn_pin_watcher,
++    spawn_pin_watcher,
+diff --git a/crates/tunnel-transport/src/peer/client.rs b/crates/tunnel-transport/src/peer/client.rs
+index 4ec8579ae..1ddec2f24 100644
+--- a/crates/tunnel-transport/src/peer/client.rs
++++ b/crates/tunnel-transport/src/peer/client.rs
+@@ -34 +34 @@ use super::{
+-    map_probe_error, observe_h2_goaway, spawn_pin_watcher, tcp, with_checkout_deadline,
++    map_probe_error, spawn_pin_watcher, tcp, with_checkout_deadline,
+@@ -676,0 +677 @@ impl PeerClient {
++                phase.clone(),
+@@ -682,3 +682,0 @@ impl PeerClient {
+-        let phase = phase.clone();
+-        let probe = sender.clone();
+-        let mut driver = driver;
+@@ -686,11 +683,0 @@ impl PeerClient {
+-            // The H2 connection can accept GOAWAY and remain pending until
+-            // admitted streams finish. Only inspect it when a request is
+-            // queued, after a real driver poll. Terminal results have their
+-            // own wakeup via TcpLink::closed.
+-            let driver = std::future::poll_fn(move |cx| {
+-                let result = driver.as_mut().poll(cx);
+-                if result.is_pending() && phase.waiting_h2.load(Ordering::Relaxed) != 0 {
+-                    observe_h2_goaway(&probe, &phase);
+-                }
+-                result
+-            });
+diff --git a/crates/tunnel-transport/src/peer/tcp.rs b/crates/tunnel-transport/src/peer/tcp.rs
+index c0da099fb..02c8633e7 100644
+--- a/crates/tunnel-transport/src/peer/tcp.rs
++++ b/crates/tunnel-transport/src/peer/tcp.rs
+@@ -62,3 +62,4 @@ use super::{
+-    SharedPeerPins, VerifyPinSnapshot, drain_peer_tasks_without_recording_task_errors,
+-    join_handle_until, join_handle_until_bounded, map_probe_error, request_outcome,
+-    spawn_pin_watcher, stream_budgets,
++    SharedPeerPins, VerifyPinSnapshot,
++    connection::{ClientConnectionEvent, ClientConnectionEvents, publish_client_connection_event},
++    drain_peer_tasks_without_recording_task_errors, join_handle_until, join_handle_until_bounded,
++    map_probe_error, request_outcome, spawn_pin_watcher, stream_budgets,
+@@ -1260,0 +1262,18 @@ type ClientDriver = Pin<Box<dyn Future<Output = Result<(), PeerTransportError>>
++fn poll_client_driver<S>(
++    driver: &mut h2::client::Connection<S, Bytes>,
++    phase: &ClientConnectionEvents,
++    cx: &mut Context<'_>,
++) -> Poll<Result<(), h2::Error>>
++where
++    S: AsyncRead + AsyncWrite + Unpin,
++{
++    let result = Pin::new(&mut *driver).poll(cx);
++    if result.is_pending()
++        && phase.waiting_h2.load(Ordering::Relaxed) != 0
++        && driver.has_received_go_away()
++    {
++        publish_client_connection_event(phase, ClientConnectionEvent::RemoteGoAway);
++    }
++    result
++}
++
+@@ -1272,0 +1292 @@ pub(super) async fn start_client(
++    phase: Arc<ClientConnectionEvents>,
+@@ -1308,0 +1329,2 @@ pub(super) async fn start_client(
++    let connection =
++        std::future::poll_fn(move |cx| poll_client_driver(&mut connection, &phase, cx));
+diff --git a/crates/tunnel-transport/src/peer/tcp_tests.rs b/crates/tunnel-transport/src/peer/tcp_tests.rs
+index 2a9881459..28181cbf6 100644
+--- a/crates/tunnel-transport/src/peer/tcp_tests.rs
++++ b/crates/tunnel-transport/src/peer/tcp_tests.rs
+@@ -521 +521 @@ async fn check_queued_h2_goaway() {
+-    use super::super::{ClientConnection, PeerLink, RequestSender, observe_h2_goaway};
++    use super::super::{ClientConnection, PeerLink, RequestSender};
+@@ -587 +586,0 @@ async fn check_queued_h2_goaway() {
+-        let probe = sender.clone();
+@@ -589 +588 @@ async fn check_queued_h2_goaway() {
+-        let mut driver = Box::pin(handshake.driver);
++        let mut connection = handshake.driver;
+@@ -591,5 +590 @@ async fn check_queued_h2_goaway() {
+-            let result = driver.as_mut().poll(cx);
+-            if result.is_pending() && phase.waiting_h2.load(Ordering::Relaxed) != 0 {
+-                observe_h2_goaway(&probe, &phase);
+-            }
+-            result
++            poll_client_driver(&mut connection, &phase, cx)
+@@ -1079,0 +1075 @@ async fn pending_ping(late: Option<Duration>) {
++        Arc::default(),
+@@ -1171,0 +1168 @@ async fn a_peer_that_has_just_been_heard_again_is_not_silent() {
++        Arc::default(),

@@ -1,0 +1,17 @@
+--- a/src/proto/connection.rs
++++ b/src/proto/connection.rs
+@@ -672,0 +673,4 @@
++    pub(crate) fn has_received_go_away(&self) -> bool {
++        self.inner.error.is_some()
++    }
++
+--- a/src/client.rs
++++ b/src/client.rs
+@@ -1429,0 +1430,7 @@
++    }
++
++    /// Whether the connection has processed a GOAWAY from the peer.
++    ///
++    /// Earlier streams can still finish after this becomes true.
++    pub fn has_received_go_away(&self) -> bool {
++        self.inner.has_received_go_away()

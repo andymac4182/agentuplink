@@ -1,0 +1,1003 @@
+{
+  "batches": [
+    {
+      "acceptance_eligible": false,
+      "binary_pins": {
+        "release_driver": {
+          "revision": "4a835cf670f8493e89cae2e8abd9f7c282639acb",
+          "sha256": "ffbe59baea016695525081953c446407e1979b1ddd4510356c47e6f03ae1f4e7"
+        },
+        "release_probe": {
+          "revision": "7bd8f07027ca64abc6ccbc732fa28c01e5cdd9f6",
+          "sha256": "52e12733753273c92a636c8bef2a0e2a5f2cd73347fc2ef45b9a8e742dafc195"
+        }
+      },
+      "completed_at": "2027-01-02T04:20:24Z",
+      "drain_verified": 256,
+      "frozen_policy_sha256": "77c66769c99bb97a83f8ccce9646ea39f0835c025c18251b4176d856aa4fc1e0",
+      "in_window_verified": 2380118,
+      "loopback_runner": {
+        "revision": "27ec5682caed62b365fc287f4196adb4f2d0c2d2",
+        "sha256": "75774ee782397fe3fae7ee87927c62ad4880e710479decfc43c78b122daa3fff"
+      },
+      "maximum_verified_cohort": 78433,
+      "measurement_runner_sha256": "fb1ce3c4e55a3d666b7af47518dec9eabba56c3456dba61a12fbbb1c769362f2",
+      "overlap": {
+        "cargo_pid": 61983,
+        "compiled_while_reserved": false,
+        "reported_waiting_under_mbx": true,
+        "started_test_fixture": false
+      },
+      "results": [
+        {
+          "floor": 0.95,
+          "profile": "bulk-up",
+          "rates": {
+            "release_driver": {
+              "isolated": 578658304.0,
+              "shared": 639696896.0
+            },
+            "release_probe": {
+              "isolated": 584196096.0,
+              "shared": 642056192.0
+            }
+          },
+          "ratios": {
+            "release_driver": 0.904582010039955,
+            "release_probe": 0.9098831274880065
+          },
+          "repeat": 1
+        },
+        {
+          "floor": 0.95,
+          "profile": "bulk-down",
+          "rates": {
+            "release_driver": {
+              "isolated": 586907648.0,
+              "shared": 598220800.0
+            },
+            "release_probe": {
+              "isolated": 579231744.0,
+              "shared": 625360896.0
+            }
+          },
+          "ratios": {
+            "release_driver": 0.9810886682642931,
+            "release_probe": 0.9262359506405722
+          },
+          "repeat": 1
+        },
+        {
+          "floor": 0.95,
+          "profile": "bulk-down",
+          "rates": {
+            "release_driver": {
+              "isolated": 569614336.0,
+              "shared": 607887360.0
+            },
+            "release_probe": {
+              "isolated": 590159872.0,
+              "shared": 615768064.0
+            }
+          },
+          "ratios": {
+            "release_driver": 0.9370392830671788,
+            "release_probe": 0.9584126012744955
+          },
+          "repeat": 2
+        },
+        {
+          "floor": 0.95,
+          "profile": "bulk-up",
+          "rates": {
+            "release_driver": {
+              "isolated": 606633984.0,
+              "shared": 623460352.0
+            },
+            "release_probe": {
+              "isolated": 582049792.0,
+              "shared": 622747648.0
+            }
+          },
+          "ratios": {
+            "release_driver": 0.973011326308044,
+            "release_probe": 0.9346479169681264
+          },
+          "repeat": 2
+        },
+        {
+          "floor": 0.95,
+          "profile": "bulk-up",
+          "rates": {
+            "release_driver": {
+              "isolated": 582082560.0,
+              "shared": 628269056.0
+            },
+            "release_probe": {
+              "isolated": 594649088.0,
+              "shared": 626204672.0
+            }
+          },
+          "ratios": {
+            "release_driver": 0.9264861199848747,
+            "release_probe": 0.9496081945552779
+          },
+          "repeat": 3
+        },
+        {
+          "floor": 0.95,
+          "profile": "bulk-down",
+          "rates": {
+            "release_driver": {
+              "isolated": 625737728.0,
+              "shared": 642457600.0
+            },
+            "release_probe": {
+              "isolated": 582483968.0,
+              "shared": 641138688.0
+            }
+          },
+          "ratios": {
+            "release_driver": 0.9739751354797578,
+            "release_probe": 0.9085147705202903
+          },
+          "repeat": 3
+        },
+        {
+          "floor": 0.95,
+          "profile": "bulk-down",
+          "rates": {
+            "release_driver": {
+              "isolated": 602071040.0,
+              "shared": 628113408.0
+            },
+            "release_probe": {
+              "isolated": 584245248.0,
+              "shared": 638107648.0
+            }
+          },
+          "ratios": {
+            "release_driver": 0.9585387484675378,
+            "release_probe": 0.9155904177471949
+          },
+          "repeat": 4
+        },
+        {
+          "floor": 0.95,
+          "profile": "bulk-up",
+          "rates": {
+            "release_driver": {
+              "isolated": 597655552.0,
+              "shared": 640548864.0
+            },
+            "release_probe": {
+              "isolated": 592887808.0,
+              "shared": 638623744.0
+            }
+          },
+          "ratios": {
+            "release_driver": 0.933036627788009,
+            "release_probe": 0.9283835960850212
+          },
+          "repeat": 4
+        }
+      ],
+      "scope": "Driver-owned native H2 GOAWAY observation while a checkout waits",
+      "settings": {
+        "bulk_bytes": 32768,
+        "bulk_slots": 7,
+        "connection_receive_window": 8388608,
+        "connections": 1,
+        "duration_s": 4,
+        "minimum_samples": 100,
+        "offered_bulk_workers": 8,
+        "phase_probes": false,
+        "prefetch": false,
+        "queue_slots": 64,
+        "rpc_slots": 1,
+        "runtime_workers_per_process": 2,
+        "seed": 741,
+        "streams": 8,
+        "toolchain": "rustc-1.100.1",
+        "transport": "authenticated native HTTP/2",
+        "warm_ms": 0
+      },
+      "started_at": "2027-01-02T04:18:10Z",
+      "trials": [
+        {
+          "binary": "release_probe",
+          "drain_verified": 8,
+          "in_window_verified": 78376,
+          "isolated": false,
+          "profile": "bulk-up",
+          "repeat": 1,
+          "verified_operations": 78384
+        },
+        {
+          "binary": "release_driver",
+          "drain_verified": 8,
+          "in_window_verified": 70637,
+          "isolated": true,
+          "profile": "bulk-up",
+          "repeat": 1,
+          "verified_operations": 70645
+        },
+        {
+          "binary": "release_probe",
+          "drain_verified": 8,
+          "in_window_verified": 71313,
+          "isolated": true,
+          "profile": "bulk-up",
+          "repeat": 1,
+          "verified_operations": 71321
+        },
+        {
+          "binary": "release_driver",
+          "drain_verified": 8,
+          "in_window_verified": 78088,
+          "isolated": false,
+          "profile": "bulk-up",
+          "repeat": 1,
+          "verified_operations": 78096
+        },
+        {
+          "binary": "release_probe",
+          "drain_verified": 8,
+          "in_window_verified": 76338,
+          "isolated": false,
+          "profile": "bulk-down",
+          "repeat": 1,
+          "verified_operations": 76346
+        },
+        {
+          "binary": "release_driver",
+          "drain_verified": 8,
+          "in_window_verified": 71644,
+          "isolated": true,
+          "profile": "bulk-down",
+          "repeat": 1,
+          "verified_operations": 71652
+        },
+        {
+          "binary": "release_probe",
+          "drain_verified": 8,
+          "in_window_verified": 70707,
+          "isolated": true,
+          "profile": "bulk-down",
+          "repeat": 1,
+          "verified_operations": 70715
+        },
+        {
+          "binary": "release_driver",
+          "drain_verified": 8,
+          "in_window_verified": 73025,
+          "isolated": false,
+          "profile": "bulk-down",
+          "repeat": 1,
+          "verified_operations": 73033
+        },
+        {
+          "binary": "release_driver",
+          "drain_verified": 8,
+          "in_window_verified": 69533,
+          "isolated": true,
+          "profile": "bulk-down",
+          "repeat": 2,
+          "verified_operations": 69541
+        },
+        {
+          "binary": "release_driver",
+          "drain_verified": 8,
+          "in_window_verified": 74205,
+          "isolated": false,
+          "profile": "bulk-down",
+          "repeat": 2,
+          "verified_operations": 74213
+        },
+        {
+          "binary": "release_probe",
+          "drain_verified": 8,
+          "in_window_verified": 75167,
+          "isolated": false,
+          "profile": "bulk-down",
+          "repeat": 2,
+          "verified_operations": 75175
+        },
+        {
+          "binary": "release_probe",
+          "drain_verified": 8,
+          "in_window_verified": 72041,
+          "isolated": true,
+          "profile": "bulk-down",
+          "repeat": 2,
+          "verified_operations": 72049
+        },
+        {
+          "binary": "release_driver",
+          "drain_verified": 8,
+          "in_window_verified": 74052,
+          "isolated": true,
+          "profile": "bulk-up",
+          "repeat": 2,
+          "verified_operations": 74060
+        },
+        {
+          "binary": "release_driver",
+          "drain_verified": 8,
+          "in_window_verified": 76106,
+          "isolated": false,
+          "profile": "bulk-up",
+          "repeat": 2,
+          "verified_operations": 76114
+        },
+        {
+          "binary": "release_probe",
+          "drain_verified": 8,
+          "in_window_verified": 76019,
+          "isolated": false,
+          "profile": "bulk-up",
+          "repeat": 2,
+          "verified_operations": 76027
+        },
+        {
+          "binary": "release_probe",
+          "drain_verified": 8,
+          "in_window_verified": 71051,
+          "isolated": true,
+          "profile": "bulk-up",
+          "repeat": 2,
+          "verified_operations": 71059
+        },
+        {
+          "binary": "release_probe",
+          "drain_verified": 8,
+          "in_window_verified": 72589,
+          "isolated": true,
+          "profile": "bulk-up",
+          "repeat": 3,
+          "verified_operations": 72597
+        },
+        {
+          "binary": "release_probe",
+          "drain_verified": 8,
+          "in_window_verified": 76441,
+          "isolated": false,
+          "profile": "bulk-up",
+          "repeat": 3,
+          "verified_operations": 76449
+        },
+        {
+          "binary": "release_driver",
+          "drain_verified": 8,
+          "in_window_verified": 76693,
+          "isolated": false,
+          "profile": "bulk-up",
+          "repeat": 3,
+          "verified_operations": 76701
+        },
+        {
+          "binary": "release_driver",
+          "drain_verified": 8,
+          "in_window_verified": 71055,
+          "isolated": true,
+          "profile": "bulk-up",
+          "repeat": 3,
+          "verified_operations": 71063
+        },
+        {
+          "binary": "release_probe",
+          "drain_verified": 8,
+          "in_window_verified": 71104,
+          "isolated": true,
+          "profile": "bulk-down",
+          "repeat": 3,
+          "verified_operations": 71112
+        },
+        {
+          "binary": "release_probe",
+          "drain_verified": 8,
+          "in_window_verified": 78264,
+          "isolated": false,
+          "profile": "bulk-down",
+          "repeat": 3,
+          "verified_operations": 78272
+        },
+        {
+          "binary": "release_driver",
+          "drain_verified": 8,
+          "in_window_verified": 78425,
+          "isolated": false,
+          "profile": "bulk-down",
+          "repeat": 3,
+          "verified_operations": 78433
+        },
+        {
+          "binary": "release_driver",
+          "drain_verified": 8,
+          "in_window_verified": 76384,
+          "isolated": true,
+          "profile": "bulk-down",
+          "repeat": 3,
+          "verified_operations": 76392
+        },
+        {
+          "binary": "release_driver",
+          "drain_verified": 8,
+          "in_window_verified": 76674,
+          "isolated": false,
+          "profile": "bulk-down",
+          "repeat": 4,
+          "verified_operations": 76682
+        },
+        {
+          "binary": "release_probe",
+          "drain_verified": 8,
+          "in_window_verified": 71319,
+          "isolated": true,
+          "profile": "bulk-down",
+          "repeat": 4,
+          "verified_operations": 71327
+        },
+        {
+          "binary": "release_driver",
+          "drain_verified": 8,
+          "in_window_verified": 73495,
+          "isolated": true,
+          "profile": "bulk-down",
+          "repeat": 4,
+          "verified_operations": 73503
+        },
+        {
+          "binary": "release_probe",
+          "drain_verified": 8,
+          "in_window_verified": 77894,
+          "isolated": false,
+          "profile": "bulk-down",
+          "repeat": 4,
+          "verified_operations": 77902
+        },
+        {
+          "binary": "release_driver",
+          "drain_verified": 8,
+          "in_window_verified": 78192,
+          "isolated": false,
+          "profile": "bulk-up",
+          "repeat": 4,
+          "verified_operations": 78200
+        },
+        {
+          "binary": "release_probe",
+          "drain_verified": 8,
+          "in_window_verified": 72374,
+          "isolated": true,
+          "profile": "bulk-up",
+          "repeat": 4,
+          "verified_operations": 72382
+        },
+        {
+          "binary": "release_driver",
+          "drain_verified": 8,
+          "in_window_verified": 72956,
+          "isolated": true,
+          "profile": "bulk-up",
+          "repeat": 4,
+          "verified_operations": 72964
+        },
+        {
+          "binary": "release_probe",
+          "drain_verified": 8,
+          "in_window_verified": 77957,
+          "isolated": false,
+          "profile": "bulk-up",
+          "repeat": 4,
+          "verified_operations": 77965
+        }
+      ]
+    },
+    {
+      "acceptance_eligible": false,
+      "binary_pins": {
+        "release_driver": {
+          "revision": "4a835cf670f8493e89cae2e8abd9f7c282639acb",
+          "sha256": "ffbe59baea016695525081953c446407e1979b1ddd4510356c47e6f03ae1f4e7"
+        },
+        "release_probe": {
+          "revision": "7bd8f07027ca64abc6ccbc732fa28c01e5cdd9f6",
+          "sha256": "52e12733753273c92a636c8bef2a0e2a5f2cd73347fc2ef45b9a8e742dafc195"
+        }
+      },
+      "completed_at": "2027-01-02T04:25:15Z",
+      "drain_verified": 255,
+      "frozen_policy_sha256": "77c66769c99bb97a83f8ccce9646ea39f0835c025c18251b4176d856aa4fc1e0",
+      "in_window_verified": 2380780,
+      "loopback_runner": {
+        "revision": "27ec5682caed62b365fc287f4196adb4f2d0c2d2",
+        "sha256": "75774ee782397fe3fae7ee87927c62ad4880e710479decfc43c78b122daa3fff"
+      },
+      "maximum_verified_cohort": 80995,
+      "measurement_runner_sha256": "fb1ce3c4e55a3d666b7af47518dec9eabba56c3456dba61a12fbbb1c769362f2",
+      "overlap": {
+        "cargo_pid": 68165,
+        "compiled_while_reserved": false,
+        "reported_waiting_under_mbx": true,
+        "started_at": "2027-01-02T04:23:35Z",
+        "started_test_fixture": false
+      },
+      "results": [
+        {
+          "floor": 0.95,
+          "profile": "bulk-up",
+          "rates": {
+            "release_driver": {
+              "isolated": 595705856.0,
+              "shared": 625205248.0
+            },
+            "release_probe": {
+              "isolated": 599146496.0,
+              "shared": 642875392.0
+            }
+          },
+          "ratios": {
+            "release_driver": 0.9528164677210131,
+            "release_probe": 0.931979203833019
+          },
+          "repeat": 1
+        },
+        {
+          "floor": 0.95,
+          "profile": "bulk-down",
+          "rates": {
+            "release_driver": {
+              "isolated": 585596928.0,
+              "shared": 648650752.0
+            },
+            "release_probe": {
+              "isolated": 591339520.0,
+              "shared": 632569856.0
+            }
+          },
+          "ratios": {
+            "release_driver": 0.9027923365453834,
+            "release_probe": 0.9348208966821208
+          },
+          "repeat": 1
+        },
+        {
+          "floor": 0.95,
+          "profile": "bulk-down",
+          "rates": {
+            "release_driver": {
+              "isolated": 600563712.0,
+              "shared": 625139712.0
+            },
+            "release_probe": {
+              "isolated": 600064000.0,
+              "shared": 645603328.0
+            }
+          },
+          "ratios": {
+            "release_driver": 0.9606871879545544,
+            "release_probe": 0.9294623710489919
+          },
+          "repeat": 2
+        },
+        {
+          "floor": 0.95,
+          "profile": "bulk-up",
+          "rates": {
+            "release_driver": {
+              "isolated": 601407488.0,
+              "shared": 643211264.0
+            },
+            "release_probe": {
+              "isolated": 578764800.0,
+              "shared": 634920960.0
+            }
+          },
+          "ratios": {
+            "release_driver": 0.9350077053376976,
+            "release_probe": 0.9115540932843043
+          },
+          "repeat": 2
+        },
+        {
+          "floor": 0.95,
+          "profile": "bulk-up",
+          "rates": {
+            "release_driver": {
+              "isolated": 524214272.0,
+              "shared": 634478592.0
+            },
+            "release_probe": {
+              "isolated": 570916864.0,
+              "shared": 617406464.0
+            }
+          },
+          "ratios": {
+            "release_driver": 0.8262127022246324,
+            "release_probe": 0.9247017925617312
+          },
+          "repeat": 3
+        },
+        {
+          "floor": 0.95,
+          "profile": "bulk-down",
+          "rates": {
+            "release_driver": {
+              "isolated": 600793088.0,
+              "shared": 660119552.0
+            },
+            "release_probe": {
+              "isolated": 584736768.0,
+              "shared": 636715008.0
+            }
+          },
+          "ratios": {
+            "release_driver": 0.9101276975962076,
+            "release_probe": 0.9183649837887911
+          },
+          "repeat": 3
+        },
+        {
+          "floor": 0.95,
+          "profile": "bulk-down",
+          "rates": {
+            "release_driver": {
+              "isolated": 616849408.0,
+              "shared": 663445504.0
+            },
+            "release_probe": {
+              "isolated": 618561536.0,
+              "shared": 652042240.0
+            }
+          },
+          "ratios": {
+            "release_driver": 0.9297665057354884,
+            "release_probe": 0.9486525535523588
+          },
+          "repeat": 4
+        },
+        {
+          "floor": 0.95,
+          "profile": "bulk-up",
+          "rates": {
+            "release_driver": {
+              "isolated": 487825408.0,
+              "shared": 658145280.0
+            },
+            "release_probe": {
+              "isolated": 600825856.0,
+              "shared": 525508608.0
+            }
+          },
+          "ratios": {
+            "release_driver": 0.7412123475230271,
+            "release_probe": 1.1433225771251305
+          },
+          "repeat": 4
+        }
+      ],
+      "scope": "Driver-owned native H2 GOAWAY observation while a checkout waits",
+      "settings": {
+        "bulk_bytes": 32768,
+        "bulk_slots": 7,
+        "connection_receive_window": 8388608,
+        "connections": 1,
+        "duration_s": 4,
+        "minimum_samples": 100,
+        "offered_bulk_workers": 8,
+        "phase_probes": false,
+        "prefetch": false,
+        "queue_slots": 64,
+        "rpc_slots": 1,
+        "runtime_workers_per_process": 2,
+        "seed": 741,
+        "streams": 8,
+        "toolchain": "rustc-1.100.1",
+        "transport": "authenticated native HTTP/2",
+        "warm_ms": 0
+      },
+      "started_at": "2027-01-02T04:23:02Z",
+      "trials": [
+        {
+          "binary": "release_probe",
+          "drain_verified": 8,
+          "in_window_verified": 78476,
+          "isolated": false,
+          "profile": "bulk-up",
+          "repeat": 1,
+          "verified_operations": 78484
+        },
+        {
+          "binary": "release_driver",
+          "drain_verified": 8,
+          "in_window_verified": 72718,
+          "isolated": true,
+          "profile": "bulk-up",
+          "repeat": 1,
+          "verified_operations": 72726
+        },
+        {
+          "binary": "release_probe",
+          "drain_verified": 8,
+          "in_window_verified": 73138,
+          "isolated": true,
+          "profile": "bulk-up",
+          "repeat": 1,
+          "verified_operations": 73146
+        },
+        {
+          "binary": "release_driver",
+          "drain_verified": 8,
+          "in_window_verified": 76319,
+          "isolated": false,
+          "profile": "bulk-up",
+          "repeat": 1,
+          "verified_operations": 76327
+        },
+        {
+          "binary": "release_probe",
+          "drain_verified": 8,
+          "in_window_verified": 77218,
+          "isolated": false,
+          "profile": "bulk-down",
+          "repeat": 1,
+          "verified_operations": 77226
+        },
+        {
+          "binary": "release_driver",
+          "drain_verified": 8,
+          "in_window_verified": 71484,
+          "isolated": true,
+          "profile": "bulk-down",
+          "repeat": 1,
+          "verified_operations": 71492
+        },
+        {
+          "binary": "release_probe",
+          "drain_verified": 8,
+          "in_window_verified": 72185,
+          "isolated": true,
+          "profile": "bulk-down",
+          "repeat": 1,
+          "verified_operations": 72193
+        },
+        {
+          "binary": "release_driver",
+          "drain_verified": 8,
+          "in_window_verified": 79181,
+          "isolated": false,
+          "profile": "bulk-down",
+          "repeat": 1,
+          "verified_operations": 79189
+        },
+        {
+          "binary": "release_driver",
+          "drain_verified": 8,
+          "in_window_verified": 73311,
+          "isolated": true,
+          "profile": "bulk-down",
+          "repeat": 2,
+          "verified_operations": 73319
+        },
+        {
+          "binary": "release_driver",
+          "drain_verified": 8,
+          "in_window_verified": 76311,
+          "isolated": false,
+          "profile": "bulk-down",
+          "repeat": 2,
+          "verified_operations": 76319
+        },
+        {
+          "binary": "release_probe",
+          "drain_verified": 8,
+          "in_window_verified": 78809,
+          "isolated": false,
+          "profile": "bulk-down",
+          "repeat": 2,
+          "verified_operations": 78817
+        },
+        {
+          "binary": "release_probe",
+          "drain_verified": 8,
+          "in_window_verified": 73250,
+          "isolated": true,
+          "profile": "bulk-down",
+          "repeat": 2,
+          "verified_operations": 73258
+        },
+        {
+          "binary": "release_driver",
+          "drain_verified": 8,
+          "in_window_verified": 73414,
+          "isolated": true,
+          "profile": "bulk-up",
+          "repeat": 2,
+          "verified_operations": 73422
+        },
+        {
+          "binary": "release_driver",
+          "drain_verified": 8,
+          "in_window_verified": 78517,
+          "isolated": false,
+          "profile": "bulk-up",
+          "repeat": 2,
+          "verified_operations": 78525
+        },
+        {
+          "binary": "release_probe",
+          "drain_verified": 8,
+          "in_window_verified": 77505,
+          "isolated": false,
+          "profile": "bulk-up",
+          "repeat": 2,
+          "verified_operations": 77513
+        },
+        {
+          "binary": "release_probe",
+          "drain_verified": 8,
+          "in_window_verified": 70650,
+          "isolated": true,
+          "profile": "bulk-up",
+          "repeat": 2,
+          "verified_operations": 70658
+        },
+        {
+          "binary": "release_probe",
+          "drain_verified": 8,
+          "in_window_verified": 69692,
+          "isolated": true,
+          "profile": "bulk-up",
+          "repeat": 3,
+          "verified_operations": 69700
+        },
+        {
+          "binary": "release_probe",
+          "drain_verified": 8,
+          "in_window_verified": 75367,
+          "isolated": false,
+          "profile": "bulk-up",
+          "repeat": 3,
+          "verified_operations": 75375
+        },
+        {
+          "binary": "release_driver",
+          "drain_verified": 8,
+          "in_window_verified": 77451,
+          "isolated": false,
+          "profile": "bulk-up",
+          "repeat": 3,
+          "verified_operations": 77459
+        },
+        {
+          "binary": "release_driver",
+          "drain_verified": 8,
+          "in_window_verified": 63991,
+          "isolated": true,
+          "profile": "bulk-up",
+          "repeat": 3,
+          "verified_operations": 63999
+        },
+        {
+          "binary": "release_probe",
+          "drain_verified": 8,
+          "in_window_verified": 71379,
+          "isolated": true,
+          "profile": "bulk-down",
+          "repeat": 3,
+          "verified_operations": 71387
+        },
+        {
+          "binary": "release_probe",
+          "drain_verified": 8,
+          "in_window_verified": 77724,
+          "isolated": false,
+          "profile": "bulk-down",
+          "repeat": 3,
+          "verified_operations": 77732
+        },
+        {
+          "binary": "release_driver",
+          "drain_verified": 8,
+          "in_window_verified": 80581,
+          "isolated": false,
+          "profile": "bulk-down",
+          "repeat": 3,
+          "verified_operations": 80589
+        },
+        {
+          "binary": "release_driver",
+          "drain_verified": 8,
+          "in_window_verified": 73339,
+          "isolated": true,
+          "profile": "bulk-down",
+          "repeat": 3,
+          "verified_operations": 73347
+        },
+        {
+          "binary": "release_driver",
+          "drain_verified": 8,
+          "in_window_verified": 80987,
+          "isolated": false,
+          "profile": "bulk-down",
+          "repeat": 4,
+          "verified_operations": 80995
+        },
+        {
+          "binary": "release_probe",
+          "drain_verified": 7,
+          "in_window_verified": 75508,
+          "isolated": true,
+          "profile": "bulk-down",
+          "repeat": 4,
+          "verified_operations": 75515
+        },
+        {
+          "binary": "release_driver",
+          "drain_verified": 8,
+          "in_window_verified": 75299,
+          "isolated": true,
+          "profile": "bulk-down",
+          "repeat": 4,
+          "verified_operations": 75307
+        },
+        {
+          "binary": "release_probe",
+          "drain_verified": 8,
+          "in_window_verified": 79595,
+          "isolated": false,
+          "profile": "bulk-down",
+          "repeat": 4,
+          "verified_operations": 79603
+        },
+        {
+          "binary": "release_driver",
+          "drain_verified": 8,
+          "in_window_verified": 80340,
+          "isolated": false,
+          "profile": "bulk-up",
+          "repeat": 4,
+          "verified_operations": 80348
+        },
+        {
+          "binary": "release_probe",
+          "drain_verified": 8,
+          "in_window_verified": 73343,
+          "isolated": true,
+          "profile": "bulk-up",
+          "repeat": 4,
+          "verified_operations": 73351
+        },
+        {
+          "binary": "release_driver",
+          "drain_verified": 8,
+          "in_window_verified": 59549,
+          "isolated": true,
+          "profile": "bulk-up",
+          "repeat": 4,
+          "verified_operations": 59557
+        },
+        {
+          "binary": "release_probe",
+          "drain_verified": 8,
+          "in_window_verified": 64149,
+          "isolated": false,
+          "profile": "bulk-up",
+          "repeat": 4,
+          "verified_operations": 64157
+        }
+      ]
+    }
+  ],
+  "focused_checks": {
+    "authenticated_tcp_tests": 4,
+    "duplex_goaway": 1,
+    "format": true,
+    "strict_clippy": true
+  },
+  "patch_sha256": {
+    "h2-wave4-goaway-driver-agentuplink.patch": "98fb90b7821eef34d7eaa2e93233d8346e260e8fd8c4db48cadf05302749bc60",
+    "h2-wave4-goaway-driver-dependency.patch": "cb4de76217e6a0a7d471056cfd69dee48f102172ca057f5f9d1086b6e531b3d0"
+  }
+}
