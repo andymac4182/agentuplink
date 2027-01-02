@@ -7755,10 +7755,36 @@ was checked. Workspace formatting, strict locked Redis Clippy, and
 four focused tests passed. The pipeline test kept the promoted
 scratch across a fragmented reply and another owed reply, then
 observed its release at drain. The identical locked joint release
-build and executable checksum verification passed. The paired
-resource comparison and repeated admission checks are pending.
+build and executable checksum verification passed.
 [Build and test receipt](evidence/mesh/redis-busy-scratch/build-and-focused-tests.txt)
 [Binary hashes](evidence/mesh/redis-busy-scratch/binaries.sha256)
+
+Four alternating pairs per workload on the physical arm64 Mac
+verified 393,216 exchanges with one worker per server and 512
+exchanges per stream. The relay alone varied. All 16 disposable
+Redis namespaces were removed and no warm-up rechecks were needed.
+
+| Workload | Instructions/exchange | Switches/exchange | Live open heap bytes | Touched stack KiB | Exchanges/s | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 × 16 KiB | 646,147 → 644,298 | 0.856 → 0.811 | 2,107,072 → 2,075,120 | 240 → 240 | 16,125 → 16,556 | 2.001 → 1.908 |
+| 64 × 1 KiB | 178,090 → 178,580 | 1.015 → 0.990 | 2,643,776 → 2,601,840 | 240 → 240 | 27,330 → 27,962 | 2.110 → 2.145 |
+
+Switches fell in all eight matched pairs. Open heap fell in seven
+pairs, with median reductions of 31,952 and 41,936 bytes. Combined
+ready heap measured 1,355,280 bytes in both arms at each workload
+size. Small-message instructions rose in three of four pairs.
+Small-message median p99 rose 1.6%. Repeated-admission measurement
+and production acceptance remain open.
+
+Rebuild the pinned source pair with the lockfile, selecting both
+`tunnel-relay` and `tunnel-exit-node` release packages. Keep the exact
+control exit and MCP fixture alongside the patched relay. Run the
+[standard paired sampler](../scripts/auth_resource_pair.py) under
+`mbx reserve --cpus 2` with `--pairs 4`, then use the same checker
+as the other resource screens.
+[All 16 samples](evidence/mesh/redis-busy-scratch/paired.csv)
+[Matched summary](evidence/mesh/redis-busy-scratch/comparison.txt)
+[Host and preflight](evidence/mesh/redis-busy-scratch/pair-host.txt)
 
 ### Prepare a separate header for the relay's DATA frame writer
 
