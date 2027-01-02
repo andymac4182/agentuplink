@@ -1,0 +1,20 @@
+{
+  "tunnel-exit-node": {
+    "library_log_lines": {
+      "CryptoKit.framework": 1,
+      "Foundation.framework": 12,
+      "Security.framework": 2,
+      "libswiftCore.dylib": 1
+    },
+    "version_output_verified": true
+  },
+  "tunnel-relay": {
+    "library_log_lines": {
+      "CryptoKit.framework": 0,
+      "Foundation.framework": 0,
+      "Security.framework": 0,
+      "libswiftCore.dylib": 0
+    },
+    "version_output_verified": true
+  }
+}

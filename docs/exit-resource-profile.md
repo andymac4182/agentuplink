@@ -8285,3 +8285,11 @@ Each accepts the expected executable SHA-256.
 [Relay configuration](evidence/mesh/e3ebfcbde-early-stack/relay-preconfig.jsonl)
 [Exit configuration](evidence/mesh/e3ebfcbde-early-stack/exit-preconfig.jsonl)
 [Host and binary hashes](evidence/mesh/e3ebfcbde-early-stack/host.txt)
+
+A separate `DYLD_PRINT_LIBRARIES=1` version invocation verified both
+outputs and recorded the loader's library names. The pinned exit
+loaded CryptoKit, Security, Foundation and Swift Core. None of those
+libraries appeared in the pinned relay's trace. This identifies a
+current difference in startup dependencies. It does not attribute a
+particular touched page to any framework or change hardware key
+policy. [Loader receipt](evidence/mesh/e3ebfcbde-early-stack/version-loader.json)
