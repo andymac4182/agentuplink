@@ -1,0 +1,13 @@
+{
+  "fixture_start_utc": "2027-01-02T11:31:46Z",
+  "fixture_end_utc": "2027-01-02T11:32:19Z",
+  "platform": [
+    "arm64",
+    "ProductName:\t\tmacOS",
+    "ProductVersion:\t\t27.0",
+    "BuildVersion:\t\t26A428"
+  ],
+  "fixture_source": "401820aecb90fe9b6e3ba371bdb13a02c8be9468",
+  "namespace_deletions": 6,
+  "binary_pins": "../first-poll/pins.json"
+}

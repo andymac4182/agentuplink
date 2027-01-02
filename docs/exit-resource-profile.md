@@ -8737,7 +8737,7 @@ the exit's previously tested deferred bridge differs between arms.
 | Streams open and after close | 64 KiB | 64 KiB |
 
 All three alternating pairs agreed. Before the first main-thread task
-poll, only one stack mapping had dirtied or swapped pages. The ready sample follows the first verified warm-up echo and one
+poll, only one stack mapping had dirtied or swapped pages. The ready sample follows the first successful HTTP warm-up request and one
 second without consumers. The matching relay
 touched 144 KiB at listener startup and 176 KiB in the subsequent
 samples. All six runs at 64 streams and 1 KiB verified 6,144 exchanges
@@ -8785,7 +8785,7 @@ bytes, then samples before the first warm-up echo.
 Three repeated fixtures verified 3,072 exchanges and deleted three
 dedicated Redis namespaces. The first page becomes visible during
 the connected task's first poll. The second appears after the
-pre-warm-up sample and by the ready sample after a verified echo.
+pre-warm-up sample and by the ready sample after the HTTP warm-up request.
 The paired probes include their own marker frames and the ordinary
 release score remains a separate result.
 
@@ -8824,3 +8824,32 @@ and pass both pinned exit executable paths to
 [Raw samples](evidence/mesh/exit-deferred-device-key/actor-placement/rows.jsonl)
 [Summary](evidence/mesh/exit-deferred-device-key/actor-placement/summary.csv)
 [Build and run pins](evidence/mesh/exit-deferred-device-key/actor-placement/pins.json)
+
+#### Observe stack growth before WebSocket payload traffic
+
+The [warm-up attribution](evidence/mesh/exit-deferred-device-key/warmup-attribution/warmup-attribution.py)
+uses the same instrumented deferred exit, relay, TLS authentication
+and echo workload in both arms. The diagnostic WebSocket-only arm
+verifies the idle topology and skips the HTTP readiness request.
+Both arms sample after the WebSocket upgrades and before the first
+WebSocket application payload.
+
+| Exit stack phase | HTTP warm-up arm | WebSocket-only arm |
+|---|---:|---:|
+| Authenticated idle | 48 KiB | 48 KiB |
+| After the HTTP warm-up | 64 KiB | |
+| After WebSocket upgrades | 64 KiB | 64 KiB |
+| Streams open and after close | 64 KiB | 64 KiB |
+
+All three alternating pairs agreed. All 6,144 application exchanges
+verified and all six Redis namespaces were deleted. WebSocket
+upgrades alone were sufficient to touch the additional page.
+The standard benchmark keeps its original HTTP warm-up.
+
+Run the attribution driver with the repository and the pinned
+deferred binary directory from the first-poll probe under a two-CPU
+MBX reservation.
+
+[Raw samples](evidence/mesh/exit-deferred-device-key/warmup-attribution/rows.jsonl)
+[Summary](evidence/mesh/exit-deferred-device-key/warmup-attribution/summary.csv)
+[Run pins](evidence/mesh/exit-deferred-device-key/warmup-attribution/pins.json)

@@ -1,0 +1,7 @@
+pair,variant,verified_exchanges,idle_kib,after_http_kib,after_upgrades_kib,open_kib,closed_kib
+1,http-warmup,1024,48.0,64.0,64.0,64.0,64.0
+1,websocket-only,1024,48.0,,64.0,64.0,64.0
+2,websocket-only,1024,48.0,,64.0,64.0,64.0
+2,http-warmup,1024,48.0,64.0,64.0,64.0,64.0
+3,http-warmup,1024,48.0,64.0,64.0,64.0,64.0
+3,websocket-only,1024,48.0,,64.0,64.0,64.0
