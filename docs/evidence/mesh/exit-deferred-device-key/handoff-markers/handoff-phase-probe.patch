@@ -1,0 +1,176 @@
+diff --git a/crates/tunnel-exit-node/Cargo.toml b/crates/tunnel-exit-node/Cargo.toml
+index 5f54bbc8b..77943a3fb 100644
+--- a/crates/tunnel-exit-node/Cargo.toml
++++ b/crates/tunnel-exit-node/Cargo.toml
+@@ -125,6 +125,8 @@ base64 = "0.23.1"
+ rustix = { version = "1.1.7", default-features = false, features = ["net", "std"] }
+
+ [features]
++# Private phase-attribution instrumentation; never enable for production builds.
++handoff-phase-probe = []
+ http-observation = ["dep:tracing"]
+ fleet-loopback = ["tunnel-exit-core/fleet-loopback"]
+ default = []
+diff --git a/crates/tunnel-exit-node/src/main.rs b/crates/tunnel-exit-node/src/main.rs
+index 71f483333..7b56e6b27 100644
+--- a/crates/tunnel-exit-node/src/main.rs
++++ b/crates/tunnel-exit-node/src/main.rs
+@@ -375,6 +375,25 @@ fn run_connect_command(
+                 Ok(Err(error)) => return runtime_error(&error),
+                 Err(panic) => std::panic::resume_unwind(panic),
+             };
++            // The private phase probe pauses only instrumented builds at the
++            // post-join and pre-inner-poll handoff boundaries.
++            #[cfg(feature = "handoff-phase-probe")]
++            let result = match startup {
++                ConnectStartup::Ready(task) => {
++                    if let Err(error) = handoff_phase_probe::pause(
++                        handoff_phase_probe::Phase::AfterBootstrapJoin,
++                    ) {
++                        Err(error)
++                    } else {
++                        runtime.block_on(handoff_phase_probe::BeforeFirstMainPoll {
++                            task,
++                            first: true,
++                        })
++                    }
++                }
++                ConnectStartup::Finished(result) => result,
++            };
++            #[cfg(not(feature = "handoff-phase-probe"))]
+             let result = match startup {
+                 ConnectStartup::Ready(task) => runtime.block_on(task),
+                 ConnectStartup::Finished(result) => result,
+@@ -428,6 +447,132 @@ fn start_connect(
+     Ok((runtime, startup))
+ }
+
++#[cfg(all(unix, feature = "handoff-phase-probe"))]
++mod handoff_phase_probe {
++    use super::{Cause, CliError, ConnectTask};
++    use std::{
++        env, fs,
++        future::Future,
++        io::{Read, Write},
++        path::PathBuf,
++        pin::Pin,
++        task::{Context, Poll},
++        time::{Duration, Instant},
++    };
++
++    const PROBE_DIR_ENV: &str = "TUNNEL_EXIT_HANDOFF_PHASE_PROBE_DIR";
++    const MAX_PAUSE: Duration = Duration::from_secs(15);
++    const CHECK_INTERVAL: Duration = Duration::from_millis(10);
++
++    pub(super) enum Phase {
++        AfterBootstrapJoin,
++        BeforeFirstMainPoll,
++    }
++
++    impl Phase {
++        fn name(&self) -> &'static str {
++            match self {
++                Self::AfterBootstrapJoin => "after-bootstrap-join",
++                Self::BeforeFirstMainPoll => "before-first-main-poll",
++            }
++        }
++    }
++
++    pub(super) struct BeforeFirstMainPoll {
++        pub(super) task: ConnectTask,
++        pub(super) first: bool,
++    }
++
++    impl Future for BeforeFirstMainPoll {
++        type Output = Result<(), CliError>;
++
++        fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
++            let this = self.as_mut().get_mut();
++            if this.first {
++                this.first = false;
++                if let Err(error) = pause(Phase::BeforeFirstMainPoll) {
++                    return Poll::Ready(Err(error));
++                }
++            }
++            this.task.as_mut().poll(context)
++        }
++    }
++
++    pub(super) fn pause(phase: Phase) -> Result<(), CliError> {
++        let Some(directory) = env::var_os(PROBE_DIR_ENV) else {
++            return Ok(());
++        };
++        let directory = PathBuf::from(directory);
++        let metadata = fs::symlink_metadata(&directory).map_err(|_| failed(&phase))?;
++        if !metadata.file_type().is_dir() {
++            return Err(failed(&phase));
++        }
++        #[cfg(unix)]
++        {
++            use std::os::unix::fs::PermissionsExt;
++            if metadata.permissions().mode() & 0o077 != 0 {
++                return Err(failed(&phase));
++            }
++        }
++
++        let name = phase.name();
++        let ready_path = directory.join(format!("{name}.ready"));
++        let release_path = directory.join(format!("{name}.release"));
++        if fs::symlink_metadata(&release_path).is_ok() {
++            return Err(failed(&phase));
++        }
++
++        let ready_result = (|| {
++            let mut ready = fs::OpenOptions::new()
++                .write(true)
++                .create_new(true)
++                .open(&ready_path)?;
++            ready.write_all(name.as_bytes())?;
++            ready.write_all(b"\n")?;
++            ready.sync_all()?;
++
++            let deadline = Instant::now() + MAX_PAUSE;
++            loop {
++                match fs::OpenOptions::new().read(true).open(&release_path) {
++                    Ok(mut release) => {
++                        let mut contents = [0_u8; 8];
++                        release.read_exact(&mut contents)?;
++                        let mut extra = [0_u8; 1];
++                        if release.read(&mut extra)? != 0 || &contents != b"release\n" {
++                            return Err(std::io::Error::new(
++                                std::io::ErrorKind::InvalidData,
++                                "invalid handoff probe release marker",
++                            ));
++                        }
++                        break Ok(());
++                    }
++                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
++                        if Instant::now() >= deadline {
++                            return Err(std::io::Error::new(
++                                std::io::ErrorKind::TimedOut,
++                                "handoff probe pause expired",
++                            ));
++                        }
++                        std::thread::sleep(CHECK_INTERVAL);
++                    }
++                    Err(error) => return Err(error),
++                }
++            }
++        })();
++        let _ = fs::remove_file(&ready_path);
++        let _ = fs::remove_file(&release_path);
++        ready_result.map_err(|_| failed(&phase))
++    }
++
++    fn failed(phase: &Phase) -> CliError {
++        CliError {
++            cause: Cause::SupervisorFailed,
++            message: format!("private startup handoff probe failed at {}", phase.name()),
++            retryable: false,
++        }
++    }
++}
++
+ fn build_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+     // Match the relay when the operator explicitly selects one worker.
+     // Leave automatic sizing and other overrides to Tokio.

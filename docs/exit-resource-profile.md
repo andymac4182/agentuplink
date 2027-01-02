@@ -8719,3 +8719,48 @@ scheduler work. It would still need to account for each permit,
 sequence assignment and completion at the existing fairness and
 rotation boundary. Any such improvement would be evaluated
 independently against the checked CPU, switch, heap and stack limits.
+
+#### Separate the handoff from the first serving poll
+
+An [opt-in probe](evidence/mesh/exit-deferred-device-key/handoff-markers/handoff-phase-probe.patch)
+pauses just after the bootstrap join and again immediately before the
+first main-thread poll of the connected task. The gate uses a private
+directory and a bounded release wait. Both builds use the same probe,
+the published relay and MCP fixture, and one worker per server. Only
+the exit's previously tested deferred bridge differs between arms.
+
+| Exit stack phase | Static bridge | Deferred bridge |
+|---|---:|---:|
+| After bootstrap join | 64 KiB | 32 KiB |
+| Before the first main-thread task poll | 64 KiB | 32 KiB |
+| Authenticated ready | 64 KiB | 64 KiB |
+| Streams open and after close | 64 KiB | 64 KiB |
+
+All three alternating pairs agreed. Before the first main-thread task
+poll, only one stack mapping had dirtied or swapped pages. The ready
+sample follows one second without consumers. The matching relay
+touched 144 KiB at listener startup and 176 KiB in the subsequent
+samples. All six runs at 64 streams and 1 KiB verified 6,144 exchanges
+and deleted their disposable Redis namespaces.
+
+The deferred exit retains both saved pages through the join and
+through entry to the main runtime. The increase occurs between
+the first task poll and the ready sample. That interval includes
+the supervisor's poll and other runnable Tokio tasks. The markers
+themselves use filesystem calls and poll wrapper frames, so these
+snapshots supplement the unmodified-binary phase comparisons.
+
+Rebuild the published source at `e3ebfcbde` with the marker patch.
+For the second build, apply the deferred bridge patch first and set
+the same pinned sidecar build variable described above. Use a locked
+release build under MBX with
+`-p tunnel-relay -p tunnel-exit-node --bin tunnel-relay --bin tunnel-exit-node --features tunnel-exit-node/handoff-phase-probe`.
+Pair each instrumented exit with the same published relay and MCP
+fixture. Run the probe with the repository root and those two pinned
+binary directories under a two-CPU MBX reservation. The checker score
+continues to use the ordinary releases.
+
+[Fixture driver](evidence/mesh/exit-deferred-device-key/handoff-markers/handoff-markers.py)
+[Raw samples](evidence/mesh/exit-deferred-device-key/handoff-markers/rows.jsonl)
+[Summary](evidence/mesh/exit-deferred-device-key/handoff-markers/summary.csv)
+[Build and run pins](evidence/mesh/exit-deferred-device-key/handoff-markers/pins.json)

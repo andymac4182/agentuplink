@@ -1,0 +1,7 @@
+pair,arm,verified_exchanges,join_kib,first_poll_entry_kib,ready_kib,open_kib,closed_kib
+1,base,1024,64,64,64.0,64.0,64.0
+1,candidate,1024,32,32,64.0,64.0,64.0
+2,candidate,1024,32,32,64.0,64.0,64.0
+2,base,1024,64,64,64.0,64.0,64.0
+3,base,1024,64,64,64.0,64.0,64.0
+3,candidate,1024,32,32,64.0,64.0,64.0

@@ -1,0 +1,31 @@
+{
+  "fixture_start_utc": "2027-01-02T11:01:17Z",
+  "fixture_end_utc": "2027-01-02T11:01:44Z",
+  "platform": [
+    "arm64",
+    "ProductName:\t\tmacOS",
+    "ProductVersion:\t\t27.0",
+    "BuildVersion:\t\t26A428"
+  ],
+  "fixture_source": "bfd1508c998f77742e877d3f71ca6490479cbac0",
+  "frozen_sidecar_sha256": "2596dfa56497b1db8b44f44803caf0f3fcf44eb6085f574f2f70468389a41989",
+  "namespace_deletions": 6,
+  "variants": {
+    "control": {
+      "source_base": "e3ebfcbdeef5749f9d861c2e11fdbb42c946e919",
+      "binaries_sha256": {
+        "tunnel-relay": "78dbeb1de578139b94173f621236c0d3125919eb958d1960c863f08d7d72363b",
+        "tunnel-exit-node": "8ed792d4987b601da5f271d274e72b04a4eff25e54d1183ac97c308f01e41295",
+        "tunnel-mcp-fixture": "fd4c3ee2704121ccb900972907389f2bf13e5680bec2f71733308e5a6421d81e"
+      }
+    },
+    "candidate": {
+      "source_base": "cfc913727d0d4794db175c71c1319fbcca9a61f7",
+      "binaries_sha256": {
+        "tunnel-relay": "78dbeb1de578139b94173f621236c0d3125919eb958d1960c863f08d7d72363b",
+        "tunnel-exit-node": "bc78f93fefa4ff96eb806c68a430bf2608aa380164577fcb43b0025f5c5c2071",
+        "tunnel-mcp-fixture": "fd4c3ee2704121ccb900972907389f2bf13e5680bec2f71733308e5a6421d81e"
+      }
+    }
+  }
+}
