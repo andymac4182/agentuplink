@@ -7673,8 +7673,12 @@ before awaiting close. The [candidate close patch](experiments/exit-boxed-candid
 passes the box through the close helpers. That leaves only its pointer
 in the close futures while preserving the same socket owner and
 deadline. The change applies to `200170694`. The scratch revision is
-`87d177ed8`. It needs the locked WebSocket and MASQUE checks and
-the candidate-abort fixtures before comparing release allocation.
+`87d177ed8`. Formatting, strict locked Clippy for default WebSocket
+and MASQUE, and the standalone optimized exit build passed. The earlier
+published control was built jointly with the relay, which selects
+additional features in shared dependencies. A standalone rebuild of
+the exact control source is staged before attributing any allocation
+difference. Candidate-abort runtime verification remains pending.
 
 ### Attribute live allocations in the exact published resource release
 
@@ -7707,3 +7711,21 @@ and [open growth](evidence/mesh/auth-live-allocations-200170694/32x16384-growth-
 
 [64-stream ready allocations](evidence/mesh/auth-live-allocations-200170694/64x1024-ready-summary.txt)
 and [open growth](evidence/mesh/auth-live-allocations-200170694/64x1024-growth-summary.txt)
+
+### Test whether returned Redis scratch accounts for live heap
+
+The [exact-pin capture](#attribute-live-allocations-in-the-exact-published-resource-release)
+found one 49,152-byte instrumented allocation from the Redis read
+scratch path at the open barrier of each workload. This corresponds
+to the driver's 32 KiB promoted input. An allocation backtrace
+attributes where the buffer was allocated. The current owner can be
+the driver or the global pool.
+
+The [experimental patch](experiments/redis-busy-input-no-pool.patch)
+releases promoted scratch when its driver returns it. The 2 KiB
+initial scratch pool keeps its four-buffer limit. Drivers still hold
+promoted scratch while they have pending work. The patch applies to
+`200170694`, at scratch revision
+`a6e38b1e2afcdfa63e60a0dc7c7b51d70e5894eb`. Source patch application
+was checked. Locked tests, the open-heap pair and repeated admission
+checks are pending.

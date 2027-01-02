@@ -1,0 +1,93 @@
+diff --git a/crates/redis-transport/src/recycle.rs b/crates/redis-transport/src/recycle.rs
+index 14c979719..0a422bf4a 100644
+--- a/crates/redis-transport/src/recycle.rs
++++ b/crates/redis-transport/src/recycle.rs
+@@ -38,12 +38,10 @@ pub(crate) const FIRST_INPUT: usize = 2 * 1024;
+ pub(crate) const BUSY_INPUT: usize = 32 * 1024;
+
+ static FIRST_INPUT_POOL: OnceLock<ArrayQueue<Box<[u8]>>> = OnceLock::new();
+-static BUSY_INPUT_POOL: OnceLock<ArrayQueue<Box<[u8]>>> = OnceLock::new();
+
+ fn read_scratch_pool(size: usize) -> Option<&'static ArrayQueue<Box<[u8]>>> {
+     match size {
+         FIRST_INPUT => Some(FIRST_INPUT_POOL.get_or_init(|| ArrayQueue::new(4))),
+-        BUSY_INPUT => Some(BUSY_INPUT_POOL.get_or_init(|| ArrayQueue::new(2))),
+         _ => None,
+     }
+ }
+@@ -55,7 +53,7 @@ pub(crate) fn take_read_scratch(size: usize) -> Box<[u8]> {
+         .unwrap_or_else(|| vec![0; size].into_boxed_slice())
+ }
+
+-/// Keep only the two fixed read-buffer sizes, with their small global caps.
++/// Pool only the small initial read buffer; promoted scratch is dropped on return.
+ pub(crate) fn return_read_scratch(buffer: Box<[u8]>) {
+     let Some(pool) = read_scratch_pool(buffer.len()) else {
+         return;
+@@ -63,7 +61,7 @@ pub(crate) fn return_read_scratch(buffer: Box<[u8]>) {
+     let _ = pool.push(buffer);
+ }
+
+-/// Drop pooled read-scratch buffers when connections go quiet.
++/// Drop pooled initial read scratch when a connection goes quiet.
+ pub(crate) fn trim_read_scratch() {
+     if let Some(pool) = FIRST_INPUT_POOL.get() {
+         for _ in 0..pool.len() {
+@@ -72,13 +70,6 @@ pub(crate) fn trim_read_scratch() {
+             }
+         }
+     }
+-    if let Some(pool) = BUSY_INPUT_POOL.get() {
+-        for _ in 0..pool.len() {
+-            if pool.pop().is_none() {
+-                break;
+-            }
+-        }
+-    }
+ }
+
+ fn large_buffers() -> &'static LargeBuffers {
+@@ -227,33 +218,31 @@ mod tests {
+     use super::*;
+
+     #[test]
+-    fn read_scratch_pools_have_their_fixed_caps() {
++    fn read_scratch_pool_keeps_only_the_small_buffer() {
+         assert_eq!(read_scratch_pool(FIRST_INPUT).unwrap().capacity(), 4);
+-        assert_eq!(read_scratch_pool(BUSY_INPUT).unwrap().capacity(), 2);
++        assert!(read_scratch_pool(BUSY_INPUT).is_none());
+     }
+
+     #[test]
+-    fn return_read_scratch_ignores_unknown_sizes() {
+-        let unknown_size = FIRST_INPUT + 1;
+-        assert!(read_scratch_pool(unknown_size).is_none());
++    fn return_read_scratch_only_keeps_first_input() {
++        for size in [BUSY_INPUT, FIRST_INPUT + 1] {
++            assert!(read_scratch_pool(size).is_none());
+
+-        return_read_scratch(vec![0; unknown_size].into_boxed_slice());
++            return_read_scratch(vec![0; size].into_boxed_slice());
+
+-        assert!(read_scratch_pool(unknown_size).is_none());
++            assert!(read_scratch_pool(size).is_none());
++        }
+     }
+
+     #[test]
+-    fn trim_read_scratch_empties_both_pools() {
++    fn trim_read_scratch_empties_the_small_pool() {
+         let first = FIRST_INPUT_POOL.get_or_init(|| ArrayQueue::new(4));
+-        let busy = BUSY_INPUT_POOL.get_or_init(|| ArrayQueue::new(2));
+         trim_read_scratch();
+
+         assert!(first.push(vec![0; FIRST_INPUT].into_boxed_slice()).is_ok());
+-        assert!(busy.push(vec![0; BUSY_INPUT].into_boxed_slice()).is_ok());
+-
+         trim_read_scratch();
+
+         assert!(first.is_empty());
+-        assert!(busy.is_empty());
++        assert!(read_scratch_pool(BUSY_INPUT).is_none());
+     }
+ }
