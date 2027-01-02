@@ -7333,6 +7333,14 @@ with streams open. The version probe opens no listeners.
 [Published snapshots](evidence/mesh/relay-version-stack/published.jsonl)
 [Host and executable pins](evidence/mesh/relay-version-stack/host.txt)
 
+Three more observations per published executable launched the same
+version probe through `env -i MallocNanoZone=0`. The probe still sets
+one worker and warning-only logging in the child. Both executables
+again touched four main-stack pages in each observation.
+
+[Relay minimal-environment snapshots](evidence/mesh/relay-version-stack/minimal-environment-version.jsonl)
+[Exit minimal-environment snapshots](evidence/mesh/exit-preconfig-stack/minimal-environment-version.jsonl)
+
 ### Separate the relay helper and I/O event limits
 
 The [bulk attribution screen](evidence/mesh/relay-runtime-profiles/samples.csv)
@@ -7372,3 +7380,20 @@ mbx reserve --cpus 2 -- python3 -IB docs/experiments/relay-runtime-profiles.py \
 
 [Per-profile and within-block summary](evidence/mesh/relay-runtime-profiles/comparison.txt)
 [Host and executable pin verification](evidence/mesh/relay-runtime-profiles/host.txt)
+
+### Route singleton socket writes through the scalar path
+
+The [experimental patch](experiments/singleton-socket-write.patch)
+on ordinary `0e7cb2e70` changes `poll_write_vectored` in the
+loopback and TCP-start adapters. One slice goes through
+`poll_write` inside the same loopback retry or TCP byte-accounting
+wrapper. Empty slice lists and lists with multiple slices use the
+existing vectored method.
+
+Formatting, strict focused Clippy, five loopback tests, and 34
+TCP-start tests passed on `9d5b9718c`. The tests cover an empty
+slice, the platform result for an empty slice list, multiple
+slices, byte accounting, and cancelled scalar and singleton
+writes. The initial test assumed the empty slice list would
+return zero on macOS. It now checks against the same native TCP
+socket call. The optimized authenticated comparison is pending.

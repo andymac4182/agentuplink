@@ -1,0 +1,179 @@
+diff --git a/crates/tunnel-tcp-start/src/stream.rs b/crates/tunnel-tcp-start/src/stream.rs
+index bc5251a30..f497a5d1d 100644
+--- a/crates/tunnel-tcp-start/src/stream.rs
++++ b/crates/tunnel-tcp-start/src/stream.rs
+@@ -93,8 +93,10 @@ impl AsyncWrite for StartStream {
+         cx: &mut Context<'_>,
+         bufs: &[IoSlice<'_>],
+     ) -> Poll<io::Result<usize>> {
+-        self.get_mut()
+-            .write_with(|inner| inner.poll_write_vectored(cx, bufs))
++        self.get_mut().write_with(|inner| match bufs {
++            [buf] => inner.poll_write(cx, buf),
++            _ => inner.poll_write_vectored(cx, bufs),
++        })
+     }
+
+     fn is_write_vectored(&self) -> bool {
+diff --git a/crates/tunnel-tcp-start/src/stream_tests.rs b/crates/tunnel-tcp-start/src/stream_tests.rs
+index d5b9b1df5..9c95b2677 100644
+--- a/crates/tunnel-tcp-start/src/stream_tests.rs
++++ b/crates/tunnel-tcp-start/src/stream_tests.rs
+@@ -59,20 +59,36 @@ async fn bytes_pass_unchanged_in_both_directions() {
+ async fn vectored_writes_stay_vectored_and_are_counted() {
+     let (mut client, mut server) = wrapped().await;
+     assert!(client.is_write_vectored());
++    let single = [IoSlice::new(b"single ")];
++    assert_eq!(client.write_vectored(&single).await.unwrap(), 7);
++    assert_eq!(client.control.as_ref().unwrap().written, 7);
++
++    let empty_piece = [IoSlice::new(b"")];
++    assert_eq!(client.write_vectored(&empty_piece).await.unwrap(), 0);
++    let no_slices: [IoSlice<'_>; 0] = [];
++    let error_code = |error: std::io::Error| (error.kind(), error.raw_os_error());
++    // An empty vector keeps the platform's native vectored-write behavior.
++    assert_eq!(
++        client.write_vectored(&no_slices).await.map_err(error_code),
++        server.write_vectored(&no_slices).await.map_err(error_code),
++    );
++    assert_eq!(client.control.as_ref().unwrap().written, 7);
++
+     let parts = [
++        IoSlice::new(b""),
+         IoSlice::new(b"one "),
+         IoSlice::new(b"two "),
+         IoSlice::new(b"three"),
+     ];
+     // One call takes all parts. The default method would take only the first.
+     assert_eq!(client.write_vectored(&parts).await.unwrap(), 13);
+-    assert_eq!(client.control.as_ref().unwrap().written, 13);
++    assert_eq!(client.control.as_ref().unwrap().written, 20);
+     client.write_all(b"!").await.unwrap();
+     client.flush().await.unwrap();
+-    assert_eq!(client.control.as_ref().unwrap().written, 14);
+-    let mut read = [0; 14];
++    assert_eq!(client.control.as_ref().unwrap().written, 21);
++    let mut read = [0; 21];
+     server.read_exact(&mut read).await.unwrap();
+-    assert_eq!(&read, b"one two three!");
++    assert_eq!(&read, b"single one two three!");
+ }
+
+ #[tokio::test]
+@@ -112,11 +128,24 @@ async fn a_half_closed_socket_still_reads() {
+
+ #[tokio::test]
+ async fn a_cancelled_write_sends_nothing_extra() {
++    cancelled_write_sends_nothing_extra(false).await;
++    cancelled_write_sends_nothing_extra(true).await;
++}
++
++async fn cancelled_write_sends_nothing_extra(use_vectored: bool) {
+     let (mut client, mut server) = wrapped().await;
+     let block = [7; 65_536];
++    let single = [IoSlice::new(&block)];
+     let mut sent = 0;
++    let deadline = Duration::from_millis(50);
+     // Fill both socket buffers, until a write has to wait and is dropped.
+-    while let Ok(result) = timeout(Duration::from_millis(50), client.write(&block)).await {
++    loop {
++        let result = if use_vectored {
++            timeout(deadline, client.write_vectored(&single)).await
++        } else {
++            timeout(deadline, client.write(&block)).await
++        };
++        let Ok(result) = result else { break };
+         sent += result.unwrap();
+     }
+     assert_eq!(client.control.as_ref().unwrap().written, sent as u64);
+diff --git a/crates/tunnel-transport/src/server/loopback.rs b/crates/tunnel-transport/src/server/loopback.rs
+index 45b666844..605a79f5f 100644
+--- a/crates/tunnel-transport/src/server/loopback.rs
++++ b/crates/tunnel-transport/src/server/loopback.rs
+@@ -108,6 +108,9 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Loopback<S> {
+         cx: &mut Context<'_>,
+         bufs: &[IoSlice<'_>],
+     ) -> Poll<io::Result<usize>> {
++        if let [buf] = bufs {
++            return self.poll_send(cx, |io, cx| io.poll_write(cx, buf));
++        }
+         self.poll_send(cx, |io, cx| io.poll_write_vectored(cx, bufs))
+     }
+
+@@ -210,6 +213,76 @@ mod tests {
+         assert_eq!(received, b"xyz");
+     }
+
++    #[derive(Default)]
++    struct WriteProbe {
++        writes: usize,
++        vectored_writes: usize,
++    }
++
++    impl AsyncRead for WriteProbe {
++        fn poll_read(
++            self: Pin<&mut Self>,
++            _: &mut Context<'_>,
++            _: &mut ReadBuf<'_>,
++        ) -> Poll<io::Result<()>> {
++            Poll::Ready(Ok(()))
++        }
++    }
++
++    impl AsyncWrite for WriteProbe {
++        fn poll_write(
++            self: Pin<&mut Self>,
++            _: &mut Context<'_>,
++            buf: &[u8],
++        ) -> Poll<io::Result<usize>> {
++            self.get_mut().writes += 1;
++            Poll::Ready(Ok(buf.len()))
++        }
++
++        fn poll_write_vectored(
++            self: Pin<&mut Self>,
++            _: &mut Context<'_>,
++            bufs: &[IoSlice<'_>],
++        ) -> Poll<io::Result<usize>> {
++            self.get_mut().vectored_writes += 1;
++            Poll::Ready(Ok(bufs.iter().map(|buf| buf.len()).sum()))
++        }
++
++        fn is_write_vectored(&self) -> bool {
++            true
++        }
++
++        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
++            Poll::Ready(Ok(()))
++        }
++
++        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
++            Poll::Ready(Ok(()))
++        }
++    }
++
++    #[tokio::test]
++    async fn singleton_vectored_write_uses_write_and_preserves_empty_and_multi_slices() {
++        let mut socket = Loopback::new(WriteProbe::default());
++        let single = [IoSlice::new(b"single")];
++        assert_eq!(socket.write_vectored(&single).await.unwrap(), 6);
++        assert_eq!((socket.io.writes, socket.io.vectored_writes), (1, 0));
++
++        let empty_piece = [IoSlice::new(b"")];
++        assert_eq!(socket.write_vectored(&empty_piece).await.unwrap(), 0);
++        assert_eq!((socket.io.writes, socket.io.vectored_writes), (2, 0));
++
++        let no_slices: [IoSlice<'_>; 0] = [];
++        assert_eq!(socket.write_vectored(&no_slices).await.unwrap(), 0);
++        let multiple = [
++            IoSlice::new(b""),
++            IoSlice::new(b"two "),
++            IoSlice::new(b"pieces"),
++        ];
++        assert_eq!(socket.write_vectored(&multiple).await.unwrap(), 10);
++        assert_eq!((socket.io.writes, socket.io.vectored_writes), (2, 2));
++    }
++
+     #[tokio::test(start_paused = true)]
+     async fn partial_progress_resets_budget_and_other_errors_propagate() {
+         let mut socket = Loopback::new(());
