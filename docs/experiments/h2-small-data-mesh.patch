@@ -1,0 +1,15 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 03e0c23e3..350979ffb 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1324,2 +1323,0 @@ version = "0.4.21"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "b634322c4924093fe6a6e05ecbe5717cd3c6014934455f4ae8e5cf14ba3264a8"
+diff --git a/crates/mesh-transport/src/http2.rs b/crates/mesh-transport/src/http2.rs
+index 5dc119ead..6324eb27f 100644
+--- a/crates/mesh-transport/src/http2.rs
++++ b/crates/mesh-transport/src/http2.rs
+@@ -1139,0 +1140 @@ where
++        .batch_small_data(true)
+@@ -1172,0 +1174 @@ where
++        .batch_small_data(true)

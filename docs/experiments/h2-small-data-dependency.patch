@@ -1,0 +1,52 @@
+--- a/src/client.rs
++++ b/src/client.rs
+@@ -325,0 +326 @@
++    batch_small_data: bool,
+@@ -633,0 +635,7 @@
++    /// Batch small DATA frames in the existing encoder buffer.
++    #[doc(hidden)]
++    pub fn batch_small_data(&mut self, enabled: bool) -> &mut Self {
++        self.batch_small_data = enabled;
++        self
++    }
++
+@@ -662,0 +671 @@
++            batch_small_data: false,
+@@ -1348,0 +1358,3 @@
++        if builder.batch_small_data {
++            codec.batch_small_data();
++        }
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -254,0 +255 @@
++    batch_small_data: bool,
+@@ -389,0 +391,3 @@
++        if builder.batch_small_data {
++            codec.batch_small_data();
++        }
+@@ -630,0 +635,7 @@
++    /// Batch small DATA frames in the existing encoder buffer.
++    #[doc(hidden)]
++    pub fn batch_small_data(&mut self, enabled: bool) -> &mut Self {
++        self.batch_small_data = enabled;
++        self
++    }
++
+@@ -663,0 +675 @@
++            batch_small_data: false,
+--- a/src/codec/mod.rs
++++ b/src/codec/mod.rs
+@@ -118,0 +119,4 @@
++    pub(crate) fn batch_small_data(&mut self) {
++        self.framed_write().batch_small_data();
++    }
++
+--- a/src/codec/framed_write.rs
++++ b/src/codec/framed_write.rs
+@@ -343,0 +344,6 @@
++    }
++
++    /// Retain small DATA frames in the existing 16 KiB encoder buffer.
++    pub(crate) fn batch_small_data(&mut self) {
++        self.encoder.chain_threshold = 2 * 1024;
++        self.encoder.min_buffer_capacity = self.encoder.chain_threshold + frame::HEADER_LEN;

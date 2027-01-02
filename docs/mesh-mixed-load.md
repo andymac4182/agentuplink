@@ -1580,3 +1580,23 @@ four isolated windows per binary with the same frozen policy.
 Both releases cleared zero of eight frozen throughput floors. The
 shipped carrier keeps its separate capacity polling and DATA queueing.
 The full isolation holdout remains open.
+
+### Batch small H2 DATA frames in the encoder
+
+The [h2 0.4.21 patch](experiments/h2-small-data-dependency.patch)
+lets the native carrier retain DATA payloads smaller than 2 KiB in
+the existing 16 KiB encoder buffer. This lets small DATA and
+adjacent headers share a lower-level write while the existing
+flush calls, frame order and flow-control accounting still apply.
+Large payloads keep the existing chained write path. The advertised
+HTTP/2 frame size and the peer’s stream and byte limits are unchanged.
+
+Apply the dependency patch to a local copy of h2 0.4.21 and select it
+with a local `[patch.crates-io]` entry. Apply the
+[carrier patch](experiments/h2-small-data-mesh.patch) on `11b241dbb`
+using `git apply --unidiff-zero`. For the control use
+`--include=Cargo.lock` so both binaries resolve the same dependency
+source. The detached source pins are `e9650e7c1` and `2b8c773cf`.
+
+Workspace formatting, strict focused Clippy and all eight authenticated
+socket tests passed. The matched throughput comparison is pending.
