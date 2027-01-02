@@ -7516,9 +7516,63 @@ AGENTUPLINK_PROFILE_TLS_HELPER=1 cargo test -p tunnel-transport \
   server::refusals::tests::accepted_tls_keeps_its_admission_permit_with_the_stream -- --exact
 ```
 
-The helper remains experimental. This qualification covers
-ownership and shutdown. A matched optimized release comparison and
-full authenticated rotation and recovery acceptance are pending.
+#### Measure the owned helper in matched release runs
+
+The Mac comparison held the helper and the relay's 512 idle and 32 busy
+I/O event limits enabled in both arms. It used relay builds
+`b797a74d6` and `2fa17eb8b`, with byte-identical exit and MCP fixture
+binaries and one worker per process. Four alternating pairs per
+workload verified 393,216 exchanges. All 16 disposable Redis namespaces
+were removed, with zero warm-up queue rechecks.
+
+| Workload | Instructions/exchange | Switches/exchange | Live open heap bytes | Touched stack KiB | Exchanges/s | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 × 16 KiB | 647,586 → 644,258 | 0.840 → 0.749 | 2,075,216 → 2,069,872 | 208 → 224 | 15,844 → 16,639 | 1.787 → 1.885 |
+| 64 × 1 KiB | 179,393 → 181,089 | 1.103 → 1.120 | 2,499,248 → 2,502,960 | 208 → 224 | 26,989 → 27,480 | 2.237 → 2.219 |
+
+Bulk switches fell in three of four pairs. Small-workload instructions
+rose in every pair. The relay gained one 16 KiB touched stack page in
+each arm comparison, reaching 160 KiB. The exit measured 64 KiB
+throughout. The ownership patch remains experimental pending the
+remaining stack and transport acceptance work.
+
+[Raw samples](evidence/mesh/relay-helper-ownership/paired.csv)
+[Matched summary](evidence/mesh/relay-helper-ownership/comparison.txt)
+[Host and counter preflight](evidence/mesh/relay-helper-ownership/host.txt)
+[Binary hashes](evidence/mesh/relay-helper-ownership/binaries.sha256)
+
+Use the five patches and control binary recipe from the
+[earlier relay experiment](#compare-the-current-relays-stack-and-allocation-changes).
+Apply the [ownership patch](experiments/transient-tls-helper-ownership.patch)
+after those patches for the candidate and rebuild the relay. From
+the repository root, run the same authenticated sampler with both
+sets of binaries.
+
+```sh
+mbx reserve --cpus 2 -- python3 -IB docs/experiments/compare-helper-ownership.py \
+  . /path/to/control/bin /path/to/candidate/bin > paired.csv
+python3 -IB scripts/compare_auth_resources.py paired.csv base candidate \
+  --pairs 4 --workers 1 --case 32 16384 512 --case 64 1024 512
+```
+
+The helper-enabled CLI passed [17 command parity cases](evidence/mesh/relay-helper-ownership/cli-parity.txt).
+The [rotation smoke](experiments/cli-rotation-smoke.py) then ran the
+exact same candidate build with disposable Redis and a real exit.
+Four consumers verified 496 echo exchanges across three scheduled
+rotations on one authenticated device session, with a 10-second
+interval, 2-second handshake window and 4-second overlap budget.
+The sampled device socket count was at most two. No device recovery
+or restart was observed, and the settled resource checks passed after
+the consumers closed. Full M2 and fault-recovery acceptance for the
+helper-enabled CLI remain open.
+[Rotation result](evidence/mesh/relay-helper-ownership/cli-rotation.json)
+
+```sh
+TOKIO_WORKER_THREADS=1 AGENTUPLINK_PROFILE_TLS_HELPER=1 \
+  AGENTUPLINK_PROFILE_IO_EVENTS=512 AGENTUPLINK_PROFILE_BUSY_IO_EVENTS=32 \
+  mbx reserve --cpus 2 -- python3 -IB docs/experiments/cli-rotation-smoke.py \
+  . /path/to/candidate/bin
+```
 
 ### Use UTC without platform timezone discovery in the relay
 
