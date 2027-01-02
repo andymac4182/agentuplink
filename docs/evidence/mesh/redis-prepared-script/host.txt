@@ -1,0 +1,15 @@
+Control e3ebfcbdeef5749f9d861c2e11fdbb42c946e919
+Candidate 141eb2fcf6b99be825ba9286551018681fad84d3
+Source diff
+crates/redis-transport/src/script.rs
+crates/tunnel-catalog/src/redis/scripts.rs
+Host and window
+Sat Jan  2 08:33:05 UTC 2027
+arm64
+27.0
+Redis server v=8.10.3 sha=00000000:1 malloc=libc bits=64 build=8322dd68b29d6d09
+OpenSSL 3.6.4 25 Aug 2026 (Library: OpenSSL 3.6.4 25 Aug 2026)
+MallocNanoZone=0
+Sat Jan  2 08:36:41 UTC 2027
+Accepted arms 16, verified exchanges 393216, namespace deletions 16, clear process checks 32, warm-up rechecks 0
+Control and candidate exit and fixture passed cmp before the run.

@@ -7942,7 +7942,6 @@ produce equal prepared descriptors and a valid source-identifier pair.
 
 Workspace formatting, the two focused script tests and strict locked
 Redis and catalog library Clippy passed on `a5df80c3208c5cc8561ac99f64313ba65547a782`.
-Authenticated memory measurement remains pending.
 [Focused receipt](evidence/mesh/redis-prepared-script/focused.txt)
 
 #### Compare segmented relay output on both authenticated workloads
@@ -7985,6 +7984,41 @@ to borrowing Lua bodies. The follow-up applies only the two script-source
 files to the exact published release for an isolated comparison.
 [Initial checker output](evidence/mesh/redis-prepared-script/initial-comparison.txt)
 [Host and checks](evidence/mesh/redis-prepared-script/initial-host.txt)
+
+#### Isolate static script borrowing on the published release
+
+The corrected control is the exact published `e3ebfcbde` arm64 Mac
+release. Candidate `141eb2fcf` applies only the two script files from
+the [source-borrowing patch](experiments/borrow-prepared-script-source.patch).
+The lockfile and workspace features match. Both arms used byte-identical
+exit and fixture executables, one worker per server and 512 exchanges per
+stream. Four alternating pairs at each size verified 393,216 exchanges.
+All 16 Redis namespaces were deleted and all 32 before/after process
+checks were clear. There were zero warm-up queue rechecks.
+
+| Workload | Instructions/exchange | Switches/exchange | Live open heap bytes | Touched stack KiB | Exchanges/s | p99 ms |
+|---|---:|---:|---:|---:|---:|---:|
+| 32 × 16 KiB | 641,964 → 641,916 | 0.763 → 0.754 | 2,013,984 → 1,996,416 | 240 → 240 | 17,623 → 17,660 | 1.595 → 1.660 |
+| 64 × 1 KiB | 177,770 → 177,735 | 0.945 → 0.931 | 2,540,272 → 2,520,176 | 240 → 240 | 29,218 → 29,385 | 2.034 → 2.133 |
+
+Combined ready heap fell from 1,295,424 to 1,277,536 bytes at both
+sizes. Open heap fell by 17,568 and 20,096 bytes, with lower heap
+in all four pairs per size. Median instructions moved by less than
+0.02%, and median p99 rose by 4.1% and 4.9%. The patch remains
+experimental.
+
+To reproduce, build the relay from the exact control and from that
+checkout with the source-borrowing patch applied, using
+`cargo build --release --locked --offline -p tunnel-relay` through
+MBX. Use the same pinned exit and fixture for both arms. Run
+`scripts/auth_resource_pair.py BASE_BINS CANDIDATE_BINS --pairs 4`
+under a two-CPU MBX reservation. Replay the paired checker with
+`--pairs 4 --workers 1 --case 32 16384 512 --case 64 1024 512`.
+
+[Paired samples](evidence/mesh/redis-prepared-script/paired.csv)
+[Checker output](evidence/mesh/redis-prepared-script/comparison.txt)
+[Host and process checks](evidence/mesh/redis-prepared-script/host.txt)
+[Binary hashes](evidence/mesh/redis-prepared-script/binaries.sha256)
 
 ### Published Redis scratch release versus clean baseline
 
