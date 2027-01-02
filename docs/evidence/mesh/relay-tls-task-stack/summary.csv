@@ -1,0 +1,7 @@
+case,arm,verified_exchanges,listen_relay_kib,first_tls_relay_kib,ready_relay_kib,open_relay_kib,closed_relay_kib,open_exit_kib
+ordinary,production,1024,144.0,,176.0,176.0,176.0,64.0
+ordinary,tls_task,1024,144.0,,144.0,144.0,144.0,64.0
+public_tls_first,tls_task,1024,144.0,144.0,144.0,144.0,144.0,64.0
+public_tls_first,production,1024,144.0,176.0,176.0,176.0,176.0,64.0
+device_tls_first,production,1024,144.0,176.0,176.0,176.0,176.0,64.0
+device_tls_first,tls_task,1024,144.0,144.0,144.0,144.0,144.0,64.0

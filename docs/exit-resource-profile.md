@@ -8884,3 +8884,44 @@ MCP fixture pins. Pass both pinned exit executables to the
 [Raw samples](evidence/mesh/exit-deferred-device-key/supervisor-placement/rows.jsonl)
 [Summary](evidence/mesh/exit-deferred-device-key/supervisor-placement/summary.csv)
 [Build and run pins](evidence/mesh/exit-deferred-device-key/supervisor-placement/pins.json)
+
+#### Poll relay TLS handshakes in their own runtime task
+
+The [relay trial](evidence/mesh/relay-tls-task-stack/relay-tls-task-stack.patch)
+moves the admitted socket and its permit into a Tokio child task
+during TLS. The parent regains the still-held permit with the
+authenticated stream. Cancellation and timeout abort and join
+the child. The one-worker runtime runs the handshake on the same
+thread after the connection handler's parent poll unwinds.
+
+| Relay stack phase | Published release | TLS task trial |
+|---|---:|---:|
+| Listening | 144 KiB | 144 KiB |
+| Verified public TLS before the exit attaches | 176 KiB | 144 KiB |
+| Verified device TLS before the exit attaches | 176 KiB | 144 KiB |
+| Authenticated ready, open and closed | 176 KiB | 144 KiB |
+
+The six fixtures exercised the ordinary listener order and each
+isolated TLS listener before an exit attached. They verified 6,144
+exchanges, returned to zero streams, and deleted six Redis
+namespaces. The pinned exit stayed at 64 KiB throughout the
+authenticated phases, giving a combined 208 KiB after the trial's
+handshake. These phase probes ran outside a scored interval.
+
+The [focused qualification](evidence/mesh/relay-tls-task-stack/focused-qualification.txt)
+passed formatting and seven refusal and permit tests, including
+successful transfer and release after cancellation and timeout.
+The [test patch](evidence/mesh/relay-tls-task-stack/relay-tls-task-stack-with-tests.patch)
+includes those checks. The existing paired scorer and full
+workspace and live gates are pending.
+
+Apply the trial to exact `e3ebfcbde`, build the locked relay and exit
+release packages, and use the original pinned exit and MCP fixture
+on both arms. Run
+[the phase driver](evidence/mesh/relay-tls-task-stack/relay-tls-phases.py)
+with the repository, published binary directory and candidate
+directory under a two-CPU MBX reservation.
+
+[Raw samples](evidence/mesh/relay-tls-task-stack/rows.jsonl)
+[Summary](evidence/mesh/relay-tls-task-stack/summary.csv)
+[Build and run pins](evidence/mesh/relay-tls-task-stack/pins.json)

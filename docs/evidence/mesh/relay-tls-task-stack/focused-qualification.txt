@@ -1,0 +1,11 @@
+cargo fmt --all -- --check
+exit 0
+cargo test --release --locked --offline -p tunnel-transport --features tls-refusal-diagnostics --lib server::refusals
+test server::refusals::tests::local_reasons_and_peer_alerts_are_distinct ... ok
+test server::refusals::tests::concurrent_refusals_count_once_even_when_every_line_is_suppressed ... ok
+test server::refusals::tests::logs_and_metrics_never_echo_error_text_or_custom_names ... ok
+test server::refusals::tests::handshake_cancellation_and_timeout_release_the_admission_permit ... ok
+test server::refusals::tests::authenticated_handshake_transfers_the_admission_permit ... ok
+test server::refusals::tests::loopback_key_exchange_mismatch_counts_served_and_over_capacity_once_each ... ok
+test server::refusals::tests::loopback_consumer_alert_counts_served_and_over_capacity_once_each ... ok
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 88 filtered out; finished in 0.03s

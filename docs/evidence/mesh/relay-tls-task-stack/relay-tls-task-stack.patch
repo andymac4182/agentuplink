@@ -1,0 +1,113 @@
+diff --git a/crates/tunnel-transport/src/server.rs b/crates/tunnel-transport/src/server.rs
+index 43694eb46..4a7f3a951 100644
+--- a/crates/tunnel-transport/src/server.rs
++++ b/crates/tunnel-transport/src/server.rs
+@@ -1321,24 +1321,34 @@ struct AuthenticatedRoutes {
+
+ async fn accept_tls<IO>(
+     stream: IO,
++    permit: tokio::sync::OwnedSemaphorePermit,
+     acceptor: TlsAcceptor,
+     cancel: &CancellationToken,
+     timeouts: ListenerTimeouts,
+     listener: &'static str,
+-) -> Option<TlsStream<IO>>
++) -> Option<(TlsStream<IO>, tokio::sync::OwnedSemaphorePermit)>
+ where
+-    IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
++    IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+ {
+-    let handshake = timeout(
+-        timeouts.handshake_timeout,
+-        HANDSHAKES.run(acceptor.accept(stream)),
+-    );
++    // A child task ends the accepted connection's poll frame before Rustls
++    // starts processing records. Its permit remains with the socket until the
++    // child either returns an authenticated stream or is fully cancelled.
++    let mut handshakes = JoinSet::new();
++    handshakes.spawn(async move {
++        HANDSHAKES
++            .run(acceptor.accept(stream))
++            .await
++            .map(|stream| (stream, permit))
++    });
+     match tokio::select! {
+-        _ = cancel.cancelled() => return None,
+-        result = handshake => result,
++        _ = cancel.cancelled() => {
++            handshakes.shutdown().await;
++            return None;
++        }
++        result = timeout(timeouts.handshake_timeout, handshakes.join_next()) => result,
+     } {
+-        Ok(Ok(stream)) => Some(stream),
+-        Ok(Err(error)) => {
++        Ok(Some(Ok(Ok((stream, permit))))) => Some((stream, permit)),
++        Ok(Some(Ok(Err(error)))) => {
+             // Certificate failures, protocol mismatches, and missing client
+             // certificates are expected per-connection authentication failures.
+             // Task row M6-C52: a certificate refusal is the answer to "why is
+@@ -1350,7 +1360,15 @@ where
+             log_handshake_failure(&TLS_REFUSAL_LOG, listener, &error);
+             None
+         }
++        Ok(Some(Err(error))) if error.is_panic() => {
++            std::panic::resume_unwind(error.into_panic())
++        }
++        Ok(Some(Err(_))) | Ok(None) => {
++            tracing::debug!("TLS handshake task ended without a result");
++            None
++        }
+         Err(_) => {
++            handshakes.shutdown().await;
+             tracing::debug!("TLS handshake timed out");
+             None
+         }
+@@ -1450,7 +1468,9 @@ async fn serve_connection(
+         && loopback::is_consumer(listener, socket.1)
+     {
+         let stream = loopback::Loopback::new(socket.0);
+-        let Some(tls) = accept_tls(stream, acceptor, &cancel, timeouts, listener).await else {
++        let Some((tls, _permit)) =
++            accept_tls(stream, permit, acceptor, &cancel, timeouts, listener).await
++        else {
+             return Ok(());
+         };
+         let identity = verified_identity(&tls)?;
+@@ -1470,8 +1490,10 @@ async fn serve_connection(
+         .await;
+     }
+     let stream = tcp_start.wrap(socket.0);
+-    let accepted = Box::pin(accept_tls(stream, acceptor, &cancel, timeouts, listener));
+-    let Some(tls_stream) = accepted.await else {
++    let accepted = Box::pin(accept_tls(
++        stream, permit, acceptor, &cancel, timeouts, listener,
++    ));
++    let Some((tls_stream, permit)) = accepted.await else {
+         return Ok(());
+     };
+
+diff --git a/crates/tunnel-transport/src/server/refusals/tests.rs b/crates/tunnel-transport/src/server/refusals/tests.rs
+index aa05bb918..b22bb2bcb 100644
+--- a/crates/tunnel-transport/src/server/refusals/tests.rs
++++ b/crates/tunnel-transport/src/server/refusals/tests.rs
+@@ -280,11 +280,18 @@ async fn check_paths(
+                 .await;
+                 assert_eq!(limiter.admit(reason), None);
+             } else {
++                let permits = Arc::new(tokio::sync::Semaphore::new(1));
++                let permit = permits
++                    .clone()
++                    .acquire_owned()
++                    .await
++                    .expect("test admission permit");
+                 assert!(
+-                    accept_tls(tcp, acceptor, &cancel, timeouts, name)
++                    accept_tls(tcp, permit, acceptor, &cancel, timeouts, name)
+                         .await
+                         .is_none()
+                 );
++                assert_eq!(permits.available_permits(), 1);
+             }
+         };
+         tokio::time::timeout(Duration::from_secs(10), async {

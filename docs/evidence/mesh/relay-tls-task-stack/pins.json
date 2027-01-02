@@ -1,0 +1,19 @@
+{
+  "source_base": "e3ebfcbdeef5749f9d861c2e11fdbb42c946e919",
+  "fixture_start_utc": "2027-01-02T11:46:42Z",
+  "fixture_end_utc": "2027-01-02T11:47:15Z",
+  "platform": [
+    "arm64",
+    "ProductName:\t\tmacOS",
+    "ProductVersion:\t\t27.0",
+    "BuildVersion:\t\t26A428"
+  ],
+  "fixture_source": "e3fbb2848f401dbf7db418fad68e973b3f95be1e",
+  "namespace_deletions": 6,
+  "control_pins": "../published-resource-e3ebfcbde/binaries.sha256",
+  "binaries_sha256": {
+    "tunnel-relay": "3013fff0e6c9302e444fb3f8eb03683d55941379834e4e0065a6b04748ecbb46",
+    "tunnel-exit-node": "7f571cf02cf9817cd9110767560d4f796282d00f10aec87f0d5361ee6933d400",
+    "tunnel-mcp-fixture": "fd4c3ee2704121ccb900972907389f2bf13e5680bec2f71733308e5a6421d81e"
+  }
+}
